@@ -66,6 +66,10 @@ impl Ext {
         if self.feature_ro_compat & RO_COMPAT_GDT_CSUM != 0 && !self.metadata_csum() {
             return false;
         }
+        if self.feature_incompat & 0x10 != 0 {
+            // meta_bg moves descriptor tables into data groups; unsupported
+            return false;
+        }
         true
     }
 
@@ -338,6 +342,123 @@ impl Ext {
         self.save_gd(g, gd)
     }
 
+
+    fn gd_flags(&self, gd: &[u8]) -> u16 {
+        rd_le16(gd, 0x12)
+    }
+
+    fn gd_set_flags(&self, gd: &mut [u8], v: u16) {
+        gd[0x12..0x14].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// sparse_super: group 0, 1 and powers of 3/5/7 carry a superblock copy
+    fn has_super(&self, g: u32) -> bool {
+        if self.feature_ro_compat & 0x1 == 0 {
+            return true;
+        }
+        fn pow(mut n: u32, b: u32) -> bool {
+            while n % b == 0 {
+                n /= b;
+            }
+            n == 1
+        }
+        g == 0 || g == 1 || pow(g, 3) || pow(g, 5) || pow(g, 7)
+    }
+
+    fn gdt_blocks(&self) -> u64 {
+        let bytes = self.groups as u64 * self.desc_size as u64;
+        (bytes + self.block_size as u64 - 1) / self.block_size as u64
+    }
+
+    /// ext4_init_block_bitmap(): a BLOCK_UNINIT group has no valid on-disk block
+    /// bitmap, so build it from the group's own metadata layout before use.
+    fn init_block_bitmap(&self, g: u32, gd: &mut [u8]) -> Result<Vec<u8>> {
+        let bs = self.block_size as usize;
+        let mut bmp = vec![0u8; bs];
+        let start = self.group_start(g);
+        let nblocks = self.group_blocks(g);
+        let mut meta: Vec<u64> = Vec::new();
+        if self.has_super(g) {
+            let gdt = self.gdt_blocks();
+            meta.push(start);
+            for i in 1..=gdt {
+                meta.push(start + i);
+            }
+            let sb = self.read_sb()?;
+            let reserved = rd_le16(&sb, 0xce) as u64;
+            for i in 0..reserved {
+                meta.push(start + 1 + gdt + i);
+            }
+        }
+        meta.push(self.gd_u32(gd, 0x00, 0x20));
+        meta.push(self.gd_u32(gd, 0x04, 0x24));
+        let itable = self.gd_u32(gd, 0x08, 0x28);
+        let per_block = bs / self.inode_size as usize;
+        let itable_blocks = ((self.inodes_per_group as u64 + per_block as u64 - 1) / per_block as u64).max(1);
+        for i in 0..itable_blocks {
+            meta.push(itable + i);
+        }
+        let mut used = 0u64;
+        for b in meta {
+            if b >= start && b < start + nblocks {
+                let i = (b - start) as usize;
+                if bmp[i / 8] & (1 << (i % 8)) == 0 {
+                    bmp[i / 8] |= 1 << (i % 8);
+                    used += 1;
+                }
+            }
+        }
+        for i in nblocks as usize..bs * 8 {
+            bmp[i / 8] |= 1 << (i % 8);
+        }
+        self.gd_set_free_blocks(gd, nblocks.saturating_sub(used));
+        let flags = self.gd_flags(gd) & !0x2;
+        self.gd_set_flags(gd, flags);
+        self.save_block_bitmap(g, gd, &bmp)?;
+        Ok(bmp)
+    }
+
+    /// ext4_init_inode_bitmap(): same idea for INODE_UNINIT groups.
+    fn init_inode_bitmap(&self, g: u32, gd: &mut [u8]) -> Result<Vec<u8>> {
+        let ipg = self.inodes_per_group as usize;
+        let bytes = ((ipg + 7) / 8).max(1);
+        let mut bmp = vec![0u8; bytes];
+        if g == 0 {
+            let sb = self.read_sb()?;
+            let first_ino = (rd_le16(&sb, 0x54) as usize).max(1);
+            for i in 0..first_ino.min(ipg) {
+                bmp[i / 8] |= 1 << (i % 8);
+            }
+        }
+        for i in ipg..bytes * 8 {
+            bmp[i / 8] |= 1 << (i % 8);
+        }
+        let used: u64 = bmp.iter().map(|b| b.count_ones() as u64).sum();
+        self.gd_set_free_inodes(gd, ipg as u64 - used);
+        self.gd_set_itable_unused(gd, ipg as u64 - used);
+        let flags = self.gd_flags(gd) & !0x1;
+        self.gd_set_flags(gd, flags);
+        self.save_inode_bitmap(g, gd, &bmp)?;
+        Ok(bmp)
+    }
+
+    fn block_bitmap_for(&self, g: u32, gd: &mut [u8]) -> Result<Vec<u8>> {
+        if self.gd_flags(gd) & 0x2 != 0 {
+            self.init_block_bitmap(g, gd)
+        } else {
+            self.read_bitmap(self.gd_u32(gd, 0x00, 0x20), self.block_size as usize)
+        }
+    }
+
+    fn inode_bitmap_for(&self, g: u32, gd: &mut [u8]) -> Result<Vec<u8>> {
+        let bytes = ((self.inodes_per_group as usize + 7) / 8).max(1);
+        if self.gd_flags(gd) & 0x1 != 0 {
+            self.init_inode_bitmap(g, gd)
+        } else {
+            self.read_bitmap(self.gd_u32(gd, 0x04, 0x24), bytes)
+        }
+    }
+
     fn group_start(&self, g: u32) -> u64 {
         self.first_data_block as u64 + g as u64 * self.blocks_per_group as u64
     }
@@ -360,7 +481,7 @@ impl Ext {
             }
             let mut gd = self.read_gd(g)?;
             let nblocks = self.group_blocks(g);
-            let mut bmp = self.read_bitmap(self.gd_u32(&gd, 0x00, 0x20), self.block_size as usize)?;
+            let mut bmp = self.block_bitmap_for(g, &mut gd)?;
             let mut changed = false;
             let mut free_here = self.gd_free_blocks(&gd);
             let mut i = 0u64;
@@ -446,7 +567,7 @@ impl Ext {
         }
         for (g, list) in per_group {
             let mut gd = self.read_gd(g)?;
-            let mut bmp = self.read_bitmap(self.gd_u32(&gd, 0x00, 0x20), self.block_size as usize)?;
+            let mut bmp = self.block_bitmap_for(g, &mut gd)?;
             let mut free_here = self.gd_free_blocks(&gd);
             for b in &list {
                 let idx = (b - self.group_start(g)) as usize;
@@ -473,8 +594,7 @@ impl Ext {
             if std::env::var_os("EXT_DEBUG").is_some() {
                 eprintln!("[ext] inode alloc group {} gd_free={}", g, self.gd_free_inodes(&gd));
             }
-            let bytes = (self.inodes_per_group as usize + 7) / 8;
-            let mut bmp = self.read_bitmap(self.gd_u32(&gd, 0x04, 0x24), bytes)?;
+            let mut bmp = self.inode_bitmap_for(g, &mut gd)?;
             for bit in 0..self.inodes_per_group as usize {
                 let byte = bit / 8;
                 if byte >= bmp.len() {
@@ -517,8 +637,7 @@ impl Ext {
         let g = (ino - 1) / self.inodes_per_group;
         let bit = ((ino - 1) % self.inodes_per_group) as usize;
         let mut gd = self.read_gd(g)?;
-        let bytes = (self.inodes_per_group as usize + 7) / 8;
-        let mut bmp = self.read_bitmap(self.gd_u32(&gd, 0x04, 0x24), bytes)?;
+        let mut bmp = self.inode_bitmap_for(g, &mut gd)?;
         let byte = bit / 8;
         if byte < bmp.len() {
             bmp[byte] &= !(1 << (bit % 8));
@@ -788,23 +907,16 @@ impl Ext {
     }
 
     fn write_data(&self, ino: u32, inode: &mut [u8], data: &[u8]) -> Result<()> {
-        if rd_le32(inode, 32) & 0x1000_0000 != 0 {
-            // mirror ext4_destroy_inline_data_nolock(): drop the system.data xattr,
-            // wipe the 60 inline bytes, then behave like an empty extent tree
-            self.drop_inline_xattr(inode)?;
-            let flags = (rd_le32(inode, 32) & !0x1000_0000) | EXT4_EXTENTS_FL;
-            inode[32..36].copy_from_slice(&flags.to_le_bytes());
-            inode[40..100].fill(0);
-        }
-        let old = self.inode_blocks(inode)?;
-        self.free_blocks(&old)?;
-        let meta_old = self.extent_meta_blocks(inode)?;
-        if !meta_old.is_empty() {
-            self.free_blocks(&meta_old)?;
-        }
+        let inline = rd_le32(inode, 32) & 0x1000_0000 != 0;
+        // Allocate the new mapping first and only release the old one after the
+        // inode has been written: a full volume must not leave a dangling inode.
+        let (old, meta_old) = if inline {
+            (Vec::new(), Vec::new())
+        } else {
+            (self.inode_blocks(inode)?, self.extent_meta_blocks(inode)?)
+        };
         let nblocks = (data.len() as u64 + self.block_size as u64 - 1) / self.block_size as u64;
         let blocks = self.alloc_blocks(nblocks)?;
-        // group allocated blocks into runs
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for b in &blocks {
             match runs.last_mut() {
@@ -826,8 +938,27 @@ impl Ext {
         inode[12..16].copy_from_slice(&t.to_le_bytes());
         inode[16..20].copy_from_slice(&t.to_le_bytes());
         let sectors = (nblocks * self.block_size as u64) / 512;
-        self.set_extents(ino, inode, &runs, data.len() as u64, sectors)?;
+        let built = (|| -> Result<()> {
+            self.set_extents(ino, inode, &runs, data.len() as u64, sectors)?;
+            if inline {
+                // the extent root is already in i_block; drop the xattr payload
+                self.drop_inline_xattr(inode)?;
+                let flags = (rd_le32(inode, 32) & !0x1000_0000) | EXT4_EXTENTS_FL;
+                inode[32..36].copy_from_slice(&flags.to_le_bytes());
+            }
+            Ok(())
+        })();
+        if let Err(e) = built {
+            self.free_blocks(&blocks)?;
+            return Err(e);
+        }
         self.write_inode(ino, inode)?;
+        if !old.is_empty() {
+            self.free_blocks(&old)?;
+        }
+        if !meta_old.is_empty() {
+            self.free_blocks(&meta_old)?;
+        }
         Ok(())
     }
 
@@ -1318,14 +1449,16 @@ impl Ext {
             self.write_inode(pino, &mut prow)?;
         }
         self.dir_remove(pino, &name)?;
-        let blocks = self.inode_blocks(&raw)?;
-        self.free_blocks(&blocks)?;
-        let meta = self.extent_meta_blocks(&raw)?;
-        if !meta.is_empty() {
-            self.free_blocks(&meta)?;
-        }
         let links = rd_le16(&raw, 26);
         if is_dir || links <= 1 {
+            // last link gone: the data blocks (and the extent tree) die with it.
+            // With links > 1 the blocks are shared, so they must stay allocated.
+            let blocks = self.inode_blocks(&raw)?;
+            self.free_blocks(&blocks)?;
+            let meta = self.extent_meta_blocks(&raw)?;
+            if !meta.is_empty() {
+                self.free_blocks(&meta)?;
+            }
             // clear the inode body before releasing it, otherwise stale extent
             // pointers keep the freed blocks "in use" for fsck
             self.free_inode(ino)?;

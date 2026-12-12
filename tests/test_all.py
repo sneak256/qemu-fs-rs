@@ -23,9 +23,10 @@ def _which(name):
     return shutil.which(name)
 
 
-def _run(argv):
+def _run(argv, rc=False):
     p = subprocess.run(argv, capture_output=True, text=True)
-    return p.returncode, (p.stdout or "") + (p.stderr or "")
+    text = (p.stdout or "") + (p.stderr or "")
+    return p.returncode, text
 
 
 def check(name, cond, detail=""):
@@ -599,6 +600,196 @@ def t_extract_traversal():
             shutil.rmtree(out)
 
 
+
+def _mkfs_ext4(path, size):
+    if not _which("mkfs.ext4") or not _which("e2fsck"):
+        return False
+    with open(path, "wb") as f:
+        f.truncate(size)
+    _run(["mkfs.ext4", "-q", "-F", path])
+    return True
+
+
+def t_ext4_uninit_groups():
+    """Writing past group 0 must not hand out BLOCK_UNINIT metadata."""
+    print("ext4 uninit groups")
+    work = os.path.join(IMG, "_ext4_uninit.img")
+    try:
+        if not _mkfs_ext4(work, 512 * 1024 * 1024):
+            print("  SKIP ext4 uninit groups (no mkfs.ext4/e2fsck)")
+            return
+        fs = q.open(work).filesystem()
+        payload = pattern(40 * 1024 * 1024, b"UNINITGRP")
+        fs.create("/big.bin", payload)
+        back = q.open(work).filesystem().read_file("/big.bin")
+        check("ext4 uninit write data", back == payload, str(len(back)))
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("ext4 uninit fsck clean", rc == 0, out[-200:])
+        fs = q.open(work).filesystem()
+        fs.remove("/big.bin")
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("ext4 uninit fsck after delete", rc == 0, out[-200:])
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
+def t_ext4_hardlink_delete():
+    """Unlinking one of two links must keep the shared data blocks allocated."""
+    print("ext4 hard link delete")
+    work = os.path.join(IMG, "_ext4_link.img")
+    try:
+        if not _mkfs_ext4(work, 32 * 1024 * 1024) or not _which("debugfs"):
+            print("  SKIP ext4 hard link (no mkfs.ext4/debugfs/e2fsck)")
+            return
+        keep = pattern(5000, b"LINKED")
+        src = os.path.join(IMG, "_link_payload")
+        open(src, "wb").write(keep)
+        _run(["debugfs", "-w", "-R", f"write {src} /a.txt", work])
+        _, out = _run(["debugfs", "-R", "stat /a.txt", work])
+        ino = out.split("Inode:")[1].split()[0]
+        _run(["debugfs", "-w", "-R", "ln /a.txt /b.txt", work])
+        _run(["debugfs", "-w", "-R", f"sif <{ino}> links_count 2", work])
+        fs = q.open(work).filesystem()
+        fs.remove("/a.txt")
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("ext4 hardlink fsck after one unlink", rc == 0, out[-200:])
+        check("ext4 hardlink data intact", fs.read_file("/b.txt") == keep, str(fs.read_file("/b.txt")[:8]))
+        fs.remove("/b.txt")
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("ext4 hardlink fsck after both", rc == 0, out[-200:])
+    finally:
+        for f in (work, os.path.join(IMG, "_link_payload")):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def t_qcow2_zero_cluster():
+    """A zero cluster must read as zeros, never fall through to the backing file."""
+    print("qcow2 zero cluster")
+    cluster = 65536
+    base = os.path.join(IMG, "_zero_backing.raw")
+    path = os.path.join(IMG, "_zero.qcow2")
+    try:
+        open(base, "wb").write(pattern(cluster * 2, b"BACKINGDATA"))
+        name = os.path.basename(base).encode()
+        l1_off, rfc_off, l2_off, bname_off = cluster, 2 * cluster, 3 * cluster, 4 * cluster
+        head = bytearray(7 * cluster)
+        struct.pack_into(">IIQIIQIIQQIIQ", head, 0, 0x514649FB, 3, bname_off, len(name),
+                         16, 2 * cluster, 0, 1, l1_off, rfc_off, 1, 0, 0)
+        struct.pack_into(">QQQII", head, 72, 0, 0, 0, 4, 104)
+        head[bname_off:bname_off + len(name)] = name
+        struct.pack_into(">Q", head, l1_off, l2_off | (1 << 63))
+        struct.pack_into(">Q", head, rfc_off, 5 * cluster)
+        struct.pack_into(">Q", head, 5 * cluster, 6 * cluster)
+        struct.pack_into(">Q", head, l2_off + 0, 1)   # ZERO_PLAIN over a backing file
+        struct.pack_into(">Q", head, l2_off + 8, 0)   # unallocated -> backing
+        open(path, "wb").write(bytes(head))
+        img = q.open(path)
+        check("qcow2 zero cluster reads zero", img.read(0, 64) == bytes(64), repr(img.read(0, 16)))
+        expect = pattern(cluster * 2, b"BACKINGDATA")[cluster:cluster + 11]
+        check("qcow2 unallocated reads backing", img.read(cluster, 11) == expect, repr(img.read(cluster, 11)))
+    finally:
+        for f in (base, path):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def _fat12_image(path):
+    """Minimal 1.44 MB FAT12 volume with /SUB/IN.TXT written by hand."""
+    ss, total, res, nfat, fatsec, rootent = 512, 2880, 1, 2, 9, 224
+    rootsec = rootent * 32 // ss
+    data_start = res + nfat * fatsec + rootsec
+    img = bytearray(total * ss)
+    bs = bytearray(ss)
+    bs[0:3] = b"\xEB\x3C\x90"
+    bs[3:11] = b"MSDOS5.0"
+    struct.pack_into("<HBHBHHBHHHII", bs, 11, ss, 1, res, nfat, rootent, total, 0xF0, fatsec, 18, 2, 0, 0)
+    bs[38] = 0x29
+    struct.pack_into("<I", bs, 39, 0x12345678)
+    bs[43:54] = b"NO NAME    "
+    bs[54:62] = b"FAT12   "
+    bs[510:512] = b"\x55\xAA"
+    img[0:ss] = bs
+
+    def setfat(n, v):
+        for f in range(nfat):
+            off = (res + f * fatsec) * ss
+            i = off + n * 3 // 2
+            cur = img[i] | (img[i + 1] << 8)
+            cur = (cur & 0x000F) | ((v & 0xFFF) << 4) if n & 1 else (cur & 0xF000) | (v & 0xFFF)
+            img[i] = cur & 0xFF
+            img[i + 1] = (cur >> 8) & 0xFF
+
+    for n, v in ((0, 0xFF0), (1, 0xFFF), (2, 0xFFF), (3, 0xFFF)):
+        setfat(n, v)
+
+    def ent(name, attr, clus, size):
+        e = bytearray(32)
+        base, _, ext = name.upper().partition(".")
+        e[0:11] = (base.ljust(8)[:8] + ext.ljust(3)[:3]).ljust(11)[:11].encode()
+        e[11] = attr
+        struct.pack_into("<H", e, 26, clus)
+        struct.pack_into("<I", e, 28, size)
+        return bytes(e)
+
+    root = (res + nfat * fatsec) * ss
+    img[root:root + 32] = ent("SUB", 0x10, 2, 0)
+    c2 = (data_start + 0) * ss
+    img[c2:c2 + 32] = b"." + b" " * 10 + b"\x10" + b"\0" * 20
+    img[c2 + 32:c2 + 64] = b".." + b" " * 9 + b"\x10" + b"\0" * 20
+    img[c2 + 64:c2 + 96] = ent("IN.TXT", 0x20, 3, 12)
+    c3 = (data_start + 1) * ss
+    img[c3:c3 + 12] = b"hello fat12\n"
+    open(path, "wb").write(bytes(img))
+
+
+def t_fat12_subdir():
+    print("fat12 subdirectory")
+    path = os.path.join(IMG, "_fat12.img")
+    try:
+        _fat12_image(path)
+        fs = q.open(path).filesystem()
+        check("fat12 root lists SUB", [e.name for e in fs.ls("/")] == ["SUB"], str([e.name for e in fs.ls("/")]))
+        check("fat12 subdir lists file", [e.name for e in fs.ls("/SUB")] == ["IN.TXT"], str([e.name for e in fs.ls("/SUB")]))
+        check("fat12 subdir read", fs.read_file("/SUB/IN.TXT") == b"hello fat12\n")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def t_fat_overwrite():
+    """Overwrite must keep the old chain readable until the new one is committed."""
+    print("fat overwrite")
+    base = os.path.join(IMG, "fat32.img")
+    if not os.path.exists(base):
+        print("  SKIP fat overwrite (no fat32.img)")
+        return
+    work = os.path.join(IMG, "_fat_over.img")
+    shutil.copyfile(base, work)
+    try:
+        fs = q.open(work).filesystem()
+        fs.create("/a.bin", pattern(300000, b"AA"))
+        fs.create("/a.bin", pattern(1000, b"BB"))
+        check("fat overwrite shrink", fs.read_file("/a.bin") == pattern(1000, b"BB"))
+        fs.create("/a.bin", pattern(400000, b"CC"))
+        check("fat overwrite grow", fs.read_file("/a.bin") == pattern(400000, b"CC"))
+        fs.create("/keep.bin", pattern(200000, b"KK"))
+        try:
+            fs.create("/fill.bin", pattern(63 * 1024 * 1024, b"FF"))
+        except Exception:
+            pass
+        try:
+            fs.create("/keep.bin", pattern(20 * 1024 * 1024, b"GG"))
+            check("fat full volume rejects grow", False, "no error")
+        except Exception as exc:
+            check("fat full volume rejects grow", "no space" in str(exc), str(exc)[:60])
+        check("fat old file intact on ENOSPC", fs.read_file("/keep.bin") == pattern(200000, b"KK"))
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
     t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)
@@ -635,6 +826,11 @@ def main():
     t_ntfs_compressed_read()
     t_ntfs_lznt1()
     t_ntfs_ads()
+    t_ext4_uninit_groups()
+    t_ext4_hardlink_delete()
+    t_qcow2_zero_cluster()
+    t_fat12_subdir()
+    t_fat_overwrite()
     t_errors()
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     if FAILED:

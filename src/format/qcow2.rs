@@ -359,7 +359,13 @@ impl Qcow2 {
         if entry & OFLAG_COMPRESSED != 0 {
             return self.decompress(entry, out);
         }
-        if entry & OFLAG_ZERO != 0 || (entry & L2E_OFFSET_MASK) == 0 {
+        // QCOW2_CLUSTER_ZERO_PLAIN / ZERO_ALLOC: the cluster is explicitly zero,
+        // it must not fall through to the backing file
+        if entry & OFLAG_ZERO != 0 {
+            out.fill(0);
+            return Ok(());
+        }
+        if (entry & L2E_OFFSET_MASK) == 0 {
             return self.read_unallocated(cluster_index, out);
         }
         self.dev.read_at(out, entry & L2E_OFFSET_MASK)

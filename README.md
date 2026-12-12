@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.1.0-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.4.2-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -67,6 +67,15 @@ fs = img.filesystem(1)               # 指定第 1 个分区
 print(fs.stat("/var/log/syslog").mtime)
 ```
 
+
+### 0.4.2 写入路径修复
+
+- ext4：遇到 `BLOCK_UNINIT` / `INODE_UNINIT` 块组时，按内核 `ext4_init_block_bitmap()` 现场重建位图（超级块 + GDT + 保留 GDT + 块位图 + inode 位图 + inode 表，尾部越界位全置 1），不再把元数据块当空闲块分配；`meta_bg` 卷直接拒写。
+- ext4：`unlink` 先读 `i_links_count`，只有最后一个链接才释放数据块与 extent 树，硬链接不再提前释放共享块。
+- ext4：覆盖写改为「先分配新链并写入数据 → 写 inode → 最后释放旧链」，磁盘满时旧文件保持完好。
+- FAT：覆盖写同样改为先分配后释放，并把 LFN 判定放在卷标位检查之前（此前覆盖写找不到目录槽）。
+- FAT12：子目录改为沿簇链读到 EOC（目录项 size 恒为 0，原实现只读 1 字节）。
+- qcow2：`OFLAG_ZERO`（ZERO_PLAIN / ZERO_ALLOC）必须读零，不再回落到 backing 文件。
 
 ## 与内核源码的核对
 
@@ -191,7 +200,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 156 passed, 0 failed
+python3 tests/test_all.py        # 171 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。

@@ -171,7 +171,10 @@ impl Fat {
                 let n = self.root_entries as u64 * 32;
                 read_vec(&*self.dev, self.root_dir_offset, n as usize)?
             } else {
-                self.read_chain(start_cluster, size_hint.max(1))?.to_vec()
+                // directory entries always report size 0, so follow the chain to
+                // EOC instead of trusting the hint (FAT12 subdirectories)
+                let _ = size_hint;
+                self.read_chain(start_cluster, u64::MAX)?.to_vec()
             }
         } else {
             self.read_chain(start_cluster, u64::MAX)?.to_vec()
@@ -806,12 +809,9 @@ impl Fat {
             if e[0] == 0 {
                 break;
             }
-            if e[0] == 0xe5 || e[11] & 0x08 != 0 {
-                lfn.clear();
-                assembled.clear();
-                continue;
-            }
             if e[11] == 0x0f {
+                // LFN entries also set bit 0x08, so handle them before the
+                // volume-label/deleted check below
                 let mut s = String::new();
                 for (o, l) in [(1usize, 10usize), (14, 12), (28, 4)] {
                     for k in 0..l / 2 {
@@ -826,13 +826,18 @@ impl Fat {
                 lfn.push(i);
                 continue;
             }
+            if e[0] == 0xe5 || e[11] & 0x08 != 0 {
+                lfn.clear();
+                assembled.clear();
+                continue;
+            }
             let short = Self::slot_name(&[{
                 let mut a = [0u8; 32];
                 a.copy_from_slice(e);
                 a
             }][0]);
             let nm = if assembled.is_empty() { short } else { assembled.clone() };
-            if nm == want {
+            if nm.eq_ignore_ascii_case(&want) {
                 target = Some(i);
                 break;
             }
@@ -879,11 +884,15 @@ impl Fat {
             if e.is_dir {
                 return Err(Error::new(format!("fat: {path} is a directory")));
             }
-            self.free_chain(e.start_cluster)?;
+            let old_first = e.start_cluster;
             let clusters = (data.len() as u64 + self.cluster_size as u64 - 1) / self.cluster_size as u64;
+            // allocate and write first, update the entry, and only then release
+            // the old chain: a full volume must not destroy the existing file
             let first = self.alloc_chain(clusters)?;
             self.write_chain(first, data)?;
-            return self.update_entry(pdir, &name, first, data.len() as u32);
+            self.update_entry(pdir, &name, first, data.len() as u32)?;
+            self.free_chain(old_first)?;
+            return Ok(());
         }
         let clusters = (data.len() as u64 + self.cluster_size as u64 - 1) / self.cluster_size as u64;
         let first = self.alloc_chain(clusters)?;
