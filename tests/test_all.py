@@ -560,6 +560,45 @@ def t_write_ext4_fragmented():
         os.remove(work)
 
 
+
+def t_extract_traversal():
+    src = os.path.join(IMG, "ext4.img")
+    if not os.path.exists(src):
+        print("  SKIP extract traversal (no image)")
+        return
+    work = os.path.join(IMG, "_extract_trav.img")
+    shutil.copyfile(src, work)
+    out = os.path.join(IMG, "_extract_trav_out")
+    try:
+        fs = q.open(work).filesystem()
+        fs.create("/evil", b"x")
+        blob = bytearray(open(work, "rb").read())
+        pat = b"\x04\x01evil"
+        i = blob.find(pat)
+        if i < 0:
+            print("  SKIP extract traversal (dirent not found)")
+            return
+        blob[i:i + len(pat)] = b"\x07\x01../evil"
+        open(work, "wb").write(blob)
+        fs = q.open(work).filesystem()
+        if os.path.isdir(out):
+            shutil.rmtree(out)
+        os.makedirs(out)
+        before = set(os.listdir(IMG))
+        try:
+            fs.extract(out)
+            check("extract rejects ../ name", False, "no error raised")
+        except Exception as exc:
+            check("extract rejects ../ name", "unsafe entry name" in str(exc), str(exc)[:80])
+        check("extract wrote nothing outside", set(os.listdir(IMG)) - before == set())
+    finally:
+        for f in (work,):
+            if os.path.exists(f):
+                os.remove(f)
+        if os.path.isdir(out):
+            shutil.rmtree(out)
+
+
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
     t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)
@@ -591,6 +630,7 @@ def main():
     t_write_ext4_dirs()
     t_write_ext4_htree()
     t_ext4_journal_replay()
+    t_extract_traversal()
     t_write_ext4_fragmented()
     t_ntfs_compressed_read()
     t_ntfs_lznt1()

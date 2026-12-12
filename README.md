@@ -191,7 +191,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 154 passed, 0 failed
+python3 tests/test_all.py        # 156 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。
@@ -201,6 +201,7 @@ python3 tests/test_all.py        # 154 passed, 0 failed
 ## 已知限制
 
 - **写入范围**：只写文件系统层，不实现镜像创建、快照切换、qcow2 refcount 维护（写 qcow2 内部文件系统时，镜像格式层只做线性映射）。
+- **`extract` 按不可信输入处理目录项名**：镜像里的名字可能是 `..` 或带 `/`（伪造卷可以这么写），这类条目会被拒绝并报错，避免把文件写到目标目录之外。
 - **不提供挂载**：没有 `/dev/fuse` 特权就无法挂载成目录，改用 `extract` / `import_tree` 在宿主目录与镜像之间搬文件。
 - **ext4 写入**：要求 `metadata_csum`（没有它的 `gdt_csum` 卷拒绝写）。extent 树按任意层构造（每层 340 项，直到根 4 个槽位够用，最多 depth 5；叶子与索引块尾都带 crc32c 校验、i_blocks 计入元数据块、重写时回收旧索引块），实测单目录 700 个文件、200 段的 140 KB 碎片文件均通过 `e2fsck`。`htree` 索引目录（`INDEX_FL`）写入时整目录按条目重排成线性目录并清掉索引标志（不维护 dx 哈希树），读出内容不变、`e2fsck` 干净。**日志回放已实现**：`s_state` 非 clean 或带 `INCOMPAT_RECOVER` 时，打开镜像会先按 `fs/jbd2/recovery.c` 做两遍扫描（先找出最后一个带 commit 的事务，再回放描述符块里的数据块），遵守 revoke 记录与 escaped 块（首 4 字节被替换成 0 的块要还原成 magic），支持 tag v1/v2/v3 三种格式与 64 位块号；回放后清空 journal（`s_start=0`、序列号前移、重算 jbd2 超级块 crc32c）、置 `s_state` clean 并清掉 `INCOMPAT_RECOVER`。校验和只做结构校验不拒收，避免误判内核写入的 v2/v3 日志。
 - **NTFS 写入**：可以建文件/目录、覆盖写、在索引根满时新建 `$INDEX_ALLOCATION` 块；**不支持删除**（需要 B+ 树再平衡），也不写压缩/EFS/reparse 属性。

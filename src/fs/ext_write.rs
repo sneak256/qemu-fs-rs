@@ -364,7 +364,7 @@ impl Ext {
             let mut changed = false;
             let mut free_here = self.gd_free_blocks(&gd);
             let mut i = 0u64;
-            while i < nblocks && got.len() as u64 <= count {
+            while i < nblocks && (got.len() as u64) < count {
                 let bit = i as usize;
                 let byte = bit / 8;
                 if byte >= bmp.len() {
@@ -391,8 +391,8 @@ impl Ext {
                         bmp[bb] |= 1 << ((start + k) % 8);
                         got.push(self.group_start(g) + start + k);
                     }
-                    free_here -= run;
-                    free_total -= run;
+                    free_here = free_here.saturating_sub(run);
+                    free_total = free_total.saturating_sub(run);
                     changed = true;
                 } else {
                     i += 1;
@@ -404,6 +404,11 @@ impl Ext {
             }
         }
         if got.len() as u64 != count {
+            // roll back: the bitmap already marks these as used, so leaving them
+            // behind would leak blocks that no inode points at
+            if !got.is_empty() {
+                self.free_blocks(&got)?;
+            }
             return Err(Error::new(format!(
                 "ext: not enough free blocks (wanted {count}, got {})",
                 got.len()

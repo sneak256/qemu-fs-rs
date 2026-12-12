@@ -389,10 +389,26 @@ impl FsKind {
     }
 
     /// Copy the whole tree out to a host directory.
+    ///
+    /// Entry names come from the image, so they are treated as untrusted: a
+    /// crafted filesystem can carry a name like `..` or `a/b` and make the
+    /// extraction write outside `dest`. Such entries are rejected.
     pub fn extract(&self, dest: &std::path::Path) -> Result<usize> {
+        fn safe_name(name: &str) -> bool {
+            !name.is_empty()
+                && name != "."
+                && name != ".."
+                && !name.contains(['/', '\\', '\0'])
+        }
         fn walk(fs: &FsKind, path: &str, out: &std::path::Path, n: &mut usize) -> Result<()> {
             std::fs::create_dir_all(out)?;
             for e in fs.list(path)? {
+                if !safe_name(&e.name) {
+                    return Err(Error::new(format!(
+                        "extract: refusing unsafe entry name {:?} under {}",
+                        e.name, path
+                    )));
+                }
                 let target = out.join(&e.name);
                 if e.is_dir {
                     std::fs::create_dir_all(&target)?;
