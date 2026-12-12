@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Ported from QEMU (see NOTICE); Copyright (c) 2003-2008 Fabrice Bellard and QEMU contributors.
 //! CLOOP (compressed loopback) reader — ported from QEMU `block/cloop.c`.
 
 use crate::io::*;

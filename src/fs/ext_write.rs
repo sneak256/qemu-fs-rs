@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! ext2/3/4 write support: create files and directories, rewrite contents,
 //! unlink. Metadata checksums (crc32c) are maintained so that `e2fsck -fn`
 //! stays clean. Writes go straight to the image (no journal transaction).
@@ -60,27 +61,24 @@ impl Ext {
     }
 
     pub fn writable(&self) -> bool {
-        if !self.dev.writable() || self.needs_recovery {
-            return false;
-        }
-        if self.feature_ro_compat & RO_COMPAT_GDT_CSUM != 0 && !self.metadata_csum() {
-            return false;
-        }
-        if self.feature_incompat & 0x10 != 0 {
-            // meta_bg moves descriptor tables into data groups; unsupported
-            return false;
-        }
-        true
+        self.check_writable().is_ok()
     }
 
+    /// The one and only write gate: `writable()` is just this check.
     fn check_writable(&self) -> Result<()> {
         if !self.dev.writable() {
             return Err(Error::new("ext: image is read-only"));
         }
         if self.needs_recovery {
             return Err(Error::new(
-                "ext: volume needs journal recovery (unclean unmount); replay it with `e2fsck -fy` or mount it read-only",
+                "ext: journal needs recovery (unclean unmount); open with replay_journal to replay it",
             ));
+        }
+        if self.feature_incompat & 0x10 != 0 {
+            return Err(Error::new("ext: meta_bg volumes are not supported for writing"));
+        }
+        if self.feature_ro_compat & 0x200 != 0 {
+            return Err(Error::new("ext: bigalloc volumes are not supported for writing"));
         }
         if self.feature_ro_compat & RO_COMPAT_GDT_CSUM != 0 && !self.metadata_csum() {
             return Err(Error::new(
@@ -731,6 +729,13 @@ impl Ext {
             }
             return Ok(out);
         }
+        // a fast symlink keeps its target inside i_block, so those 60 bytes are
+        // not block pointers and must never be handed to free_blocks()
+        let mode = rd_le16(inode, 0);
+        let size = rd_le32(inode, 4) as u64;
+        if mode & 0o120000 != 0 && size < 60 {
+            return Ok(out);
+        }
         let ptrs: Vec<u32> = (0..15).map(|i| rd_le32(inode, 40 + i * 4)).collect();
         for p in ptrs.iter().take(12) {
             if *p != 0 {
@@ -1316,12 +1321,26 @@ impl Ext {
         Ok(ino)
     }
 
+    fn check_name(name: &str) -> Result<()> {
+        if name.is_empty() {
+            return Err(Error::new("ext: empty file name"));
+        }
+        if name.len() > 255 {
+            return Err(Error::new(format!(
+                "ext: file name is {} bytes, the on-disk limit is 255",
+                name.len()
+            )));
+        }
+        if name.contains('/') || name.contains('\0') {
+            return Err(Error::new("ext: file name contains an illegal character"));
+        }
+        Ok(())
+    }
+
     pub fn create_file(&self, path: &str, data: &[u8]) -> Result<()> {
         self.check_writable()?;
         let (parent, name) = Self::split(path);
-        if name.is_empty() {
-            return Err(Error::new("ext: bad file name"));
-        }
+        Self::check_name(&name)?;
         let pino = self.resolve_ino(&parent)?;
         let existing = self.lookup(pino, &name)?;
         let ino = match existing {
@@ -1363,9 +1382,7 @@ impl Ext {
     pub fn mkdir(&self, path: &str) -> Result<()> {
         self.check_writable()?;
         let (parent, name) = Self::split(path);
-        if name.is_empty() {
-            return Err(Error::new("ext: bad directory name"));
-        }
+        Self::check_name(&name)?;
         let pino = self.resolve_ino(&parent)?;
         if self.lookup(pino, &name)?.is_some() {
             return Err(Error::new(format!("ext: {path} already exists")));
@@ -1675,6 +1692,75 @@ impl Ext {
         Ok(replayed)
     }
 
+
+    /// Verify the jbd2 superblock and per-block checksums before replaying.
+    /// A checksum failure means the log is corrupt; the caller decides whether
+    /// to force the replay anyway.
+    pub(crate) fn verify_journal_checksums(&self) -> Result<()> {
+        let sb = self.read_sb()?;
+        let ino = rd_le32(&sb, 0xe0);
+        if ino == 0 {
+            return Ok(());
+        }
+        let raw = self.inode_raw(ino)?;
+        let jdata = self.inode_data(&raw)?;
+        let bs = self.block_size as usize;
+        if jdata.len() < bs * 2 {
+            return Err(Error::new("ext: journal is too small"));
+        }
+        let jb = |i: usize| -> &[u8] { &jdata[i * bs..(i + 1) * bs] };
+        let jsb = jb(0);
+        if be32(jsb, 0) != JBD2_MAGIC || be32(jsb, 4) != JBD2_SB_V2 {
+            return Err(Error::new("ext: bad journal superblock"));
+        }
+        let csum_type = jsb[0x50];
+        if csum_type == 0 {
+            return Ok(());
+        }
+        let n = jsb.len().min(1024);
+        let mut probe = jsb[..n].to_vec();
+        let want = be32(jsb, 0xfc);
+        probe[0xfc.min(n - 4)..0xfc.min(n - 4) + 4].fill(0);
+        let got = crc32c(!0u32, &probe);
+        if got != want {
+            return Err(Error::new(format!(
+                "ext: journal superblock checksum mismatch (stored {want:08x}, computed {got:08x}); pass force to replay anyway"
+            )));
+        }
+        let maxlen = be32(jsb, 0x10) as usize;
+        let mut blk = be32(jsb, 0x1c) as usize;
+        let mut seq = be32(jsb, 0x18);
+        while blk < maxlen {
+            if blk >= jdata.len() / bs {
+                break;
+            }
+            let h = jb(blk);
+            if be32(h, 0) != JBD2_MAGIC || be32(h, 8) != seq {
+                break;
+            }
+            let kind = be32(h, 4);
+            if kind == JBD2_COMMIT {
+                let mut b = h.to_vec();
+                let stored = be32(&b, 16);
+                b[12..20].fill(0);
+                let got = crc32c(!0u32, &b);
+                if got != stored {
+                    return Err(Error::new(format!(
+                        "ext: journal commit block checksum mismatch (stored {stored:08x}, computed {got:08x}); pass force to replay anyway"
+                    )));
+                }
+            }
+            if kind == JBD2_COMMIT {
+                seq += 1;
+            }
+            blk += 1;
+            if blk >= maxlen {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// clear the log and mark the volume clean, then drop INCOMPAT_RECOVER
     fn finish_recovery(&self, sb: &[u8], next_sequence: u32) -> Result<()> {
         let sb = sb.to_vec();
@@ -1692,7 +1778,10 @@ impl Ext {
                     // jbd2_superblock_csum(): crc32c(~0) over the whole
                     // journal_superblock_t with s_checksum zeroed
                     jsb[0xfc..0x100].fill(0);
-                    let c = crc32c(!0u32, &jsb);
+                    // jbd2_superblock_csum() hashes sizeof(journal_superblock_t),
+                    // i.e. 1024 bytes, not the whole journal block
+                    let n = jsb.len().min(1024);
+                    let c = crc32c(!0u32, &jsb[..n]);
                     jsb[0xfc..0x100].copy_from_slice(&c.to_be_bytes());
                 }
                 // journal block 0 lives at the first block of the journal file

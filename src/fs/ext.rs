@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Read-only ext2/ext3/ext4 filesystem driver (extents + indirect blocks).
 
 use crate::io::*;
@@ -56,8 +57,26 @@ struct GroupDesc {
     flags: u16,
 }
 
+/// Open options for ext2/3/4 volumes.
+///
+/// The default is strictly read-only: an unclean volume is *not* touched,
+/// `writable()` stays false and every write is refused. Journal replay is
+/// opt-in because it mutates the image.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenOptions {
+    /// replay committed jbd2 transactions if the volume needs recovery
+    pub replay_journal: bool,
+    /// replay even when the journal checksums do not verify
+    pub force: bool,
+}
+
+
 impl Ext {
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Ext> {
+        Self::open_with(dev, OpenOptions::default())
+    }
+
+    pub fn open_with(dev: Arc<dyn BlockDevice>, opts: OpenOptions) -> Result<Ext> {
         let sb = read_vec(&*dev, 1024, 1024)?;
         if rd_le16(&sb, 0x38) != 0xef53 {
             return Err(Error::new("ext: bad superblock magic"));
@@ -143,9 +162,14 @@ impl Ext {
             has_inline_data,
             needs_recovery,
         };
-        if ext.needs_recovery && ext.dev.writable() {
+        if ext.needs_recovery && opts.replay_journal && ext.dev.writable() {
             // offline jbd2 replay, same precondition as mount: the log holds
-            // committed transactions that must land before we touch metadata
+            // committed transactions that must land before we touch metadata.
+            // Verify first: a corrupt log must not be allowed to scribble over
+            // the filesystem unless the caller explicitly forces it.
+            if !opts.force {
+                ext.verify_journal_checksums()?;
+            }
             match ext.replay_journal() {
                 Ok(n) => {
                     ext.needs_recovery = false;
@@ -296,7 +320,9 @@ impl Ext {
 
     pub(crate) fn inode_data(&self, inode: &[u8]) -> Result<Vec<u8>> {
         let mode = rd_le16(inode, 0) & S_IFMT;
-        let size = rd_le32(inode, 4) as u64 | ((rd_le32(inode, 108) as u64) << 32);
+        // a crafted i_size must never allocate or read past the volume
+        let vol_bytes = self.blocks_count.saturating_mul(self.block_size as u64);
+        let size = (rd_le32(inode, 4) as u64 | ((rd_le32(inode, 108) as u64) << 32)).min(vol_bytes);
         if mode == S_IFLNK && size < 60 && rd_le32(inode, 28) == 0 {
             return Ok(inode[40..40 + size as usize].to_vec());
         }
@@ -304,7 +330,7 @@ impl Ext {
             return self.inline_payload(inode, size);
         }
         let nblocks = (size + self.block_size as u64 - 1) / self.block_size as u64;
-        let mut out = Vec::with_capacity(size as usize);
+        let mut out = Vec::with_capacity((size as usize).min(1 << 20));
         for b in 0..nblocks {
             match self.block_map(inode, b)? {
                 Some(p) => {

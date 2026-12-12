@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Ported from QEMU (see NOTICE); Copyright (c) 2003-2008 Fabrice Bellard and QEMU contributors.
 //! Bochs "growing" redolog reader — ported from QEMU `block/bochs.c`.
 
 use crate::io::*;

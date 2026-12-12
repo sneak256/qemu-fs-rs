@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.0-or-later
+// Ported from QEMU; see NOTICE for the exact source files and copyright holders.
 //! VHDX reader — ported from QEMU `block/vhdx.c` / `block/vhdx.h`.
 //!
 //! Handles fixed/dynamic VHDX payload blocks (2 MiB or 32 MiB block size).

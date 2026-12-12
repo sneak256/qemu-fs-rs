@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.0-or-later
+// Ported from QEMU; see NOTICE for the exact source files and copyright holders.
 //! QED (QEMU Enhanced Disk) reader — ported from QEMU `block/qed.c`,
 //! `block/qed-cluster.c`, `block/qed-table.c`.
 

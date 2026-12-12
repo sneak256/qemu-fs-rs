@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Ported from QEMU block/vdi.c, Copyright (c) 2007 Alexander Graf (GPL-2.0-or-later).
 //! VDI (VirtualBox) reader — ported from QEMU `block/vdi.c`.
 
 use crate::io::*;

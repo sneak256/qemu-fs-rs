@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Ported from QEMU (see NOTICE); Copyright (c) 2003-2008 Fabrice Bellard and QEMU contributors.
 //! VPC / VHD (Microsoft Virtual PC) reader — ported from QEMU `block/vpc.c`.
 
 use crate::io::*;

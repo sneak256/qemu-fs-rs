@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Ported from QEMU (see NOTICE); Copyright (c) 2003-2008 Fabrice Bellard and QEMU contributors.
 //! QCOW2 reader — ported from QEMU `block/qcow2.c`, `block/qcow2-cluster.c`
 //! and `block/qcow2-snapshot.c` (read path only).
 
@@ -302,11 +304,15 @@ impl Qcow2 {
                 )))
             }
         };
-        let n = out.len().min(data.len());
-        out[..n].copy_from_slice(&data[..n]);
-        if n < out.len() {
-            out[n..].fill(0);
+        // QEMU requires the inflated size to be exactly one cluster
+        if data.len() != out.len() {
+            return Err(Error::new(format!(
+                "qcow2: compressed cluster inflated to {} bytes, expected {}",
+                data.len(),
+                out.len()
+            )));
         }
+        out.copy_from_slice(&data);
         Ok(())
     }
 

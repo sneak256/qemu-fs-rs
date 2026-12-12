@@ -1,7 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Python bindings (PyO3).
 
 use crate::format;
-use crate::fs::{self, FsKind};
+use crate::fs::{self, ext::OpenOptions as ExtOpenOptions, FsKind};
+
+fn qemu_fs_ext_opts(replay: bool, force: bool) -> ExtOpenOptions {
+    ExtOpenOptions { replay_journal: replay, force }
+}
 use crate::io::{self, BlockDevice, SubDevice};
 use crate::partition;
 use pyo3::exceptions::PyRuntimeError;
@@ -192,12 +197,14 @@ impl Filesystem {
     }
 
     /// List a directory.
+    #[pyo3(signature = (path=None))]
     fn ls(&self, path: Option<&str>) -> PyResult<Vec<Entry>> {
         let p = path.unwrap_or("/");
         let v = self.fs.list(p).map_err(err)?;
         Ok(v.into_iter().map(Entry::from).collect())
     }
 
+    #[pyo3(signature = (path=None))]
     fn list(&self, path: Option<&str>) -> PyResult<Vec<Entry>> {
         self.ls(path)
     }
@@ -256,6 +263,7 @@ impl Filesystem {
     }
 
     /// Create (or overwrite) a regular file.
+    #[pyo3(signature = (path, data=None))]
     fn create(&self, path: &str, data: Option<Vec<u8>>) -> PyResult<()> {
         self.fs.create(path, &data.unwrap_or_default()).map_err(err)
     }
@@ -295,6 +303,7 @@ impl Filesystem {
     }
 
     /// Recursively walk a directory tree.
+    #[pyo3(signature = (path=None, max_depth=None))]
     fn walk(&self, path: Option<&str>, max_depth: Option<usize>) -> PyResult<Vec<Entry>> {
         let p = path.unwrap_or("/");
         let d = max_depth.unwrap_or(2).max(1).min(32);
@@ -354,6 +363,7 @@ impl Image {
         Ok(v)
     }
 
+    #[pyo3(signature = (sector, count=None))]
     fn read_sector(&self, sector: u64, count: Option<u64>) -> PyResult<Vec<u8>> {
         let n = count.unwrap_or(1);
         self.read(sector * 512, (n * 512) as usize)
@@ -378,7 +388,9 @@ impl Image {
 
     /// Open a filesystem. With no argument, the first partition holding a
     /// recognisable filesystem is used, falling back to the raw image.
-    fn filesystem(&self, partition: Option<usize>) -> PyResult<Filesystem> {
+    #[pyo3(signature = (partition=None, replay=false, force=false))]
+    fn filesystem(&self, partition: Option<usize>, replay: bool, force: bool) -> PyResult<Filesystem> {
+        let opts = qemu_fs_ext_opts(replay, force);
         if let Some(idx) = partition {
             let parts = partition::parse(&self.dev);
             let p = parts
@@ -391,17 +403,17 @@ impl Image {
                 p.length,
                 format!("partition{idx}"),
             ));
-            let k = fs::detect(dev).map_err(err)?;
+            let k = fs::detect_with(dev, opts).map_err(err)?;
             return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
         }
         for p in partition::parse(&self.dev) {
             let dev: Arc<dyn BlockDevice> =
                 Arc::new(SubDevice::new(self.dev.clone(), p.start, p.length, "partition"));
-            if let Ok(k) = fs::detect(dev) {
+            if let Ok(k) = fs::detect_with(dev, opts) {
                 return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
             }
         }
-        let k = fs::detect(self.dev.clone()).map_err(err)?;
+        let k = fs::detect_with(self.dev.clone(), opts).map_err(err)?;
         Ok(Filesystem { kind_name: k.kind().to_string(), fs: k })
     }
 

@@ -1,0 +1,39 @@
+qemu-fs
+=======
+
+This project contains Rust code ported from QEMU (https://www.qemu.org/).
+QEMU is Copyright (c) 2003-2008 Fabrice Bellard and the QEMU contributors.
+
+Files derived from MIT-licensed QEMU sources (SPDX: MIT):
+
+  src/format/qcow2.rs   <- block/qcow2.c, block/qcow2-cluster.c, block/qcow2-snapshot.c
+  src/format/qcow1.rs   <- block/qcow.c
+  src/format/vmdk.rs    <- block/vmdk.c
+  src/format/vpc.rs     <- block/vpc.c
+  src/format/bochs.rs   <- block/bochs.c
+  src/format/cloop.rs   <- block/cloop.c
+  src/format/dmg.rs     <- block/dmg.c
+  src/format/parallels.rs <- block/parallels.c
+
+Files derived from GPL-2.0-or-later QEMU sources (SPDX: GPL-2.0-or-later):
+
+  src/format/vdi.rs     <- block/vdi.c, Copyright (c) 2007 Alexander Graf
+
+Files derived from LGPL-2.0-or-later QEMU sources (SPDX: LGPL-2.0-or-later):
+
+  src/format/qed.rs     <- block/qed.c, block/qed-cluster.c, block/qed-table.c
+  src/format/vhdx.rs    <- block/vhdx.c, block/vhdx.h
+
+Everything else (src/io.rs, src/partition.rs, src/fs/*, src/py.rs, src/bin/*)
+is original work for this project, licensed GPL-2.0-or-later.
+
+The ext4 block-group initialisation in src/fs/ext_write.rs follows the on-disk
+format as implemented by the Linux kernel (ext4_init_block_bitmap() /
+ext4_init_inode_bitmap()); it is an independent implementation of the format,
+not a line-by-line copy of kernel code.
+
+The combined work is distributed under GPL-2.0-or-later; the MIT and LGPL parts
+keep their original licenses. Corresponding source for the LGPL parts is this
+repository.
+
+QEMU license texts: https://gitlab.com/qemu-project/qemu/-/blob/master/LICENSE

@@ -224,3 +224,12 @@ python3 tests/test_all.py        # 171 passed, 0 failed
 ## 许可
 
 QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是其 Rust 移植，因此同样以 **GPL-2.0-or-later** 发布。
+
+## 许可证
+
+本项目整体按 **GPL-2.0-or-later** 分发（`LICENSE`）。
+
+- 从 QEMU 移植的文件保留其原始许可证：qcow2/qcow/vmdk/vpc/bochs/cloop/dmg/parallels 为 MIT，vdi 为 GPL-2.0-or-later，qed/vhdx 为 LGPL-2.0-or-later；逐文件 SPDX 头 + `NOTICE` 列出来源与版权人。
+- `src/fs/*`、`src/io.rs`、`src/partition.rs`、`src/py.rs`、`src/bin/*` 为本项目原创，按 GPL-2.0-or-later 授权。
+- ext4 块组位图初始化是按磁盘格式独立实现的（对照内核 `ext4_init_block_bitmap()` 的语义），不是内核代码的逐行移植。
+- LGPL 部分的对应源码即本仓库。

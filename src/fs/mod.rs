@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Filesystem auto-detection and a uniform view over FAT / ext.
 
 pub mod ext;
@@ -37,10 +38,14 @@ fn mbr_fat_ok(b: &[u8]) -> bool {
 }
 
 pub fn detect(dev: Arc<dyn BlockDevice>) -> Result<FsKind> {
+    detect_with(dev, ext::OpenOptions::default())
+}
+
+pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<FsKind> {
     // ext family: magic 0xEF53 at offset 1024 + 0x38
     if let Ok(sb) = read_vec(&*dev, 0x438, 2) {
         if rd_le16(&sb, 0) == 0xef53 {
-            return Ok(FsKind::Ext(ext::Ext::open(dev)?));
+            return Ok(FsKind::Ext(ext::Ext::open_with(dev, opts)?));
         }
     }
     if let Ok(b) = read_vec(&*dev, 0, 512) {
@@ -146,43 +151,59 @@ impl FsKind {
     }
 
     /// Follow symbolic links segment by segment (max 40 hops).
+    /// Resolve symlinks with a real component stack: `.` and `..` are applied
+    /// to the stack (so `link -> /b/c` + `..` lands on `/b`, and `..` at the
+    /// root is clamped), never as string surgery.
     pub fn resolve(&self, path: &str, follow: bool) -> Result<String> {
         if !follow {
             return Ok(path.to_string());
         }
-        let mut resolved = String::new();
-        let mut pending: Vec<String> = path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect();
-        let mut hops = 0;
-        while let Some(part) = pending.first().cloned() {
-            let p = format!("{resolved}/{part}");
-            let st = self.stat(&p)?;
+        const MAX_HOPS: usize = 40;
+        const MAX_STEPS: usize = 4096;
+        let mut done: Vec<String> = Vec::new();
+        let mut pending: Vec<String> = path.split('/').filter(|c| !c.is_empty()).map(String::from).collect();
+        let mut hops = 0usize;
+        let mut steps = 0usize;
+        while !pending.is_empty() {
+            steps += 1;
+            if steps > MAX_STEPS {
+                return Err(Error::new("path has too many components (ELOOP)"));
+            }
+            let part = pending.remove(0);
+            match part.as_str() {
+                "." => continue,
+                ".." => {
+                    done.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            let mut full = String::new();
+            for c in done.iter() {
+                full.push('/');
+                full.push_str(c);
+            }
+            full.push('/');
+            full.push_str(&part);
+            let st = self.stat(&full)?;
             if st.is_symlink {
                 hops += 1;
-                if hops > 40 {
+                if hops > MAX_HOPS {
                     return Err(Error::new("too many symbolic links (ELOOP)"));
                 }
                 let target = st.link_target.unwrap_or_default();
-                pending.remove(0);
-                let mut next: Vec<String> = target
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect();
+                let mut next: Vec<String> =
+                    target.split('/').filter(|c| !c.is_empty()).map(String::from).collect();
                 if target.starts_with('/') {
-                    resolved.clear();
+                    done.clear();
                 }
                 next.extend(pending);
                 pending = next;
             } else {
-                resolved = p;
-                pending.remove(0);
+                done.push(part);
             }
         }
-        Ok(if resolved.is_empty() { "/".to_string() } else { resolved })
+        Ok(if done.is_empty() { "/".to_string() } else { format!("/{}", done.join("/")) })
     }
 
     pub fn readlink(&self, path: &str) -> Result<String> {

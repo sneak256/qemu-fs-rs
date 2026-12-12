@@ -3,6 +3,7 @@ import struct
 import subprocess
 #!/usr/bin/env python3
 """End-to-end tests for the qemu_fs Python module."""
+import hashlib
 import os
 import sys
 
@@ -521,7 +522,17 @@ def t_ext4_journal_replay():
         struct.pack_into("<I", img, 1024 + 0x60, incompat)
         open(work, "wb").write(img)
 
-        fs = q.open(work).filesystem()
+        before = hashlib.sha256(open(work, "rb").read()).hexdigest()
+        ro = q.open(work).filesystem()
+        check("ext4 default open is read-only", not ro.writable())
+        try:
+            ro.create("/nope.txt", b"x")
+            check("ext4 default open refuses write", False, "write went through")
+        except Exception as exc:
+            check("ext4 default open refuses write", "recovery" in str(exc), str(exc)[:60])
+        after = hashlib.sha256(open(work, "rb").read()).hexdigest()
+        check("ext4 default open leaves image untouched", before == after)
+        fs = q.open(work).filesystem(replay=True)
         check("ext4 journal makes volume writable", fs.writable())
         check("ext4 journal revoke honoured",
               fs.read_text("/hello.txt").strip() == "hello original")
@@ -601,12 +612,12 @@ def t_extract_traversal():
 
 
 
-def _mkfs_ext4(path, size):
+def _mkfs_ext4(path, size, opts=None):
     if not _which("mkfs.ext4") or not _which("e2fsck"):
         return False
     with open(path, "wb") as f:
         f.truncate(size)
-    _run(["mkfs.ext4", "-q", "-F", path])
+    _run(["mkfs.ext4", "-q", "-F"] + list(opts or []) + [path])
     return True
 
 
@@ -615,11 +626,12 @@ def t_ext4_uninit_groups():
     print("ext4 uninit groups")
     work = os.path.join(IMG, "_ext4_uninit.img")
     try:
-        if not _mkfs_ext4(work, 512 * 1024 * 1024):
+        # force uninit_bg: newer e2fsprogs enable it by default, 1.46 does not
+        if not _mkfs_ext4(work, 512 * 1024 * 1024, ["-O", "uninit_bg"]):
             print("  SKIP ext4 uninit groups (no mkfs.ext4/e2fsck)")
             return
         fs = q.open(work).filesystem()
-        payload = pattern(40 * 1024 * 1024, b"UNINITGRP")
+        payload = pattern(132 * 1024 * 1024, b"UNINITGRP")
         fs.create("/big.bin", payload)
         back = q.open(work).filesystem().read_file("/big.bin")
         check("ext4 uninit write data", back == payload, str(len(back)))
@@ -790,6 +802,143 @@ def t_fat_overwrite():
             os.remove(work)
 
 
+
+def t_ext4_uninit_flags():
+    """The uninit-group regression test must actually reach an uninit group."""
+    print("ext4 uninit group geometry")
+    work = os.path.join(IMG, "_ext4_uninit_geo.img")
+    try:
+        if not _mkfs_ext4(work, 512 * 1024 * 1024, ["-O", "uninit_bg"]):
+            print("  SKIP ext4 uninit geometry (no mkfs.ext4)")
+            return
+        raw = open(work, "rb").read(1 << 20)
+        bs = 1024 << struct.unpack_from("<I", raw, 1024 + 0x18)[0]
+        first = struct.unpack_from("<I", raw, 1024 + 0x14)[0]
+        bpg = struct.unpack_from("<I", raw, 1024 + 0x20)[0]
+        blocks = struct.unpack_from("<I", raw, 1024 + 0x04)[0]
+        desc_size = 64 if struct.unpack_from("<I", raw, 1024 + 0x60)[0] & 0x80 else 32
+        if desc_size == 64:
+            desc_size = max(64, struct.unpack_from("<H", raw, 1024 + 0xfe)[0])
+        gd = (first + 1) * bs
+        groups = (blocks + bpg - 1) // bpg
+        uninit = [g for g in range(1, groups)
+                  if struct.unpack_from("<H", raw, gd + g * desc_size + 0x12)[0] & 0x2]
+        if not uninit:
+            print("  SKIP ext4 uninit geometry (this mkfs initialises every block bitmap)")
+            return
+        # the regression payload is 132 MiB; it has to reach at least one lazy group
+        payload_blocks = (132 * 1024 * 1024) // bs
+        reached = [g for g in uninit if g * bpg < payload_blocks]
+        check("ext4 payload reaches a BLOCK_UNINIT group", bool(reached),
+              f"uninit={uninit[:3]} covered={payload_blocks // bpg} groups")
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
+def t_ext4_write_gates():
+    """Volumes we cannot write safely must be refused at the write entry point."""
+    print("ext4 write gates")
+    if not _mkfs_ext4(os.path.join(IMG, "_gate.img"), 8 << 20):
+        print("  SKIP ext4 write gates (no mkfs.ext4)")
+        return
+    base = os.path.join(IMG, "_gate.img")
+    cases = [("meta_bg", ["-O", "^resize_inode,meta_bg", "-b", "4096"]),
+             ("bigalloc", ["-O", "bigalloc", "-C", "65536", "-b", "4096"])]
+    for label, opts in cases:
+        work = os.path.join(IMG, f"_gate_{label}.img")
+        try:
+            if os.path.exists(work):
+                os.remove(work)
+            with open(work, "wb") as f:
+                f.truncate(256 << 20)
+            rc, out = _run(["mkfs.ext4", "-q", "-F"] + opts + [work])
+            if rc != 0:
+                print(f"  SKIP {label} (mkfs refused: {out.strip()[:60]})")
+                continue
+            fs = q.open(work).filesystem()
+            check(f"ext4 {label} not writable", not fs.writable())
+            try:
+                fs.create("/x.txt", b"x")
+                check(f"ext4 {label} write refused", False, "write went through")
+            except Exception as exc:
+                check(f"ext4 {label} write refused", "not supported" in str(exc), str(exc)[:60])
+        finally:
+            for f in (work,):
+                if os.path.exists(f):
+                    os.remove(f)
+    if os.path.exists(base):
+        os.remove(base)
+
+
+def t_fat_lfn_overwrite():
+    """LFN fragments live in reverse order; overwriting must still find the slot."""
+    print("fat lfn overwrite")
+    base = os.path.join(IMG, "fat32.img")
+    if not os.path.exists(base):
+        print("  SKIP fat lfn overwrite (no fat32.img)")
+        return
+    work = os.path.join(IMG, "_fat_lfn.img")
+    shutil.copyfile(base, work)
+    try:
+        fs = q.open(work).filesystem()
+        name = "/a-very-long-file-name-for-lfn-test.txt"
+        fs.create(name, pattern(5000, b"L1"))
+        fs.create(name, pattern(9000, b"L2"))
+        check("fat lfn overwrite", fs.read_file(name) == pattern(9000, b"L2"))
+        fs.create(name, pattern(1000, b"L3"))
+        check("fat lfn shrink", fs.read_file(name) == pattern(1000, b"L3"))
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
+def t_symlink_dotdot():
+    """Relative symlinks with .. must resolve through the component stack."""
+    print("symlink dot-dot")
+    if not (_which("mkfs.ext4") and _which("debugfs")):
+        print("  SKIP symlink dot-dot (no e2fsprogs)")
+        return
+    work = os.path.join(IMG, "_link_resolve.img")
+    payload = os.path.join(IMG, "_link_target.txt")
+    try:
+        if not _mkfs_ext4(work, 16 * 1024 * 1024):
+            print("  SKIP symlink dot-dot (mkfs failed)")
+            return
+        open(payload, "wb").write(b"target payload\n")
+        _run(["debugfs", "-w", "-R", "mkdir /sub", work])
+        _run(["debugfs", "-w", "-R", f"write {payload} /f1", work])
+        _run(["debugfs", "-w", "-R", "symlink /sub/link ../f1", work])
+        fs = q.open(work).filesystem()
+        check("symlink .. readlink", fs.readlink("/sub/link") == "../f1", fs.readlink("/sub/link"))
+        check("symlink .. resolved", fs.read_file("/sub/link") == b"target payload\n")
+    finally:
+        for f in (work, payload):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def t_ext4_name_limit():
+    print("ext4 name limit")
+    if not _which("mkfs.ext4"):
+        print("  SKIP ext4 name limit (no mkfs.ext4)")
+        return
+    work = os.path.join(IMG, "_name_limit.img")
+    try:
+        if not _mkfs_ext4(work, 8 * 1024 * 1024):
+            print("  SKIP ext4 name limit (mkfs failed)")
+            return
+        fs = q.open(work).filesystem()
+        try:
+            fs.create("/" + "n" * 300, b"x")
+            check("ext4 rejects 300-byte name", False, "write went through")
+        except Exception as exc:
+            check("ext4 rejects 300-byte name", "255" in str(exc), str(exc)[:60])
+        check("ext4 accepts 255-byte name", (fs.create("/" + "m" * 255, b"ok") or True))
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
     t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)
@@ -831,6 +980,11 @@ def main():
     t_qcow2_zero_cluster()
     t_fat12_subdir()
     t_fat_overwrite()
+    t_ext4_uninit_flags()
+    t_ext4_write_gates()
+    t_fat_lfn_overwrite()
+    t_symlink_dotdot()
+    t_ext4_name_limit()
     t_errors()
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     if FAILED:

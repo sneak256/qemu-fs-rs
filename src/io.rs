@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Block device abstraction.
 //!
 //! Every image format reader is itself a `BlockDevice`, so formats can be
@@ -281,12 +282,21 @@ pub fn rd_be64(buf: &[u8], off: usize) -> u64 {
     be64(&buf[off..off + 8])
 }
 
+/// Inflate at most `expected` bytes. Refuses streams that expand further, so a
+/// crafted image cannot turn into a decompression bomb.
 pub fn zlib_decompress(src: &[u8], expected: usize) -> Result<Vec<u8>> {
     use flate2::read::ZlibDecoder;
+    use std::io::Read;
     let mut out = Vec::with_capacity(expected);
-    let mut d = ZlibDecoder::new(src);
-    d.read_to_end(&mut out)
+    let d = ZlibDecoder::new(src);
+    d.take(expected as u64 + 1)
+        .read_to_end(&mut out)
         .map_err(|e| Error::new(format!("zlib: {e}")))?;
+    if out.len() > expected {
+        return Err(Error::new(format!(
+            "zlib: stream inflates past the expected {expected} bytes"
+        )));
+    }
     Ok(out)
 }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Ported from QEMU (see NOTICE); Copyright (c) 2003-2008 Fabrice Bellard and QEMU contributors.
 //! Apple DMG (UDIF) reader — ported from QEMU `block/dmg.c`.
 //!
 //! Supports RAW / ZLIB / zero / ignore chunks; the `mish` block tables are

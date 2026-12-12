@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Read-only NTFS driver.
 //!
 //! Implements the minimum needed to browse directories and read files:
@@ -295,6 +296,13 @@ impl Ntfs {
                 break;
             }
             let a = &raw[pos..pos + length];
+            // resident header is 24 bytes, the non-resident one 64; anything
+            // shorter is a malformed record and must not be indexed into
+            let hdr = if a.get(8).copied().unwrap_or(0) != 0 { 64 } else { 24 };
+            if a.len() < hdr {
+                pos += 8;
+                continue;
+            }
             let non_resident = a[8] != 0;
             let name_len = a[9] as usize;
             let name_off = rd_le16(a, 10) as usize;
@@ -318,8 +326,9 @@ impl Ntfs {
                 let lowest = rd_le64(a, 16);
                 let _ = lowest;
                 let run_off = rd_le16(a, 32) as usize;
-                let real_size = rd_le64(a, 48);
-                attr.real_size = real_size;
+                // clamp to the volume: a forged size must not drive allocation
+                let vol = self.total_sectors.saturating_mul(self.bytes_per_sector as u64);
+                attr.real_size = rd_le64(a, 48).min(vol);
                 attr.comp_unit = rd_le16(a, 34);
                 if run_off < a.len() {
                     attr.runs = parse_runlist(&a[run_off..]);
@@ -330,7 +339,7 @@ impl Ntfs {
                 if voff + vlen <= a.len() {
                     attr.value = a[voff..voff + vlen].to_vec();
                 }
-                attr.real_size = vlen as u64;
+                attr.real_size = (vlen as u64).min(a.len() as u64);
             }
             attrs.push(attr);
             pos += length;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! qemu-fs — pure-Rust readers for QEMU's block-layer disk image formats,
 //! with optional Python bindings (PyO3).
 //!

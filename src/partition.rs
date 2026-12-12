@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! MBR and GPT partition table parsing.
 
 use crate::io::*;

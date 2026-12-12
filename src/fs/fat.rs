@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Read-only FAT12/16/32 filesystem driver.
 
 use crate::io::*;
@@ -66,9 +67,14 @@ impl Fat {
         if fat_size == 0 {
             return Err(Error::new("fat: zero FAT size"));
         }
-        let cluster_count = (total_sectors as u32
-            / sectors_per_cluster)
-            .saturating_sub(reserved + num_fats * fat_size);
+        // FAT spec: data sectors = total - reserved - FATs - root dir; the
+        // cluster count drives the FAT12/16/32 decision
+        let root_dir_sectors =
+            ((root_entries as u32 * 32 + bytes_per_sector as u32 - 1) / bytes_per_sector as u32)
+                .min(total_sectors as u32);
+        let data_sectors = (total_sectors as u32)
+            .saturating_sub(reserved as u32 + num_fats as u32 * fat_size as u32 + root_dir_sectors);
+        let cluster_count = data_sectors / sectors_per_cluster as u32;
         let fat_bits = if fat16 == 0 {
             32
         } else if cluster_count < 4085 {
@@ -801,13 +807,16 @@ impl Fat {
         let Some(want) = want else {
             return Err(Error::new(format!("fat: not found: {name}")));
         };
-        let mut lfn: Vec<usize> = Vec::new();
-        let mut assembled = String::new();
+        let mut fragments: Vec<(u8, String)> = Vec::new();
         let mut target: Option<usize> = None;
         for i in (0..data.len().saturating_sub(31)).step_by(32) {
             let e = &data[i..i + 32];
             if e[0] == 0 {
                 break;
+            }
+            if e[0] == 0xe5 {
+                fragments.clear();
+                continue;
             }
             if e[11] == 0x0f {
                 // LFN entries also set bit 0x08, so handle them before the
@@ -822,13 +831,13 @@ impl Fat {
                         s.push(char::from_u32(u as u32).unwrap_or('?'));
                     }
                 }
-                assembled.push_str(&s);
-                lfn.push(i);
+                // sequence number 1 is the *last* fragment on disk, so the
+                // raw order is reversed; sort before assembling
+                fragments.push((e[0] & 0x1f, s));
                 continue;
             }
-            if e[0] == 0xe5 || e[11] & 0x08 != 0 {
-                lfn.clear();
-                assembled.clear();
+            if e[11] & 0x08 != 0 {
+                fragments.clear();
                 continue;
             }
             let short = Self::slot_name(&[{
@@ -836,13 +845,22 @@ impl Fat {
                 a.copy_from_slice(e);
                 a
             }][0]);
-            let nm = if assembled.is_empty() { short } else { assembled.clone() };
+            let nm = if fragments.is_empty() {
+                short
+            } else {
+                // sequence 1 holds the first 13 chars and sits last on disk
+                fragments.sort_by_key(|f| f.0);
+                let mut joined = String::new();
+                for (_, piece) in &fragments {
+                    joined.push_str(piece);
+                }
+                joined
+            };
             if nm.eq_ignore_ascii_case(&want) {
                 target = Some(i);
                 break;
             }
-            lfn.clear();
-            assembled.clear();
+            fragments.clear();
         }
         let Some(off) = target else {
             return Err(Error::new(format!("fat: entry slot not found: {name}")));
@@ -889,8 +907,13 @@ impl Fat {
             // allocate and write first, update the entry, and only then release
             // the old chain: a full volume must not destroy the existing file
             let first = self.alloc_chain(clusters)?;
-            self.write_chain(first, data)?;
-            self.update_entry(pdir, &name, first, data.len() as u32)?;
+            let staged = self
+                .write_chain(first, data)
+                .and_then(|_| self.update_entry(pdir, &name, first, data.len() as u32));
+            if let Err(e) = staged {
+                let _ = self.free_chain(first);
+                return Err(e);
+            }
             self.free_chain(old_first)?;
             return Ok(());
         }

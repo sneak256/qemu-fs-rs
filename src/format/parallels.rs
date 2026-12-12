@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Ported from QEMU (see NOTICE); Copyright (c) 2003-2008 Fabrice Bellard and QEMU contributors.
 //! Parallels (Virtuozzo) image reader — ported from QEMU `block/parallels.c`.
 
 use crate::io::*;

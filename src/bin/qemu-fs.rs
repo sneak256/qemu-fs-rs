@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! `qemu-fs` command line tool.
 //!
 //! Examples:
@@ -27,6 +28,8 @@ fn usage() -> ExitCode {
          \x20 cat <file:/path>                 write a file to stdout\n\
          \x20 walk <file[:path]> [--depth N]   recursive listing\n\
          \x20 fsinfo <file[:path]>             filesystem superblock metadata\n\
+         \x20   --replay-journal                  replay committed jbd2 blocks\n\
+         \x20   --force-replay                   replay even if journal checksums fail\n\
          \n\
          options:\n\
          \x20 --format F     force image format\n\
@@ -51,6 +54,8 @@ fn main() -> ExitCode {
     let mut fmt: Option<String> = None;
     let mut part: Option<usize> = None;
     let mut depth = 2usize;
+    let mut replay = false;
+    let mut force = false;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -62,6 +67,15 @@ fn main() -> ExitCode {
             "--partition" if i + 1 < args.len() => {
                 part = args[i + 1].parse().ok();
                 i += 2;
+            }
+            "--replay-journal" => {
+                replay = true;
+                i += 1;
+            }
+            "--force-replay" => {
+                replay = true;
+                force = true;
+                i += 1;
             }
             "--depth" if i + 1 < args.len() => {
                 depth = args[i + 1].parse().unwrap_or(2);
@@ -156,7 +170,8 @@ fn main() -> ExitCode {
         } else {
             dev.clone()
         };
-        let fsk = match fs::detect(root.clone()) {
+        let opts = qemu_fs::fs::ext::OpenOptions { replay_journal: replay, force };
+        let fsk = match fs::detect_with(root.clone(), opts) {
             Ok(f) => f,
             Err(_) => {
                 // fall back to the first partition with a filesystem
@@ -164,7 +179,7 @@ fn main() -> ExitCode {
                 for p in partition::parse(&dev) {
                     let sub: Arc<dyn qemu_fs::BlockDevice> =
                         Arc::new(SubDevice::new(dev.clone(), p.start, p.length, "partition"));
-                    if let Ok(f) = fs::detect(sub) {
+                    if let Ok(f) = fs::detect_with(sub, opts) {
                         found = Some(f);
                         break;
                     }

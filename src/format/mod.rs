@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Format probing and the image stack.
 
 pub mod bochs;
