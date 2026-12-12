@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "qemu-fs"
+version = "0.4.0"
+description = "Pure-Rust readers for QEMU block-layer disk image formats (qcow2, qcow, vmdk, vdi, vhd, vhdx, qed, bochs, cloop, dmg, parallels) with FAT/ext filesystem browsing"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "GPL-2.0-or-later" }
+classifiers = [
+  "Programming Language :: Rust",
+  "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[tool.maturin]
+features = ["pyo3"]
+module-name = "qemu_fs"

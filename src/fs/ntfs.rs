@@ -1,0 +1,1872 @@
+//! Read-only NTFS driver.
+//!
+//! Implements the minimum needed to browse directories and read files:
+//! boot sector, MFT records with update-sequence fixups, attribute parsing,
+//! runlists, $INDEX_ROOT / $INDEX_ALLOCATION directory indexes, resident and
+//! non-resident $DATA. No compression, encryption or reparse points.
+
+use crate::io::*;
+use std::sync::Arc;
+
+const ATTR_STANDARD_INFO: u32 = 0x10;
+const ATTR_FILE_NAME: u32 = 0x30;
+const ATTR_DATA: u32 = 0x80;
+const ATTR_INDEX_ROOT: u32 = 0x90;
+const ATTR_INDEX_ALLOCATION: u32 = 0xa0;
+const ATTR_REPARSE: u32 = 0xc0;
+const ATTR_END: u32 = 0xffff_ffff;
+
+const FLAG_COMPRESSED: u16 = 0x0001;
+const FLAG_ENCRYPTED: u16 = 0x4000;
+
+pub struct Ntfs {
+    dev: Arc<dyn BlockDevice>,
+    pub bytes_per_sector: u32,
+    pub sectors_per_cluster: u32,
+    pub cluster_size: u32,
+    pub total_sectors: u64,
+    pub serial: u64,
+    pub mft_lcn: u64,
+    pub mft_record_size: u32,
+    pub index_block_size: u32,
+    pub volume_label: String,
+    mft_runs: Vec<(u64, u64)>, // (lcn, cluster count)
+}
+
+#[derive(Clone)]
+pub struct Attr {
+    pub kind: u32,
+    pub name: String,
+    pub flags: u16,
+    pub non_resident: bool,
+    pub value: Vec<u8>,
+    pub runs: Vec<(u64, u64)>,
+    pub real_size: u64,
+    /// compression unit as a power of two clusters (only for compressed streams)
+    pub comp_unit: u16,
+}
+
+#[derive(Clone)]
+pub struct Record {
+    pub number: u64,
+    pub is_dir: bool,
+    pub attrs: Vec<Attr>,
+}
+
+#[derive(Clone)]
+pub struct DirItem {
+    pub name: String,
+    pub mft_ref: u64,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+pub struct Meta {
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: u32,
+    pub ctime: u32,
+    pub mft_ref: u64,
+}
+
+fn filetime_to_unix(ft: u64) -> u32 {
+    // 100ns intervals since 1601-01-01
+    if ft < 116_444_736_000_000_000 {
+        return 0;
+    }
+    let secs = (ft - 116_444_736_000_000_000) / 10_000_000;
+    secs.min(u32::MAX as u64) as u32
+}
+
+fn utf16_name(b: &[u8]) -> String {
+    let mut s = String::new();
+    for c in b.chunks_exact(2) {
+        let u = u16::from_le_bytes([c[0], c[1]]);
+        if u == 0 {
+            break;
+        }
+        s.push(char::from_u32(u as u32).unwrap_or('\u{fffd}'));
+    }
+    s
+}
+
+fn parse_runlist(b: &[u8]) -> Vec<(u64, u64)> {
+    let mut runs = Vec::new();
+    let mut pos = 0usize;
+    let mut lcn: i64 = 0;
+    while pos < b.len() {
+        let h = b[pos];
+        if h == 0 {
+            break;
+        }
+        let len_bytes = (h & 0x0f) as usize;
+        let off_bytes = (h >> 4) as usize;
+        if len_bytes == 0 || pos + 1 + len_bytes + off_bytes > b.len() {
+            break;
+        }
+        let mut length = 0u64;
+        for i in 0..len_bytes {
+            length |= (b[pos + 1 + i] as u64) << (8 * i);
+        }
+        let mut delta = 0i64;
+        if off_bytes > 0 {
+            let mut raw = 0i64;
+            for i in 0..off_bytes {
+                raw |= (b[pos + 1 + len_bytes + i] as i64) << (8 * i);
+            }
+            // sign extend
+            let shift = 64 - 8 * off_bytes as u32;
+            delta = (raw << shift) >> shift;
+        }
+        if off_bytes == 0 {
+            runs.push((u64::MAX, length)); // sparse
+        } else {
+            lcn += delta;
+            if lcn < 0 {
+                break;
+            }
+            runs.push((lcn as u64, length));
+        }
+        pos += 1 + len_bytes + off_bytes;
+    }
+    runs
+}
+
+impl Ntfs {
+    pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Ntfs> {
+        let b = read_vec(&*dev, 0, 512)?;
+        if &b[3..11] != b"NTFS    " {
+            return Err(Error::new("ntfs: bad OEM id"));
+        }
+        let bytes_per_sector = rd_le16(&b, 11) as u32;
+        let sectors_per_cluster = b[13] as u32;
+        let total_sectors = rd_le64(&b, 0x28);
+        let mft_lcn = rd_le64(&b, 0x30);
+        let clusters_per_record = b[0x40] as i8;
+        let clusters_per_index = b[0x41] as i8;
+        let serial = rd_le64(&b, 0x48);
+        if bytes_per_sector < 512 || !bytes_per_sector.is_power_of_two() {
+            return Err(Error::new("ntfs: bad sector size"));
+        }
+        if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() {
+            return Err(Error::new("ntfs: bad cluster size"));
+        }
+        let cluster_size = bytes_per_sector * sectors_per_cluster;
+        let record_size = if clusters_per_record < 0 {
+            1u32 << (-clusters_per_record as u32)
+        } else {
+            cluster_size * clusters_per_record as u32
+        };
+        let index_block = if clusters_per_index < 0 {
+            1u32 << (-clusters_per_index as u32)
+        } else if clusters_per_index == 0 {
+            // mkntfs leaves this as 0 when one cluster is used per index buffer
+            cluster_size
+        } else {
+            cluster_size * clusters_per_index as u32
+        };
+        if record_size < 512 || record_size > 65536 {
+            return Err(Error::new("ntfs: bad MFT record size"));
+        }
+        let mut fs = Ntfs {
+            dev,
+            bytes_per_sector,
+            sectors_per_cluster,
+            cluster_size,
+            total_sectors,
+            serial,
+            mft_lcn,
+            mft_record_size: record_size,
+            index_block_size: index_block,
+            volume_label: String::new(),
+            mft_runs: vec![(mft_lcn, 0)],
+        };
+        // Bootstrap $MFT from record 0 (assume the first record is contiguous),
+        // then replace the mapping with $MFT's own $DATA runlist.
+        fs.mft_runs = vec![(mft_lcn, 1 << 20)];
+        if let Ok(rec0) = fs.record(0) {
+            for a in &rec0.attrs {
+                if a.kind == ATTR_DATA && a.non_resident && a.name.is_empty() {
+                    if !a.runs.is_empty() {
+                        fs.mft_runs = a.runs.clone();
+                    }
+                }
+            }
+        }
+        if let Ok(rec) = fs.record(3) {
+            for a in &rec.attrs {
+                if a.kind == ATTR_DATA && !a.non_resident && a.name.is_empty() {
+                    fs.volume_label = utf16_name(&a.value);
+                }
+            }
+        }
+        Ok(fs)
+    }
+
+    fn lcn_to_offset(&self, lcn: u64) -> u64 {
+        lcn * self.cluster_size as u64
+    }
+
+    fn mft_record_offset(&self, number: u64) -> u64 {
+        let byte = number * self.mft_record_size as u64;
+        let cluster_bytes = self.cluster_size as u64;
+        let cluster_index = byte / cluster_bytes;
+        let in_cluster = byte % cluster_bytes;
+        // walk the runs to find the cluster
+        let mut remaining = cluster_index;
+        for (lcn, count) in &self.mft_runs {
+            if *lcn == u64::MAX {
+                if remaining < *count {
+                    return 0; // sparse hole -> zeros
+                }
+                remaining -= *count;
+                continue;
+            }
+            if remaining < *count {
+                return (*lcn + remaining) * cluster_bytes + in_cluster;
+            }
+            remaining -= *count;
+        }
+        0
+    }
+
+    pub fn read_mft_bytes(&self, number: u64) -> Result<Vec<u8>> {
+        let off = self.mft_record_offset(number);
+        if off == 0 {
+            return Err(Error::new(format!("ntfs: MFT record {number} is sparse")));
+        }
+        let mut raw = read_vec(&*self.dev, off, self.mft_record_size as usize)?;
+        // undo the update sequence array: leave the caller with the real bytes,
+        // otherwise every write-back would persist the USN into user data
+        if raw.len() >= 8 && &raw[0..4] == b"FILE" {
+            let usa_off = rd_le16(&raw, 4) as usize;
+            let usa_cnt = rd_le16(&raw, 6) as usize;
+            let block = self.bytes_per_sector as usize;
+            if usa_cnt > 0 && usa_off + usa_cnt * 2 <= raw.len() {
+                for i in 1..usa_cnt {
+                    let end = i * block;
+                    if end > raw.len() {
+                        break;
+                    }
+                    raw[end - 2] = raw[usa_off + i * 2];
+                    raw[end - 1] = raw[usa_off + i * 2 + 1];
+                }
+            }
+        }
+        Ok(raw)
+    }
+
+    pub fn record(&self, number: u64) -> Result<Record> {
+        let mut raw = self.read_mft_bytes(number)?;
+        if &raw[0..4] != b"FILE" {
+            return Err(Error::new(format!("ntfs: bad FILE record {number}")));
+        }
+        // apply update sequence array
+        let usa_off = rd_le16(&raw, 4) as usize;
+        let usa_cnt = rd_le16(&raw, 6) as usize;
+        if usa_cnt > 0 && usa_off + usa_cnt * 2 <= raw.len() {
+            let usn = [raw[usa_off], raw[usa_off + 1]];
+            let block = self.bytes_per_sector as usize;
+            for i in 1..usa_cnt {
+                let end = i * block;
+                if end > raw.len() {
+                    break;
+                }
+                let s = raw[end - 2];
+                let t = raw[end - 1];
+                let _ = (s, t);
+                raw[end - 2] = raw[usa_off + i * 2];
+                raw[end - 1] = raw[usa_off + i * 2 + 1];
+            }
+            let _ = usn;
+        }
+        let attrs_off = rd_le16(&raw, 20) as usize;
+        let flags = rd_le16(&raw, 22);
+        let used = (rd_le32(&raw, 24) as usize).min(raw.len());
+        let mut attrs = Vec::new();
+        let mut pos = attrs_off;
+        while pos + 8 <= used {
+            let kind = rd_le32(&raw, pos);
+            if kind == ATTR_END {
+                break;
+            }
+            let length = rd_le32(&raw, pos + 4) as usize;
+            if length < 16 || pos + length > raw.len() {
+                break;
+            }
+            let a = &raw[pos..pos + length];
+            let non_resident = a[8] != 0;
+            let name_len = a[9] as usize;
+            let name_off = rd_le16(a, 10) as usize;
+            let aflags = rd_le16(a, 12);
+            let name = if name_len > 0 && name_off + name_len * 2 <= a.len() {
+                utf16_name(&a[name_off..name_off + name_len * 2])
+            } else {
+                String::new()
+            };
+            let mut attr = Attr {
+                kind,
+                name,
+                flags: aflags,
+                non_resident,
+                value: Vec::new(),
+                runs: Vec::new(),
+                real_size: 0,
+                comp_unit: 0,
+            };
+            if non_resident {
+                let lowest = rd_le64(a, 16);
+                let _ = lowest;
+                let run_off = rd_le16(a, 32) as usize;
+                let real_size = rd_le64(a, 48);
+                attr.real_size = real_size;
+                attr.comp_unit = rd_le16(a, 34);
+                if run_off < a.len() {
+                    attr.runs = parse_runlist(&a[run_off..]);
+                }
+            } else {
+                let vlen = rd_le32(a, 16) as usize;
+                let voff = rd_le16(a, 20) as usize;
+                if voff + vlen <= a.len() {
+                    attr.value = a[voff..voff + vlen].to_vec();
+                }
+                attr.real_size = vlen as u64;
+            }
+            attrs.push(attr);
+            pos += length;
+            pos = (pos + 7) & !7usize;
+        }
+        Ok(Record {
+            number,
+            is_dir: flags & 0x2 != 0,
+            attrs,
+        })
+    }
+
+    fn cluster_at(&self, a: &Attr, vcn: u64) -> Option<u64> {
+        let mut base = 0u64;
+        for (lcn, count) in &a.runs {
+            if vcn < base + *count {
+                return if *lcn == u64::MAX {
+                    None
+                } else {
+                    Some(*lcn + (vcn - base))
+                };
+            }
+            base += *count;
+        }
+        None
+    }
+
+    /// Read an NTFS compressed stream: data is split into compression units of
+    /// 2^comp_unit clusters; inside a unit each 4 KiB block carries a 2-byte
+    /// header (0 = hole, 0x8000 = stored, otherwise LZNT1 compressed).
+    fn read_compressed(&self, a: &Attr) -> Result<Vec<u8>> {
+        let cs = self.cluster_size as usize;
+        let exp = if a.comp_unit == 0 { 4 } else { a.comp_unit as usize };
+        let unit_clusters = 1usize << exp;
+        let unit_bytes = unit_clusters * cs;
+        let total = a.real_size as usize;
+        let mut out: Vec<u8> = Vec::with_capacity(total.min(64 << 20));
+        let nunits = (total + unit_bytes - 1) / unit_bytes;
+        for u in 0..nunits {
+            let mut buf = vec![0u8; unit_bytes];
+            let mut allocated = false;
+            for i in 0..unit_clusters {
+                if let Some(lcn) = self.cluster_at(a, (u * unit_clusters + i) as u64) {
+                    let b = read_vec(&*self.dev, self.lcn_to_offset(lcn), cs)?;
+                    buf[i * cs..i * cs + cs].copy_from_slice(&b);
+                    allocated = true;
+                }
+            }
+            if !allocated {
+                out.resize(out.len() + unit_bytes, 0);
+                continue;
+            }
+            let mut pos = 0usize;
+            let mut produced = 0usize;
+            while produced < unit_bytes && pos + 2 <= buf.len() {
+                let hdr = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+                pos += 2;
+                if hdr == 0 {
+                    // rest of this unit is a hole
+                    out.resize(out.len() + (unit_bytes - produced), 0);
+                    break;
+                }
+                if hdr & 0x8000 != 0 {
+                    let size = (hdr & 0x7fff) + 1;
+                    let end = (pos + size).min(buf.len());
+                    out.extend_from_slice(&buf[pos..end]);
+                    out.resize(out.len() + (4096 - (end - pos)), 0);
+                    pos = end;
+                } else {
+                    let size = (hdr & 0x0fff) + 1;
+                    let end = (pos + size).min(buf.len());
+                    let chunk = lznt1_decompress(&buf[pos..end], 4096);
+                    out.extend_from_slice(&chunk);
+                    if chunk.len() < 4096 {
+                        out.resize(out.len() + (4096 - chunk.len()), 0);
+                    }
+                    pos = end;
+                }
+                produced += 4096;
+            }
+        }
+        out.truncate(total);
+        Ok(out)
+    }
+
+    pub fn read_stream(&self, a: &Attr) -> Result<Vec<u8>> {
+        if a.flags & FLAG_ENCRYPTED != 0 {
+            return Err(Error::new("ntfs: this stream is EFS-encrypted; decrypting needs the user's EFS key"));
+        }
+        if a.flags & FLAG_COMPRESSED != 0 {
+            return self.read_compressed(a);
+        }
+        if !a.non_resident {
+            return Ok(a.value.clone());
+        }
+        let want = a.real_size as usize;
+        let mut out = Vec::with_capacity(want.min(64 << 20));
+        let cs = self.cluster_size as u64;
+        let mut vcn = 0u64;
+        for (lcn, count) in &a.runs {
+            if out.len() >= want {
+                break;
+            }
+            if *lcn == u64::MAX {
+                let n = (*count * cs) as usize;
+                let take = n.min(want.saturating_sub(out.len()));
+                out.resize(out.len() + take, 0);
+            } else {
+                let mut left = *count;
+                let mut cur = *lcn;
+                while left > 0 && out.len() < want {
+                    let n = cs.min((want - out.len()) as u64).min(left * cs);
+                    let b = read_vec(&*self.dev, self.lcn_to_offset(cur), n as usize)?;
+                    out.extend_from_slice(&b);
+                    let advanced = (n + cs - 1) / cs;
+                    cur += advanced;
+                    left -= advanced.min(left);
+                }
+            }
+            vcn += count;
+        }
+        let _ = vcn;
+        out.truncate(want);
+        Ok(out)
+    }
+
+    fn dir_items(&self, rec: &Record) -> Result<Vec<DirItem>> {
+        let mut out = Vec::new();
+        for a in &rec.attrs {
+            if a.kind == ATTR_INDEX_ROOT && a.value.len() >= 32 {
+                self.parse_index_entries(&a.value[16..], &mut out);
+            }
+        }
+        // index allocation blocks
+        let alloc = rec.attrs.iter().find(|a| a.kind == ATTR_INDEX_ALLOCATION);
+        if let Some(a) = alloc {
+            let data = self.read_stream(a)?;
+            let bs = self.index_block_size as usize;
+            let mut pos = 0usize;
+            while bs >= 0x30 && pos + bs <= data.len() {
+                let blk = &data[pos..pos + bs];
+                if &blk[0..4] == b"INDX" {
+                    let usa_off = rd_le16(blk, 4) as usize;
+                    let usa_cnt = rd_le16(blk, 6) as usize;
+                    let mut b = blk.to_vec();
+                    if usa_cnt > 0 && usa_off + usa_cnt * 2 <= b.len() {
+                        let block = self.bytes_per_sector as usize;
+                        for i in 1..usa_cnt {
+                            let end = i * block;
+                            if end > b.len() {
+                                break;
+                            }
+                            b[end - 2] = b[usa_off + i * 2];
+                            b[end - 1] = b[usa_off + i * 2 + 1];
+                        }
+                    }
+                    // INDEX_HEADER at 0x18
+                    if b.len() > 0x18 {
+                        self.parse_index_entries(&b[0x18..], &mut out);
+                    }
+                }
+                pos += bs;
+            }
+        }
+        // dedupe by name (root + allocation may both contain entries)
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.dedup_by(|a, b| a.name == b.name);
+        Ok(out)
+    }
+
+    fn parse_index_entries(&self, hdr: &[u8], out: &mut Vec<DirItem>) {
+        if hdr.len() < 16 {
+            return;
+        }
+        let entry_off = rd_le32(hdr, 0) as usize;
+        let index_len = rd_le32(hdr, 4) as usize;
+        if entry_off >= hdr.len() {
+            return;
+        }
+        let mut pos = entry_off;
+        let end = index_len.min(hdr.len());
+        while pos + 16 <= end {
+            let file_ref = rd_le64(hdr, pos);
+            let entry_len = rd_le16(hdr, pos + 8) as usize;
+            let key_len = rd_le16(hdr, pos + 10) as usize;
+            let flags = rd_le16(hdr, pos + 12);
+            if entry_len < 16 || pos + entry_len > hdr.len() {
+                break;
+            }
+            if flags & 0x2 != 0 {
+                break; // last entry
+            }
+            let key = &hdr[pos + 16..(pos + 16 + key_len).min(hdr.len())];
+            if key.len() >= 66 {
+                let name_len = key[64] as usize;
+                let namespace = key[65];
+                let name = utf16_name(&key[66..(66 + name_len * 2).min(key.len())]);
+                let real_size = rd_le64(key, 48);
+                let attr_flags = rd_le32(key, 56);
+                if namespace != 2 && !name.is_empty() {
+                    out.push(DirItem {
+                        name,
+                        mft_ref: file_ref & 0x0000_ffff_ffff_ffff,
+                        is_dir: attr_flags & 0x1000_0000 != 0,
+                        size: real_size,
+                    });
+                }
+            }
+            pos += entry_len;
+        }
+    }
+
+    fn root(&self) -> Result<Record> {
+        self.record(5)
+    }
+
+    pub fn list(&self, path: &str) -> Result<Vec<DirItem>> {
+        let rec = self.resolve_record(path)?;
+        if !rec.is_dir {
+            return Err(Error::new(format!("ntfs: {path} is not a directory")));
+        }
+        self.dir_items(&rec)
+    }
+
+    fn resolve_record(&self, path: &str) -> Result<Record> {
+        let mut rec = self.root()?;
+        for part in path.split('/').filter(|s| !s.is_empty()) {
+            let items = self.dir_items(&rec)?;
+            let it = items
+                .iter()
+                .find(|i| i.name.eq_ignore_ascii_case(part))
+                .ok_or_else(|| Error::new(format!("ntfs: not found: {part}")))?;
+            rec = self.record(it.mft_ref)?;
+        }
+        Ok(rec)
+    }
+
+    /// All data streams of a file, including alternate data streams ($DATA:name).
+    pub fn streams(&self, path: &str) -> Result<Vec<(String, u64)>> {
+        let rec = self.resolve_record(path)?;
+        let mut out = Vec::new();
+        for a in &rec.attrs {
+            if a.kind != ATTR_DATA {
+                continue;
+            }
+            let size = if a.non_resident {
+                a.real_size
+            } else {
+                a.value.len() as u64
+            };
+            out.push((a.name.clone(), size));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Read a named alternate data stream (`stream` empty reads the default one).
+    pub fn read_stream_named(&self, path: &str, stream: &str) -> Result<Vec<u8>> {
+        let rec = self.resolve_record(path)?;
+        let a = rec
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_DATA && a.name.eq_ignore_ascii_case(stream))
+            .ok_or_else(|| Error::new(format!("ntfs: {path} has no stream {stream:?}")))?;
+        self.read_stream(a)
+    }
+
+    /// Target of a symlink / junction, if the file carries a reparse point.
+    pub fn read_link(&self, path: &str) -> Result<Option<String>> {
+        let rec = self.resolve_record(path)?;
+        let Some(a) = rec.attrs.iter().find(|a| a.kind == ATTR_REPARSE) else {
+            return Ok(None);
+        };
+        let v = if a.non_resident {
+            self.read_stream(a)?
+        } else {
+            a.value.clone()
+        };
+        if v.len() < 16 {
+            return Ok(None);
+        }
+        let tag = rd_le32(&v, 0);
+        // 0xA000000C = symbolic link, 0xA0000003 = mount point (junction)
+        let (base, sub_off, sub_len) = match tag {
+            0xA000_000C => (20usize, rd_le16(&v, 8) as usize, rd_le16(&v, 10) as usize),
+            0xA000_0003 => (16usize, rd_le16(&v, 8) as usize, rd_le16(&v, 10) as usize),
+            _ => return Ok(None),
+        };
+        let start = base + sub_off;
+        if start + sub_len > v.len() || sub_len == 0 {
+            return Ok(None);
+        }
+        let units: Vec<u16> = v[start..start + sub_len]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Ok(Some(String::from_utf16_lossy(&units)))
+    }
+
+    pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        let rec = self.resolve_record(path)?;
+        if rec.is_dir {
+            return Err(Error::new(format!("ntfs: {path} is a directory")));
+        }
+        match rec.attrs.iter().find(|a| a.kind == ATTR_DATA && a.name.is_empty()) {
+            Some(a) => self.read_stream(a),
+            // Some system files carry no unnamed $DATA at all; they are empty.
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn meta(&self, path: &str, mft_ref: u64) -> Result<Meta> {
+        let rec = if path.is_empty() { self.root()? } else { self.resolve_record(path)? };
+        let mut size = 0u64;
+        let mut mtime = 0u32;
+        let mut ctime = 0u32;
+        for a in &rec.attrs {
+            if a.kind == ATTR_DATA && a.name.is_empty() {
+                size = a.real_size;
+            }
+            if a.kind == ATTR_STANDARD_INFO && a.value.len() >= 32 {
+                ctime = filetime_to_unix(rd_le64(&a.value, 0));
+                mtime = filetime_to_unix(rd_le64(&a.value, 16));
+            }
+        }
+        Ok(Meta {
+            is_dir: rec.is_dir,
+            size,
+            mtime,
+            ctime,
+            mft_ref: mft_ref.max(rec.number),
+        })
+    }
+
+    pub fn info(&self) -> Vec<(String, String)> {
+        vec![
+            ("type".into(), "ntfs".into()),
+            ("bytes_per_sector".into(), self.bytes_per_sector.to_string()),
+            ("sectors_per_cluster".into(), self.sectors_per_cluster.to_string()),
+            ("cluster_size".into(), self.cluster_size.to_string()),
+            ("mft_record_size".into(), self.mft_record_size.to_string()),
+            ("index_block_size".into(), self.index_block_size.to_string()),
+            ("mft_lcn".into(), self.mft_lcn.to_string()),
+            ("mft_runs".into(), self.mft_runs.len().to_string()),
+            ("volume_bytes".into(), (self.total_sectors * self.bytes_per_sector as u64).to_string()),
+            ("serial".into(), format!("{:016x}", self.serial)),
+            ("volume_label".into(), self.volume_label.clone()),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_runlist;
+
+    #[test]
+    fn runlist_single() {
+        // length 0x21 (33 clusters) at lcn 0x100
+        let runs = parse_runlist(&[0x21, 0x21, 0x00, 0x01, 0x00, 0x00]);
+        assert_eq!(runs, vec![(0x100, 0x21)]);
+    }
+
+    #[test]
+    fn runlist_negative_delta_and_sparse() {
+        // run at 100 len 4, then delta -20 len 2, then sparse len 7
+        let runs = parse_runlist(&[0x11, 0x04, 0x64, 0x11, 0x02, 0xec, 0x01, 0x07, 0x00]);
+        assert_eq!(runs, vec![(0x64, 4), (0x50, 2), (u64::MAX, 7)]);
+    }
+
+    #[test]
+    fn runlist_two_byte_offset() {
+        // delta 0x0100 -> 256, length 8
+        // header 0x21: 1-byte length, 2-byte offset
+        let runs = parse_runlist(&[0x21, 0x08, 0x00, 0x01, 0x00]);
+        assert_eq!(runs, vec![(0x100, 8)]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// write support
+// ---------------------------------------------------------------------------
+
+const MFT_BITMAP_ATTR: u32 = 0xb0;
+const MFT_RECORD_BITMAP: u64 = 0;
+
+fn now_filetime() -> u64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (secs + 11_644_473_600) * 10_000_000
+}
+
+fn utf16_bytes(name: &str) -> Vec<u8> {
+    let mut v = Vec::new();
+    for u in name.encode_utf16() {
+        v.extend_from_slice(&u.to_le_bytes());
+    }
+    v
+}
+
+fn index_key(parent: u64, name: &str, is_dir: bool, alloc: u64, real: u64, times: (u64, u64, u64, u64)) -> Vec<u8> {
+    let mut k = vec![0u8; 66];
+    k[0..8].copy_from_slice(&parent.to_le_bytes());
+    k[8..16].copy_from_slice(&times.0.to_le_bytes());
+    k[16..24].copy_from_slice(&times.1.to_le_bytes());
+    k[24..32].copy_from_slice(&times.2.to_le_bytes());
+    k[32..40].copy_from_slice(&times.3.to_le_bytes());
+    k[40..48].copy_from_slice(&alloc.to_le_bytes());
+    k[48..56].copy_from_slice(&real.to_le_bytes());
+    let flags: u32 = if is_dir { 0x1000_0000 } else { 0x80 };
+    k[56..60].copy_from_slice(&flags.to_le_bytes());
+    let nm = utf16_bytes(name);
+    k[64] = name.encode_utf16().count() as u8;
+    k[65] = 1; // Win32 namespace
+    k.extend_from_slice(&nm);
+    k
+}
+
+fn index_entry(file_ref: u64, key: &[u8], last: bool, child_vcn: Option<u64>) -> Vec<u8> {
+    let mut flags = 0u16;
+    if last {
+        flags |= 0x2;
+    }
+    if child_vcn.is_some() {
+        flags |= 0x1;
+    }
+    let mut e = vec![0u8; 16];
+    e[0..8].copy_from_slice(&file_ref.to_le_bytes());
+    let total = 16 + key.len() + if child_vcn.is_some() { 8 } else { 0 };
+    let total = (total + 7) & !7usize;
+    e[8..10].copy_from_slice(&(total as u16).to_le_bytes());
+    e[10..12].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    e[12..14].copy_from_slice(&flags.to_le_bytes());
+    e.extend_from_slice(key);
+    if let Some(v) = child_vcn {
+        e.extend_from_slice(&v.to_le_bytes());
+    }
+    e.resize(total, 0);
+    e
+}
+
+impl Ntfs {
+    pub fn writable(&self) -> bool {
+        self.dev.writable()
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        if !self.dev.writable() {
+            return Err(Error::new("ntfs: image is read-only"));
+        }
+        Ok(())
+    }
+
+    /// Read an attribute's bytes (resident or through its runlist).
+    fn attr_bytes(&self, a: &Attr) -> Result<Vec<u8>> {
+        self.read_stream(a)
+    }
+
+    /// Write into an attribute's stream at a logical offset.
+    fn attr_write(&self, a: &Attr, offset: u64, data: &[u8]) -> Result<()> {
+        if !a.non_resident {
+            return Err(Error::new("ntfs: resident attribute write needs record rewrite"));
+        }
+        let cs = self.cluster_size as u64;
+        let mut lcn_pos = 0u64;
+        let mut done = 0usize;
+        let mut want = offset;
+        for (lcn, count) in &a.runs {
+            let run_bytes = count * cs;
+            if want >= run_bytes {
+                want -= run_bytes;
+                lcn_pos += count;
+                continue;
+            }
+            if *lcn == u64::MAX {
+                // sparse hole: nothing to write
+                let n = (run_bytes - want).min((data.len() - done) as u64) as usize;
+                done += n;
+                want = 0;
+                if done >= data.len() {
+                    return Ok(());
+                }
+                continue;
+            }
+            let mut cur = *lcn + want / cs;
+            let mut in_cluster = want % cs;
+            while done < data.len() {
+                let n = (cs - in_cluster).min((data.len() - done) as u64) as usize;
+                self.dev
+                    .write_at(&data[done..done + n], self.lcn_to_offset(cur) + in_cluster)?;
+                done += n;
+                cur += 1;
+                in_cluster = 0;
+                if done >= data.len() {
+                    break;
+                }
+                if cur >= *lcn + count {
+                    break;
+                }
+            }
+            if done >= data.len() {
+                return Ok(());
+            }
+            want = 0;
+            let _ = lcn_pos;
+        }
+        if done != data.len() {
+            return Err(Error::new("ntfs: write past end of attribute stream"));
+        }
+        Ok(())
+    }
+
+    fn mft_bitmap_attr(&self) -> Result<(Record, Attr)> {
+        let rec = self.record(MFT_RECORD_BITMAP)?;
+        let a = rec
+            .attrs
+            .iter()
+            .find(|a| a.kind == MFT_BITMAP_ATTR)
+            .cloned()
+            .ok_or_else(|| Error::new("ntfs: $MFT has no $BITMAP attribute"))?;
+        Ok((rec, a))
+    }
+
+    fn alloc_mft_record(&self) -> Result<u64> {
+        let (_rec, a) = self.mft_bitmap_attr()?;
+        let mut bmp = self.attr_bytes(&a)?;
+        let cap = (bmp.len() * 8) as u64;
+        for bit in 0..cap {
+            let byte = (bit / 8) as usize;
+            if bmp[byte] & (1 << (bit % 8)) == 0 {
+                bmp[byte] |= 1 << (bit % 8);
+                // the bitmap lives either resident in record 0 or in a stream
+                if a.non_resident {
+                    self.attr_write(&a, 0, &bmp)?;
+                } else {
+                    let mut raw = self.read_mft_bytes(MFT_RECORD_BITMAP)?;
+                    let base = self.resident_value_offset(&raw, MFT_BITMAP_ATTR)?;
+                    raw[base + byte] |= 1 << (bit % 8);
+                    let _ = &mut raw;
+                    self.write_record(MFT_RECORD_BITMAP, &raw)?;
+                }
+                return Ok(bit);
+            }
+        }
+        Err(Error::new("ntfs: $MFT bitmap is full"))
+    }
+
+    /// Byte offset of a resident attribute value inside an MFT record image.
+    fn resident_value_offset(&self, raw: &[u8], kind: u32) -> Result<usize> {
+        let attrs_off = rd_le16(raw, 20) as usize;
+        let used = (rd_le32(raw, 24) as usize).min(raw.len());
+        let mut pos = attrs_off;
+        while pos + 8 <= used {
+            let k = rd_le32(raw, pos);
+            if k == ATTR_END {
+                break;
+            }
+            let len = rd_le32(raw, pos + 4) as usize;
+            if len < 16 || pos + len > raw.len() {
+                break;
+            }
+            if k == kind && raw[pos + 8] == 0 {
+                let voff = rd_le16(raw, pos + 20) as usize;
+                return Ok(pos + voff);
+            }
+            pos += len;
+            pos = (pos + 7) & !7usize;
+        }
+        Err(Error::new(format!("ntfs: resident attribute {kind:#x} not found")))
+    }
+
+    /// Write an MFT record, applying the update sequence array.
+    fn write_record(&self, number: u64, raw: &[u8]) -> Result<()> {
+        let mut buf = raw.to_vec();
+        let usa_off = rd_le16(&buf, 4) as usize;
+        let usa_cnt = rd_le16(&buf, 6) as usize;
+        let block = self.bytes_per_sector as usize;
+        if usa_cnt > 1 && usa_off + usa_cnt * 2 <= buf.len() {
+            let usn: u16 = 0x0100 + ((number as u16) & 0xff);
+            buf[usa_off..usa_off + 2].copy_from_slice(&usn.to_le_bytes());
+            for i in 1..usa_cnt {
+                let end = i * block;
+                if end > buf.len() {
+                    break;
+                }
+                // remember the real bytes in the array, stamp the USN at the tail
+                let lo = buf[end - 2];
+                let hi = buf[end - 1];
+                buf[usa_off + i * 2] = lo;
+                buf[usa_off + i * 2 + 1] = hi;
+                buf[end - 2..end].copy_from_slice(&usn.to_le_bytes());
+            }
+        }
+        let off = self.mft_record_offset(number);
+        if off == 0 {
+            return Err(Error::new("ntfs: cannot write sparse MFT record"));
+        }
+        self.dev.write_at(&buf, off)
+    }
+
+    fn volume_bitmap(&self) -> Result<(Attr, Vec<u8>)> {
+        let rec = self.record(6)?;
+        let a = rec
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_DATA && a.name.is_empty())
+            .cloned()
+            .ok_or_else(|| Error::new("ntfs: $Bitmap has no data attribute"))?;
+        let b = self.attr_bytes(&a)?;
+        Ok((a, b))
+    }
+
+    fn alloc_clusters(&self, count: u64) -> Result<Vec<u64>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (a, mut bmp) = self.volume_bitmap()?;
+        let total = bmp.len() as u64 * 8;
+        let mut got = Vec::new();
+        let mut bit = 0u64;
+        while bit < total && (got.len() as u64) < count {
+            let byte = (bit / 8) as usize;
+            if bmp[byte] & (1 << (bit % 8)) == 0 {
+                bmp[byte] |= 1 << (bit % 8);
+                got.push(bit);
+            }
+            bit += 1;
+        }
+        if got.len() as u64 != count {
+            return Err(Error::new("ntfs: volume is full"));
+        }
+        // persist in chunks to keep the write path simple
+        let mut i = 0usize;
+        while i < bmp.len() {
+            let n = (bmp.len() - i).min(1 << 20);
+            self.attr_write(&a, i as u64, &bmp[i..i + n])?;
+            i += n;
+        }
+        Ok(got)
+    }
+
+    fn free_clusters(&self, clusters: &[u64]) -> Result<()> {
+        if clusters.is_empty() {
+            return Ok(());
+        }
+        let (a, mut bmp) = self.volume_bitmap()?;
+        for c in clusters {
+            let byte = (*c / 8) as usize;
+            if byte < bmp.len() {
+                bmp[byte] &= !(1 << (*c % 8));
+            }
+        }
+        let mut i = 0usize;
+        while i < bmp.len() {
+            let n = (bmp.len() - i).min(1 << 20);
+            self.attr_write(&a, i as u64, &bmp[i..i + n])?;
+            i += n;
+        }
+        Ok(())
+    }
+
+    fn build_data_attr(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u64>)> {
+        // small payloads stay resident, everything else gets a runlist
+        if data.len() <= 700 {
+            let mut a = vec![0u8; 24];
+            a[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+            a[8] = 0;
+            a[9] = 0;
+            a[10..12].copy_from_slice(&24u16.to_le_bytes());
+            a[14..16].copy_from_slice(&0u16.to_le_bytes());
+            a[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            a[20..22].copy_from_slice(&24u16.to_le_bytes());
+            a[22] = 0;
+            a[23] = 0;
+            a.extend_from_slice(data);
+            let total = (a.len() + 7) & !7usize;
+            a[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+            a.resize(total, 0);
+            return Ok((a, Vec::new()));
+        }
+        let nclusters = (data.len() as u64 + self.cluster_size as u64 - 1) / self.cluster_size as u64;
+        let clusters = self.alloc_clusters(nclusters)?;
+        // write payload cluster by cluster
+        for (i, c) in clusters.iter().enumerate() {
+            let start = i * self.cluster_size as usize;
+            let end = (start + self.cluster_size as usize).min(data.len());
+            let mut buf = vec![0u8; self.cluster_size as usize];
+            if start < data.len() {
+                buf[..end - start].copy_from_slice(&data[start..end]);
+            }
+            self.dev.write_at(&buf, self.lcn_to_offset(*c))?;
+        }
+        // runlist: single run when contiguous, otherwise one run per piece
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for c in &clusters {
+            match runs.last_mut() {
+                Some((s, l)) if *s + *l == *c => *l += 1,
+                _ => runs.push((*c, 1)),
+            }
+        }
+        let mut rl: Vec<u8> = Vec::new();
+        let mut prev: i64 = 0;
+        for (s, l) in &runs {
+            let mut lb: Vec<u8> = Vec::new();
+            let mut v = *l;
+            while v > 0 {
+                lb.push((v & 0xff) as u8);
+                v >>= 8;
+            }
+            let delta = *s as i64 - prev;
+            let mut ob: Vec<u8> = Vec::new();
+            let mut d = delta;
+            while d != 0 && d != -1 {
+                ob.push((d & 0xff) as u8);
+                d >>= 8;
+            }
+            if ob.is_empty() {
+                ob.push(0);
+            }
+            rl.push(((lb.len() as u8) | ((ob.len() as u8) << 4)) as u8);
+            rl.extend_from_slice(&lb);
+            rl.extend_from_slice(&ob);
+            prev = *s as i64;
+        }
+        rl.push(0);
+        let mut a = vec![0u8; 64];
+        a[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        a[8] = 1;
+        a[10..12].copy_from_slice(&64u16.to_le_bytes());
+        a[16..24].copy_from_slice(&0u64.to_le_bytes());
+        a[24..32].copy_from_slice(&(nclusters - 1).to_le_bytes());
+        a[32..34].copy_from_slice(&64u16.to_le_bytes());
+        a[34..36].copy_from_slice(&0u16.to_le_bytes());
+        a[40..48].copy_from_slice(&(nclusters * self.cluster_size as u64).to_le_bytes());
+        a[48..56].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        a[56..64].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        a.extend_from_slice(&rl);
+        let total = (a.len() + 7) & !7usize;
+        a[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        a.resize(total, 0);
+        Ok((a, clusters))
+    }
+
+    fn build_record(
+        &self,
+        number: u64,
+        seq: u16,
+        parent: u64,
+        name: &str,
+        is_dir: bool,
+        data_attr: Option<Vec<u8>>,
+        times: (u64, u64, u64, u64),
+        size: u64,
+    ) -> Vec<u8> {
+        let rs = self.mft_record_size as usize;
+        let mut r = vec![0u8; rs];
+        r[0..4].copy_from_slice(b"FILE");
+        r[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+        r[6..8].copy_from_slice(&3u16.to_le_bytes()); // 1024 byte record => 3 slots
+        r[16..18].copy_from_slice(&seq.to_le_bytes());
+        r[18..20].copy_from_slice(&(if is_dir { 2u16 } else { 1u16 }).to_le_bytes());
+        r[20..22].copy_from_slice(&0x38u16.to_le_bytes());
+        r[22..24].copy_from_slice(&((if is_dir { 0x3u16 } else { 0x1u16 })).to_le_bytes());
+        r[24..28].copy_from_slice(&(rs as u32).to_le_bytes());
+        r[28..32].copy_from_slice(&(rs as u32).to_le_bytes());
+        r[40..42].copy_from_slice(&5u16.to_le_bytes());
+        r[44..48].copy_from_slice(&(number as u32).to_le_bytes());
+
+        let mut attrs: Vec<Vec<u8>> = Vec::new();
+        // $STANDARD_INFORMATION
+        let mut si = vec![0u8; 72];
+        si[0..4].copy_from_slice(&ATTR_STANDARD_INFO.to_le_bytes());
+        si[8] = 0;
+        si[10..12].copy_from_slice(&24u16.to_le_bytes());
+        si[16..20].copy_from_slice(&48u32.to_le_bytes());
+        si[20..22].copy_from_slice(&24u16.to_le_bytes());
+        si[24..32].copy_from_slice(&times.0.to_le_bytes());
+        si[32..40].copy_from_slice(&times.1.to_le_bytes());
+        si[40..48].copy_from_slice(&times.2.to_le_bytes());
+        si[48..56].copy_from_slice(&times.3.to_le_bytes());
+        si[56..60].copy_from_slice(&(if is_dir { 0x0000_0006u32 } else { 0x0000_0020u32 }).to_le_bytes());
+        si[4..8].copy_from_slice(&(72u32).to_le_bytes());
+        attrs.push(si);
+        // $FILE_NAME
+        let key = index_key(parent, name, is_dir, size, size, times);
+        let mut fname = vec![0u8; 24];
+        fname[0..4].copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+        fname[8] = 0;
+        fname[10..12].copy_from_slice(&24u16.to_le_bytes());
+        fname[16..20].copy_from_slice(&(key.len() as u32).to_le_bytes());
+        fname[20..22].copy_from_slice(&24u16.to_le_bytes());
+        fname.extend_from_slice(&key);
+        let total = (fname.len() + 7) & !7usize;
+        fname[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        fname.resize(total, 0);
+        attrs.push(fname);
+        if let Some(d) = data_attr {
+            attrs.push(d);
+        }
+        if is_dir {
+            // empty $INDEX_ROOT for the new directory
+            // the directory index attribute is named "$I30" (NTFS convention)
+            let idx_name: Vec<u16> = "$I30".encode_utf16().collect();
+            let mut ir = vec![0u8; 24 + idx_name.len() * 2];
+            ir[0..4].copy_from_slice(&ATTR_INDEX_ROOT.to_le_bytes());
+            ir[8] = 0;
+            ir[9] = idx_name.len() as u8;
+            ir[10..12].copy_from_slice(&24u16.to_le_bytes());
+            for (i, u) in idx_name.iter().enumerate() {
+                ir[24 + i * 2..24 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            let mut v: Vec<u8> = Vec::new();
+            v.extend_from_slice(&ATTR_FILE_NAME.to_le_bytes()); // indexed attribute type
+            v.extend_from_slice(&1u32.to_le_bytes()); // collation: file name
+            v.extend_from_slice(&self.index_block_size.to_le_bytes());
+            v.push(1);
+            v.extend_from_slice(&[0, 0, 0]);
+            // INDEX_HEADER
+            v.extend_from_slice(&0x10u32.to_le_bytes()); // entries start right after header
+            v.extend_from_slice(&0x20u32.to_le_bytes()); // used = header + last entry
+            v.extend_from_slice(&0x20u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&index_entry(0, &[], true, None));
+            ir[16..20].copy_from_slice(&(v.len() as u32).to_le_bytes());
+            ir[20..22].copy_from_slice(&((24 + idx_name.len() * 2) as u16).to_le_bytes());
+            ir.extend_from_slice(&v);
+            let total = (ir.len() + 7) & !7usize;
+            ir[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+            ir.resize(total, 0);
+            attrs.push(ir);
+        }
+        let mut pos = 0x38usize;
+        for a in attrs {
+            if pos + a.len() + 8 > rs {
+                break;
+            }
+            r[pos..pos + a.len()].copy_from_slice(&a);
+            pos += a.len();
+            pos = (pos + 7) & !7usize;
+        }
+        r[pos..pos + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        let used = (pos + 8).min(rs);
+        r[24..28].copy_from_slice(&(used as u32).to_le_bytes());
+        r
+    }
+
+    fn build_runlist_attr(&self, kind: u32, clusters: &[u64], data_size: u64, name: Option<&str>) -> Vec<u8> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for c in clusters {
+            match runs.last_mut() {
+                Some((start, len)) if *start + *len == *c => *len += 1,
+                _ => runs.push((*c, 1)),
+            }
+        }
+        let mut rl: Vec<u8> = Vec::new();
+        let mut prev: i64 = 0;
+        for (start, len) in &runs {
+            let mut lb: Vec<u8> = Vec::new();
+            let mut v = *len;
+            while v > 0 {
+                lb.push((v & 0xff) as u8);
+                v >>= 8;
+            }
+            let mut ob: Vec<u8> = Vec::new();
+            let mut d = *start as i64 - prev;
+            while d != 0 && d != -1 {
+                ob.push((d & 0xff) as u8);
+                d >>= 8;
+            }
+            if ob.is_empty() {
+                ob.push(0);
+            }
+            rl.push(((lb.len() as u8) | ((ob.len() as u8) << 4)) as u8);
+            rl.extend_from_slice(&lb);
+            rl.extend_from_slice(&ob);
+            prev = *start as i64;
+        }
+        rl.push(0);
+        let nclusters = clusters.len() as u64;
+        let name_units: Vec<u16> = name.map(|n| n.encode_utf16().collect()).unwrap_or_default();
+        let hdr_len = 64 + name_units.len() * 2;
+        let mut a = vec![0u8; hdr_len];
+        a[0..4].copy_from_slice(&kind.to_le_bytes());
+        a[8] = 1;
+        a[9] = name_units.len() as u8;
+        a[10..12].copy_from_slice(&64u16.to_le_bytes());
+        a[16..24].copy_from_slice(&0u64.to_le_bytes());
+        a[24..32].copy_from_slice(&nclusters.saturating_sub(1).to_le_bytes());
+        a[32..34].copy_from_slice(&(hdr_len as u16).to_le_bytes());
+        a[34..36].copy_from_slice(&0u16.to_le_bytes());
+        let allocated = nclusters * self.cluster_size as u64;
+        a[40..48].copy_from_slice(&allocated.to_le_bytes());
+        a[48..56].copy_from_slice(&data_size.to_le_bytes());
+        a[56..64].copy_from_slice(&data_size.to_le_bytes());
+        // the name sits right after the 64-byte non-resident header
+        for (i, u) in name_units.iter().enumerate() {
+            a[64 + i * 2..64 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        a.extend_from_slice(&rl);
+        let total = (a.len() + 7) & !7usize;
+        a[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        a.resize(total, 0);
+        a
+    }
+
+    fn resident_attr(&self, kind: u32, value: &[u8], name: Option<&str>) -> Vec<u8> {
+        let name_units: Vec<u16> = name.map(|n| n.encode_utf16().collect()).unwrap_or_default();
+        let value_off = 24 + name_units.len() * 2;
+        let mut a = vec![0u8; value_off];
+        a[0..4].copy_from_slice(&kind.to_le_bytes());
+        a[8] = 0;
+        a[9] = name_units.len() as u8;
+        a[10..12].copy_from_slice(&24u16.to_le_bytes());
+        a[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        a[20..22].copy_from_slice(&(value_off as u16).to_le_bytes());
+        for (i, u) in name_units.iter().enumerate() {
+            a[24 + i * 2..24 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        a.extend_from_slice(value);
+        let total = (a.len() + 7) & !7usize;
+        a[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        a.resize(total, 0);
+        a
+    }
+
+    fn insert_attribute_raw(&self, number: u64, attr: &[u8]) -> Result<()> {
+        let raw = self.read_mft_bytes(number)?;
+        let mut attrs = self.collect_attributes(&raw)?;
+        let kind = rd_le32(attr, 0);
+        let mut at = attrs.len();
+        for (i, a) in attrs.iter().enumerate() {
+            if rd_le32(a, 0) > kind {
+                at = i;
+                break;
+            }
+        }
+        attrs.insert(at, attr.to_vec());
+        self.write_attribute_list(number, &raw, &attrs)
+    }
+
+    /// Turn an empty-of-allocation directory into a B+tree: one INDX block holds
+    /// every entry, the resident root shrinks to a subnode pointer.
+    fn create_index_allocation(&self, dir_rec: &Record, entries: &[u8]) -> Result<()> {
+        let cs = self.cluster_size as usize;
+        let mut bs = self.index_block_size as usize;
+        if bs < cs {
+            bs = cs;
+        }
+        bs = ((bs + cs - 1) / cs) * cs;
+        let nclusters = (bs / cs) as u64;
+        let clusters = self.alloc_clusters(nclusters)?;
+        let bps = self.bytes_per_sector as usize;
+        let usa_off = 0x28usize;
+        let usa_cnt = bs / bps + 1;
+        let entry_off = ((usa_off + usa_cnt * 2 + 7) & !7usize) - 0x18;
+        let hdr = 0x18usize;
+        let start = hdr + entry_off;
+        let mut body: Vec<u8> = entries.to_vec();
+        body.extend_from_slice(&index_entry(0, &[], true, None));
+        if start + body.len() > bs {
+            self.free_clusters(&clusters)?;
+            return Err(Error::new("ntfs: entries do not fit into one INDX block"));
+        }
+        let mut blk = vec![0u8; bs];
+        blk[0..4].copy_from_slice(b"INDX");
+        blk[4..6].copy_from_slice(&(usa_off as u16).to_le_bytes());
+        blk[6..8].copy_from_slice(&(usa_cnt as u16).to_le_bytes());
+        // 0x10 holds the VCN of this index block (0 for the first one), not its LCN
+        blk[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        let idx_len = entry_off + body.len();
+        blk[hdr..hdr + 4].copy_from_slice(&(entry_off as u32).to_le_bytes());
+        blk[hdr + 4..hdr + 8].copy_from_slice(&(idx_len as u32).to_le_bytes());
+        // allocated size covers the whole block body (block size minus the INDX header)
+        blk[hdr + 8..hdr + 12].copy_from_slice(&((bs - hdr) as u32).to_le_bytes());
+        blk[hdr + 12..hdr + 16].copy_from_slice(&0u32.to_le_bytes());
+        blk[start..start + body.len()].copy_from_slice(&body);
+        let usn = [0x01u8, 0x00];
+        blk[usa_off..usa_off + 2].copy_from_slice(&usn);
+        for i in 1..usa_cnt {
+            let end = i * bps;
+            blk[usa_off + i * 2] = blk[end - 2];
+            blk[usa_off + i * 2 + 1] = blk[end - 1];
+            blk[end - 2..end].copy_from_slice(&usn);
+        }
+        self.dev.write_at(&blk, self.lcn_to_offset(clusters[0]))?;
+        let alloc_attr = self.build_runlist_attr(ATTR_INDEX_ALLOCATION, &clusters, bs as u64, Some("$I30"));
+        let bmp_attr = self.resident_attr(0xb0, &[0x01], Some("$I30"));
+        self.insert_attribute_raw(dir_rec.number, &alloc_attr)?;
+        self.insert_attribute_raw(dir_rec.number, &bmp_attr)?;
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&(bs as u32).to_le_bytes());
+        v.push(1);
+        v.extend_from_slice(&[0, 0, 0]);
+        let term = index_entry(0, &[], true, Some(0));
+        let used = 0x10 + term.len();
+        v.extend_from_slice(&0x10u32.to_le_bytes());
+        v.extend_from_slice(&(used as u32).to_le_bytes());
+        v.extend_from_slice(&(used as u32).to_le_bytes());
+        // flag 0x01: this index has $INDEX_ALLOCATION blocks of its own
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&term);
+        self.rewrite_attribute(dir_rec.number, ATTR_INDEX_ROOT, &v)
+    }
+
+    fn insert_index_entry(
+        &self,
+        dir_rec: &Record,
+        child_ref: u64,
+        key: &[u8],
+        name: &str,
+    ) -> Result<()> {
+        // 1) try the resident $INDEX_ROOT
+        let root = dir_rec
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_INDEX_ROOT)
+            .ok_or_else(|| Error::new("ntfs: directory has no $INDEX_ROOT"))?;
+        let mut val = root.value.clone();
+        let hdr = 16usize;
+        let entry_off = rd_le32(&val, hdr) as usize;
+        let used = rd_le32(&val, hdr + 4) as usize;
+        // the resident value may grow into the record's free space; rewrite_attribute
+        // relocates the following attributes when that happens
+        let raw_now = self.read_mft_bytes(dir_rec.number)?;
+        let used_now = rd_le32(&raw_now, 24) as usize;
+        // keep a little headroom so the $INDEX_ALLOCATION / $BITMAP attributes can
+        // still be inserted once this directory outgrows its resident index
+        const RESERVE: usize = 256;
+        let capacity = val.len() + (self.mft_record_size as usize).saturating_sub(used_now + RESERVE);
+        let start = hdr + entry_off;
+        let region_end = (hdr + used).min(val.len());
+        // split current entries: everything but the final terminator
+        let mut items: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut term: Option<Vec<u8>> = None;
+        let mut p = start;
+        while p + 16 <= region_end {
+            let fr = rd_le64(&val, p);
+            let elen = rd_le16(&val, p + 8) as usize;
+            let klen = rd_le16(&val, p + 10) as usize;
+            let fl = rd_le16(&val, p + 12);
+            if elen < 16 || p + elen > val.len() {
+                break;
+            }
+            let e = val[p..p + elen].to_vec();
+            if fl & 0x2 != 0 {
+                term = Some(e);
+                break;
+            }
+            items.push((fr, e));
+            let _ = klen;
+            p += elen;
+        }
+        let Some(term) = term else {
+            return Err(Error::new("ntfs: malformed directory index"));
+        };
+        let new_entry = index_entry(child_ref, key, false, None);
+        let upper = |s: &str| s.to_uppercase();
+        let target = upper(name);
+        let mut at = items.len();
+        for (i, (_fr, e)) in items.iter().enumerate() {
+            let klen = rd_le16(e, 10) as usize;
+            if e.len() >= 16 + klen && klen >= 66 {
+                let key = &e[16..16 + klen];
+                let nl = key[64] as usize;
+                if 66 + nl * 2 <= key.len() {
+                    let mut s = String::new();
+                    for c in key[66..66 + nl * 2].chunks_exact(2) {
+                        s.push(char::from_u32(u16::from_le_bytes([c[0], c[1]]) as u32).unwrap_or('\u{fffd}'));
+                    }
+                    if upper(&s) > target {
+                        at = i;
+                        break;
+                    }
+                }
+            }
+        }
+        items.insert(at, (child_ref, new_entry));
+        // re-serialize
+        let mut body: Vec<u8> = Vec::new();
+        for (_fr, e) in &items {
+            body.extend_from_slice(e);
+        }
+        body.extend_from_slice(&term);
+        let need = hdr + entry_off + body.len();
+        let has_alloc = dir_rec.attrs.iter().any(|a| a.kind == ATTR_INDEX_ALLOCATION);
+        if !has_alloc && need <= capacity.min(self.mft_record_size as usize) {
+            if val.len() < need {
+                val.resize(need, 0);
+            } else {
+                val.truncate(need);
+            }
+            val[hdr + entry_off..hdr + entry_off + body.len()].copy_from_slice(&body);
+            val[hdr + 4..hdr + 8].copy_from_slice(&((entry_off + body.len()) as u32).to_le_bytes());
+            val[hdr + 8..hdr + 12].copy_from_slice(&((entry_off + body.len()) as u32).to_le_bytes());
+            return self.rewrite_attribute(dir_rec.number, ATTR_INDEX_ROOT, &val);
+        }
+        // 2) create the first $INDEX_ALLOCATION block, moving all entries into it
+        if !dir_rec.attrs.iter().any(|a| a.kind == ATTR_INDEX_ALLOCATION) {
+            let entries = &body[..body.len() - term.len()];
+            self.create_index_allocation(dir_rec, entries)?;
+            return Ok(());
+        }
+        // 3) append to an existing block that still has room
+        let alloc = dir_rec
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_INDEX_ALLOCATION)
+            .ok_or_else(|| Error::new("ntfs: directory index is full (no $INDEX_ALLOCATION)"))?;
+        let bs = self.index_block_size as usize;
+        let mut data = self.attr_bytes(alloc)?;
+        let mut off = 0usize;
+        while off + bs <= data.len() {
+            let mut blk = data[off..off + bs].to_vec();
+            if &blk[0..4] != b"INDX" {
+                off += bs;
+                continue;
+            }
+            // apply fixup before editing
+            let usa_off = rd_le16(&blk, 4) as usize;
+            let usa_cnt = rd_le16(&blk, 6) as usize;
+            if usa_cnt > 1 && usa_off + usa_cnt * 2 <= blk.len() {
+                for i in 1..usa_cnt {
+                    let end = i * self.bytes_per_sector as usize;
+                    if end > blk.len() {
+                        break;
+                    }
+                    blk[end - 2] = blk[usa_off + i * 2];
+                    blk[end - 1] = blk[usa_off + i * 2 + 1];
+                }
+            }
+            let hdr = 0x18usize;
+            let eoff = rd_le32(&blk, hdr) as usize;
+            let used = rd_le32(&blk, hdr + 4) as usize;
+            let start = hdr + eoff;
+            let region_end = (hdr + used).min(blk.len());
+            let mut items: Vec<Vec<u8>> = Vec::new();
+            let mut term: Option<Vec<u8>> = None;
+            let mut p = start;
+            while p + 16 <= region_end {
+                let elen = rd_le16(&blk, p + 8) as usize;
+                let fl = rd_le16(&blk, p + 12);
+                if elen < 16 || p + elen > blk.len() {
+                    break;
+                }
+                let e = blk[p..p + elen].to_vec();
+                if fl & 0x2 != 0 {
+                    term = Some(e);
+                    break;
+                }
+                items.push(e);
+                p += elen;
+            }
+            let Some(term) = term else {
+                off += bs;
+                continue;
+            };
+            let new_entry = index_entry(child_ref, key, false, None);
+            let term_len = term.len();
+            let body_len: usize = items.iter().map(|e| e.len()).sum::<usize>() + new_entry.len() + term_len;
+            if start + body_len > blk.len() {
+                off += bs;
+                continue;
+            }
+            let mut at = items.len();
+            for (i, e) in items.iter().enumerate() {
+                let klen = rd_le16(e, 10) as usize;
+                if e.len() >= 16 + klen && klen >= 66 {
+                    let keyb = &e[16..16 + klen];
+                    let nl = keyb[64] as usize;
+                    if 66 + nl * 2 <= keyb.len() {
+                        let mut s = String::new();
+                        for c in keyb[66..66 + nl * 2].chunks_exact(2) {
+                            s.push(char::from_u32(u16::from_le_bytes([c[0], c[1]]) as u32).unwrap_or('\u{fffd}'));
+                        }
+                        if upper(&s) > target {
+                            at = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            items.insert(at, new_entry);
+            let mut body: Vec<u8> = Vec::new();
+            for e in &items {
+                body.extend_from_slice(e);
+            }
+            body.extend_from_slice(&term);
+            let edit_end = start + body.len();
+            blk[start..edit_end].copy_from_slice(&body);
+            // zero the remainder of the old region so nothing dangles
+            let zero_end = (hdr + used).min(blk.len());
+            if edit_end < zero_end {
+                for b in &mut blk[edit_end..zero_end] {
+                    *b = 0;
+                }
+            }
+            blk[hdr + 4..hdr + 8].copy_from_slice(&((eoff + body.len()) as u32).to_le_bytes());
+            // re-stamp the fixup
+            if usa_cnt > 1 && usa_off + usa_cnt * 2 <= blk.len() {
+                let usn = [blk[usa_off], blk[usa_off + 1]];
+                for i in 1..usa_cnt {
+                    let end = i * self.bytes_per_sector as usize;
+                    if end > blk.len() {
+                        break;
+                    }
+                    blk[usa_off + i * 2] = blk[end - 2];
+                    blk[usa_off + i * 2 + 1] = blk[end - 1];
+                    blk[end - 2..end].copy_from_slice(&usn);
+                }
+            }
+            data[off..off + bs].copy_from_slice(&blk);
+            return self.attr_write(alloc, off as u64, &blk);
+        }
+        Err(Error::new(
+            "ntfs: directory index is full; creating entries in a new INDX block is not supported",
+        ))
+    }
+
+    /// Rebuild a record's attribute region from a list of already-serialized
+    /// attributes. Always regenerates the end marker and the `used` field, so a
+    /// stale or half-moved chain can never survive.
+    fn write_attribute_list(&self, number: u64, head: &[u8], attrs: &[Vec<u8>]) -> Result<()> {
+        let rs = self.mft_record_size as usize;
+        let attrs_off = rd_le16(head, 20) as usize;
+        if attrs_off < 0x2a || attrs_off > rs {
+            return Err(Error::new("ntfs: bad attribute offset"));
+        }
+        let mut out = vec![0u8; rs];
+        out[..attrs_off].copy_from_slice(&head[..attrs_off]);
+        let mut pos = attrs_off;
+        for a in attrs {
+            if pos + a.len() + 8 > rs {
+                return Err(Error::new("ntfs: record is too small to hold the attributes"));
+            }
+            out[pos..pos + a.len()].copy_from_slice(a);
+            pos = (pos + a.len() + 7) & !7usize;
+        }
+        out[pos..pos + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        let used = (pos + 8).min(rs);
+        out[24..28].copy_from_slice(&(used as u32).to_le_bytes());
+        self.write_record(number, &out)
+    }
+
+    fn collect_attributes(&self, raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let dbg_no = rd_le32(raw, 44);
+        let _ = dbg_no;
+        let rs = self.mft_record_size as usize;
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut pos = rd_le16(raw, 20) as usize;
+        while pos + 8 <= rs {
+            let k = rd_le32(raw, pos);
+            if k == ATTR_END {
+                break;
+            }
+            let len = rd_le32(raw, pos + 4) as usize;
+            if len < 0x18 || pos + len > rs {
+                return Err(Error::new(format!(
+                    "ntfs: malformed attribute chain (record {dbg_no} pos {pos:#x} kind {k:#x} len {len} head {:02x?} off {})",
+                    &raw[..24],
+                    rd_le16(raw, 20)
+                )));
+            }
+            out.push(raw[pos..pos + len].to_vec());
+            pos = (pos + len + 7) & !7usize;
+        }
+        Ok(out)
+    }
+
+    fn rewrite_attribute(&self, number: u64, kind: u32, value: &[u8]) -> Result<()> {
+        let raw = self.read_mft_bytes(number)?;
+        let mut attrs = self.collect_attributes(&raw)?;
+        let mut found = false;
+        for a in attrs.iter_mut() {
+            if rd_le32(a, 0) != kind {
+                continue;
+            }
+            let name_len = a[9] as usize;
+            let name_off = rd_le16(a, 10) as usize;
+            let name_bytes = if name_len > 0 && name_off + name_len * 2 <= a.len() {
+                a[name_off..name_off + name_len * 2].to_vec()
+            } else {
+                Vec::new()
+            };
+            let value_off = 24 + name_bytes.len();
+            let total = (value_off + value.len() + 7) & !7usize;
+            let mut head = a[..24].to_vec();
+            head[8] = 0;
+            head[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+            head[10..12].copy_from_slice(&24u16.to_le_bytes());
+            head[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+            head[20..22].copy_from_slice(&(value_off as u16).to_le_bytes());
+            head[22] = 0;
+            head[23] = 0;
+            let mut rebuilt = head;
+            rebuilt.extend_from_slice(&name_bytes);
+            rebuilt.extend_from_slice(value);
+            rebuilt.resize(total, 0);
+            *a = rebuilt;
+            found = true;
+            break;
+        }
+        if !found {
+            return Err(Error::new(format!(
+                "ntfs: attribute {kind:#x} not found in record {number}"
+            )));
+        }
+        self.write_attribute_list(number, &raw, &attrs)
+    }
+
+    fn parent_of(&self, rec: &Record) -> Option<u64> {
+        for a in &rec.attrs {
+            if a.kind == ATTR_FILE_NAME && a.value.len() >= 8 {
+                return Some(rd_le64(&a.value, 0) & 0x0000_ffff_ffff_ffff);
+            }
+        }
+        None
+    }
+
+    fn record_seq(&self, number: u64) -> u16 {
+        self.read_mft_bytes(number)
+            .map(|r| rd_le16(&r, 16))
+            .unwrap_or(0)
+    }
+
+    fn split(path: &str) -> (String, String) {
+        let p = path.trim_end_matches('/');
+        match p.rfind('/') {
+            Some(0) | None => ("/".to_string(), p.trim_start_matches('/').to_string()),
+            Some(i) => (p[..i].to_string(), p[i + 1..].to_string()),
+        }
+    }
+
+    fn find_child(&self, dir: &Record, name: &str) -> Result<Option<u64>> {
+        for it in self.dir_items(dir)? {
+            if it.name.eq_ignore_ascii_case(name) {
+                return Ok(Some(it.mft_ref));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn create_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.check_writable()?;
+        let (parent, name) = Self::split(path);
+        if name.is_empty() {
+            return Err(Error::new("ntfs: bad file name"));
+        }
+        let prent = self.resolve_record(&parent)?;
+        if !prent.is_dir {
+            return Err(Error::new(format!("ntfs: {parent} is not a directory")));
+        }
+        let times = (now_filetime(), now_filetime(), now_filetime(), now_filetime());
+        if let Some(child) = self.find_child(&prent, &name)? {
+            let crec = self.record(child)?;
+            if crec.is_dir {
+                return Err(Error::new(format!("ntfs: {path} is a directory")));
+            }
+            // overwrite: drop the old $DATA clusters, write a new record
+            let old = crec.attrs.iter().find(|a| a.kind == ATTR_DATA && a.name.is_empty());
+            if let Some(a) = old {
+                if a.non_resident {
+                    let mut cl = Vec::new();
+                    for (lcn, count) in &a.runs {
+                        if *lcn != u64::MAX {
+                            for k in 0..*count {
+                                cl.push(*lcn + k);
+                            }
+                        }
+                    }
+                    self.free_clusters(&cl)?;
+                }
+            }
+            let seq = self.record_seq(child).wrapping_add(1).max(1);
+            let (dattr, _cl) = self.build_data_attr(data)?;
+            let prec = self.parent_of(&crec).unwrap_or(5);
+            let raw = self.build_record(child, seq, prec, &name, false, Some(dattr), times, data.len() as u64);
+            self.write_record(child, &raw)?;
+            // refresh the parent index entry sizes
+            let key = index_key(prec, &name, false, data.len() as u64, data.len() as u64, times);
+            self.update_index_key(&prent, child, &key)?;
+            return Ok(());
+        }
+        let number = self.alloc_mft_record()?;
+        let seq = self.record_seq(number).wrapping_add(1).max(1);
+        let (dattr, clusters) = self.build_data_attr(data)?;
+        let raw = self.build_record(number, seq, prent.number, &name, false, Some(dattr), times, data.len() as u64);
+        self.write_record(number, &raw)?;
+        let child_ref = number | ((seq as u64) << 48);
+        let key = index_key(prent.number, &name, false, data.len() as u64, data.len() as u64, times);
+        if let Err(e) = self.insert_index_entry(&prent, child_ref, &key, &name) {
+            // roll the allocation back so the volume stays consistent
+            let _ = self.free_clusters(&clusters);
+            let _ = self.free_mft_record(number);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn free_mft_record(&self, number: u64) -> Result<()> {
+        let (_rec, a) = self.mft_bitmap_attr()?;
+        if a.non_resident {
+            let mut bmp = self.attr_bytes(&a)?;
+            let byte = (number / 8) as usize;
+            if byte < bmp.len() {
+                bmp[byte] &= !(1 << (number % 8));
+                self.attr_write(&a, 0, &bmp)?;
+            }
+        } else {
+            let mut raw = self.read_mft_bytes(MFT_RECORD_BITMAP)?;
+            let base = self.resident_value_offset(&raw, MFT_BITMAP_ATTR)?;
+            let byte = (number / 8) as usize;
+            raw[base + byte] &= !(1 << (number % 8));
+            self.write_record(MFT_RECORD_BITMAP, &raw)?;
+        }
+        Ok(())
+    }
+
+    fn update_index_key(&self, dir: &Record, child_ref: u64, key: &[u8]) -> Result<()> {
+        // rewrite the key of an existing entry in $INDEX_ROOT (same length)
+        let root = dir
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_INDEX_ROOT)
+            .ok_or_else(|| Error::new("ntfs: no $INDEX_ROOT"))?;
+        let mut val = root.value.clone();
+        let hdr = 16usize;
+        let entry_off = rd_le32(&val, hdr) as usize;
+        let used = rd_le32(&val, hdr + 4) as usize;
+        let start = hdr + entry_off;
+        let end = (hdr + used).min(val.len());
+        let mut p = start;
+        while p + 16 <= end {
+            let fr = rd_le64(&val, p);
+            let elen = rd_le16(&val, p + 8) as usize;
+            if elen < 16 || p + elen > val.len() {
+                break;
+            }
+            let num = fr & 0x0000_ffff_ffff_ffff;
+            if num == child_ref & 0x0000_ffff_ffff_ffff {
+                let klen = rd_le16(&val, p + 10) as usize;
+                if klen == key.len() && p + 16 + klen <= val.len() {
+                    val[p + 16..p + 16 + klen].copy_from_slice(key);
+                    return self.rewrite_attribute(dir.number, ATTR_INDEX_ROOT, &val);
+                }
+            }
+            p += elen;
+        }
+        // entry may live in an INDX block; leave it alone there
+        Ok(())
+    }
+
+    pub fn mkdir(&self, path: &str) -> Result<()> {
+        self.check_writable()?;
+        let (parent, name) = Self::split(path);
+        if name.is_empty() {
+            return Err(Error::new("ntfs: bad directory name"));
+        }
+        let prent = self.resolve_record(&parent)?;
+        if self.find_child(&prent, &name)?.is_some() {
+            return Err(Error::new(format!("ntfs: {path} already exists")));
+        }
+        let number = self.alloc_mft_record()?;
+        let seq = self.record_seq(number).wrapping_add(1).max(1);
+        let times = (now_filetime(), now_filetime(), now_filetime(), now_filetime());
+        let raw = self.build_record(number, seq, prent.number, &name, true, None, times, 0);
+        self.write_record(number, &raw)?;
+        let child_ref = number | ((seq as u64) << 48);
+        let key = index_key(prent.number, &name, true, 0, 0, times);
+        if let Err(e) = self.insert_index_entry(&prent, child_ref, &key, &name) {
+            let _ = self.free_mft_record(number);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, path: &str) -> Result<()> {
+        self.check_writable()?;
+        let (parent, _name) = Self::split(path);
+        let _ = parent;
+        Err(Error::new(
+            "ntfs: deleting entries requires B+tree rebalancing and is not supported",
+        ))
+    }
+}
+
+/// Decompress one LZNT1 chunk (max 4096 output bytes).
+fn lznt1_decompress(src: &[u8], max_out: usize) -> Vec<u8> {
+    // Mirrors fs/ntfs3/lznt.c:decompress_chunk(): the 12 length/offset bits are
+    // split by a position-dependent index (s_max_off), not fixed at 4/12.
+    const S_MAX_OFF: [usize; 9] = [0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000];
+    let mut out: Vec<u8> = Vec::with_capacity(max_out.min(4096));
+    let mut i = 0usize;
+    while i < src.len() && out.len() < max_out {
+        let flags = src[i];
+        i += 1;
+        for bit in 0..8 {
+            if out.len() >= max_out {
+                break;
+            }
+            if flags & (1 << bit) == 0 {
+                if i >= src.len() {
+                    return out;
+                }
+                out.push(src[i]);
+                i += 1;
+            } else {
+                if i + 2 > src.len() {
+                    return out;
+                }
+                let pair = u16::from_le_bytes([src[i], src[i + 1]]);
+                i += 2;
+                let up = out.len();
+                let mut index = 0usize;
+                while index < 8 && up > S_MAX_OFF[index] {
+                    index += 1;
+                }
+                let bits = 12 - index;
+                let offset = 1 + (pair >> bits) as usize;
+                let len = 3 + (pair & (((1u16 << bits) - 1) as u16)) as usize;
+                if offset > up {
+                    // invalid displacement: stop rather than emit garbage
+                    return out;
+                }
+                for _ in 0..len {
+                    if out.len() >= max_out {
+                        break;
+                    }
+                    let b = out[out.len() - offset];
+                    out.push(b);
+                }
+            }
+        }
+    }
+    out
+}
+

@@ -1,0 +1,484 @@
+//! Python bindings (PyO3).
+
+use crate::format;
+use crate::fs::{self, FsKind};
+use crate::io::{self, BlockDevice, SubDevice};
+use crate::partition;
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+use std::sync::Arc;
+
+fn err(e: io::Error) -> PyErr {
+    PyRuntimeError::new_err(e.to_string())
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn fmt_ts(ts: u32) -> String {
+    if ts == 0 {
+        return String::new();
+    }
+    let days = ts as i64 / 86_400;
+    let secs = ts as i64 % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+#[pyclass(module = "qemu_fs")]
+#[derive(Clone)]
+pub struct Entry {
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub path: String,
+    #[pyo3(get)]
+    pub is_dir: bool,
+    #[pyo3(get)]
+    pub is_symlink: bool,
+    #[pyo3(get)]
+    pub size: u64,
+    #[pyo3(get)]
+    pub mode: u16,
+    #[pyo3(get)]
+    pub inode: u32,
+    #[pyo3(get)]
+    pub mtime: String,
+    #[pyo3(get)]
+    pub link_target: Option<String>,
+}
+
+#[pymethods]
+impl Entry {
+    fn __repr__(&self) -> String {
+        let kind = if self.is_dir {
+            "dir"
+        } else if self.is_symlink {
+            "link"
+        } else {
+            "file"
+        };
+        format!(
+            "<Entry {} {kind} size={} mode={:o}>",
+            self.path, self.size, self.mode
+        )
+    }
+
+    fn to_dict(&self, py: Python) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("name", &self.name)?;
+        d.set_item("path", &self.path)?;
+        d.set_item("is_dir", self.is_dir)?;
+        d.set_item("is_symlink", self.is_symlink)?;
+        d.set_item("size", self.size)?;
+        d.set_item("mode", format!("{:o}", self.mode))?;
+        d.set_item("inode", self.inode)?;
+        d.set_item("mtime", &self.mtime)?;
+        d.set_item("link_target", &self.link_target)?;
+        Ok(d.unbind())
+    }
+}
+
+impl From<fs::UnifiedEntry> for Entry {
+    fn from(e: fs::UnifiedEntry) -> Entry {
+        Entry {
+            name: e.name,
+            path: e.path,
+            is_dir: e.is_dir,
+            is_symlink: e.is_symlink,
+            size: e.size,
+            mode: e.mode,
+            inode: e.inode,
+            mtime: fmt_ts(e.mtime),
+            link_target: e.link_target,
+        }
+    }
+}
+
+#[pyclass(module = "qemu_fs")]
+pub struct Partition {
+    #[pyo3(get)]
+    pub index: usize,
+    #[pyo3(get)]
+    pub scheme: String,
+    #[pyo3(get)]
+    pub kind: String,
+    #[pyo3(get)]
+    pub label: String,
+    #[pyo3(get)]
+    pub start: u64,
+    #[pyo3(get)]
+    pub length: u64,
+    #[pyo3(get)]
+    pub bootable: bool,
+    #[pyo3(get)]
+    pub uuid: String,
+    parent: Arc<dyn BlockDevice>,
+}
+
+#[pymethods]
+impl Partition {
+    fn __repr__(&self) -> String {
+        format!(
+            "<Partition {} {} start={} len={} label={:?}>",
+            self.index, self.kind, self.start, self.length, self.label
+        )
+    }
+
+    /// Open this partition as an independent block device.
+    fn open(&self) -> Image {
+        let dev = Arc::new(SubDevice::new(
+            self.parent.clone(),
+            self.start,
+            self.length,
+            format!("partition{}", self.index),
+        ));
+        Image {
+            dev,
+            path: format!("{}#{}", "<partition>", self.index),
+            format: "partition".into(),
+        }
+    }
+
+    /// Auto-detect and open the filesystem inside this partition.
+    fn filesystem(&self) -> PyResult<Filesystem> {
+        let dev: Arc<dyn BlockDevice> = Arc::new(SubDevice::new(
+            self.parent.clone(),
+            self.start,
+            self.length,
+            format!("partition{}", self.index),
+        ));
+        let k = fs::detect(dev).map_err(err)?;
+        Ok(Filesystem { kind_name: k.kind().to_string(), fs: k })
+    }
+}
+
+#[pyclass(module = "qemu_fs")]
+pub struct Filesystem {
+    #[pyo3(get)]
+    pub kind_name: String,
+    fs: FsKind,
+}
+
+#[pymethods]
+impl Filesystem {
+    fn __repr__(&self) -> String {
+        format!("<Filesystem {}>", self.kind_name)
+    }
+
+    /// Filesystem superblock / boot sector metadata.
+    fn info(&self, py: Python) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        for (k, v) in self.fs.info() {
+            d.set_item(k, v)?;
+        }
+        Ok(d.unbind())
+    }
+
+    /// List a directory.
+    fn ls(&self, path: Option<&str>) -> PyResult<Vec<Entry>> {
+        let p = path.unwrap_or("/");
+        let v = self.fs.list(p).map_err(err)?;
+        Ok(v.into_iter().map(Entry::from).collect())
+    }
+
+    fn list(&self, path: Option<&str>) -> PyResult<Vec<Entry>> {
+        self.ls(path)
+    }
+
+    #[pyo3(signature = (path, follow=false))]
+    fn stat(&self, path: &str, follow: bool) -> PyResult<Entry> {
+        Ok(self.fs.stat_follow(path, follow).map_err(err)?.into())
+    }
+
+    /// Read the target of a symbolic link.
+    fn readlink(&self, path: &str) -> PyResult<String> {
+        self.fs.readlink(path).map_err(err)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.fs.stat(path).is_ok()
+    }
+
+    /// Read a regular file (follows symlinks by default).
+    #[pyo3(signature = (path, follow=true))]
+    fn read_file(&self, path: &str, follow: bool) -> PyResult<Vec<u8>> {
+        self.fs.read_file_follow(path, follow).map_err(err)
+    }
+
+    /// Read a text file (UTF-8 with replacement on invalid bytes).
+    #[pyo3(signature = (path, encoding=None, follow=true))]
+    fn read_text(&self, path: &str, encoding: Option<&str>, follow: bool) -> PyResult<String> {
+        let data = self.fs.read_file_follow(path, follow).map_err(err)?;
+        let enc = encoding.unwrap_or("utf-8").to_lowercase();
+        if enc != "utf-8" && enc != "utf8" {
+            return Err(PyRuntimeError::new_err(
+                "only utf-8 is supported for read_text (use read_file for raw bytes)",
+            ));
+        }
+        Ok(String::from_utf8_lossy(&data).to_string())
+    }
+
+    /// List the data streams of a file: `[("", 1234), ("Zone.Identifier", 26)]`.
+    fn streams(&self, path: &str) -> PyResult<Vec<(String, u64)>> {
+        self.fs.streams(path).map_err(err)
+    }
+
+    /// Read one data stream (empty name reads the default stream).
+    fn read_stream(&self, path: &str, name: &str) -> PyResult<Vec<u8>> {
+        self.fs.read_stream(path, name).map_err(err)
+    }
+
+    /// Target of a symlink / NTFS reparse point, or None.
+    fn read_link(&self, path: &str) -> PyResult<Option<String>> {
+        self.fs.read_link(path).map_err(err)
+    }
+
+    /// True when this filesystem can be modified in place.
+    fn writable(&self) -> bool {
+        self.fs.writable()
+    }
+
+    /// Create (or overwrite) a regular file.
+    fn create(&self, path: &str, data: Option<Vec<u8>>) -> PyResult<()> {
+        self.fs.create(path, &data.unwrap_or_default()).map_err(err)
+    }
+
+    /// Create a directory.
+    fn mkdir(&self, path: &str) -> PyResult<()> {
+        self.fs.mkdir(path).map_err(err)
+    }
+
+    /// Remove a file or an empty directory.
+    fn remove(&self, path: &str) -> PyResult<()> {
+        self.fs.remove(path).map_err(err)
+    }
+
+    fn unlink(&self, path: &str) -> PyResult<()> {
+        self.fs.remove(path).map_err(err)
+    }
+
+    /// Overwrite a file with new contents.
+    fn write_file(&self, path: &str, data: Vec<u8>) -> PyResult<()> {
+        self.fs.write_file(path, &data).map_err(err)
+    }
+
+    /// Convenience: write a UTF-8 string.
+    fn write_text(&self, path: &str, text: &str) -> PyResult<()> {
+        self.fs.write_file(path, text.as_bytes()).map_err(err)
+    }
+
+    /// Dump the whole tree into a host directory. Returns the file count.
+    fn extract(&self, dest: &str) -> PyResult<usize> {
+        self.fs.extract(std::path::Path::new(dest)).map_err(err)
+    }
+
+    /// Copy a host directory tree into the filesystem. Returns the file count.
+    fn import_tree(&self, src: &str) -> PyResult<usize> {
+        self.fs.import_tree(std::path::Path::new(src)).map_err(err)
+    }
+
+    /// Recursively walk a directory tree.
+    fn walk(&self, path: Option<&str>, max_depth: Option<usize>) -> PyResult<Vec<Entry>> {
+        let p = path.unwrap_or("/");
+        let d = max_depth.unwrap_or(2).max(1).min(32);
+        let v = self.fs.walk(p, d).map_err(err)?;
+        Ok(v.into_iter().map(Entry::from).collect())
+    }
+}
+
+#[pyclass(module = "qemu_fs")]
+pub struct Image {
+    dev: Arc<dyn BlockDevice>,
+    path: String,
+    format: String,
+}
+
+#[pymethods]
+impl Image {
+    fn __repr__(&self) -> String {
+        format!(
+            "<Image {} format={} size={}>",
+            self.path, self.format, self.dev.size()
+        )
+    }
+
+    #[getter]
+    fn size(&self) -> u64 {
+        self.dev.size()
+    }
+
+    #[getter]
+    fn format(&self) -> String {
+        self.format.clone()
+    }
+
+    #[getter]
+    fn path(&self) -> String {
+        self.path.clone()
+    }
+
+    /// Format specific metadata as a dict.
+    fn info(&self, py: Python) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("format", &self.format)?;
+        d.set_item("size", self.dev.size())?;
+        let extra = PyDict::new(py);
+        for (k, v) in self.dev.describe() {
+            extra.set_item(k, v)?;
+        }
+        d.set_item("details", extra)?;
+        Ok(d.unbind())
+    }
+
+    /// Read `size` bytes at `offset` (zero padded past EOF).
+    fn read(&self, offset: u64, size: usize) -> PyResult<Vec<u8>> {
+        let mut v = vec![0u8; size];
+        self.dev.read_at(&mut v, offset).map_err(err)?;
+        Ok(v)
+    }
+
+    fn read_sector(&self, sector: u64, count: Option<u64>) -> PyResult<Vec<u8>> {
+        let n = count.unwrap_or(1);
+        self.read(sector * 512, (n * 512) as usize)
+    }
+
+    fn partitions(&self) -> Vec<Partition> {
+        partition::parse(&self.dev)
+            .into_iter()
+            .map(|p| Partition {
+                index: p.index,
+                scheme: p.scheme.to_string(),
+                kind: p.kind,
+                label: p.label,
+                start: p.start,
+                length: p.length,
+                bootable: p.bootable,
+                uuid: p.uuid,
+                parent: self.dev.clone(),
+            })
+            .collect()
+    }
+
+    /// Open a filesystem. With no argument, the first partition holding a
+    /// recognisable filesystem is used, falling back to the raw image.
+    fn filesystem(&self, partition: Option<usize>) -> PyResult<Filesystem> {
+        if let Some(idx) = partition {
+            let parts = partition::parse(&self.dev);
+            let p = parts
+                .into_iter()
+                .find(|p| p.index == idx)
+                .ok_or_else(|| PyRuntimeError::new_err(format!("partition {idx} not found")))?;
+            let dev: Arc<dyn BlockDevice> = Arc::new(SubDevice::new(
+                self.dev.clone(),
+                p.start,
+                p.length,
+                format!("partition{idx}"),
+            ));
+            let k = fs::detect(dev).map_err(err)?;
+            return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
+        }
+        for p in partition::parse(&self.dev) {
+            let dev: Arc<dyn BlockDevice> =
+                Arc::new(SubDevice::new(self.dev.clone(), p.start, p.length, "partition"));
+            if let Ok(k) = fs::detect(dev) {
+                return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
+            }
+        }
+        let k = fs::detect(self.dev.clone()).map_err(err)?;
+        Ok(Filesystem { kind_name: k.kind().to_string(), fs: k })
+    }
+
+    /// Return this image as a slice (useful for partitions/extents).
+    fn slice(&self, offset: u64, length: u64) -> Image {
+        Image {
+            dev: Arc::new(SubDevice::new(self.dev.clone(), offset, length, "slice")),
+            path: format!("{}@{}", self.path, offset),
+            format: "slice".into(),
+        }
+    }
+
+    /// Raw bytes of the underlying device.
+    fn read_all(&self) -> PyResult<Vec<u8>> {
+        let size = self.dev.size() as usize;
+        if size > 1 << 30 {
+            return Err(PyRuntimeError::new_err(
+                "image larger than 1 GiB; use read(offset, size)",
+            ));
+        }
+        self.read(0, size)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, format=None))]
+fn open(path: &str, format: Option<&str>) -> PyResult<Image> {
+    let fmt_name = match format {
+        Some(f) if f != "auto" => f.to_string(),
+        _ => {
+            let p = format::probe(path).map_err(err)?;
+            p.first()
+                .map(|x| x.format.to_string())
+                .ok_or_else(|| PyRuntimeError::new_err("cannot detect image format"))?
+        }
+    };
+    let dev = format::open(path, Some(&fmt_name)).map_err(err)?;
+    Ok(Image {
+        dev,
+        path: path.to_string(),
+        format: fmt_name,
+    })
+}
+
+#[pyfunction]
+fn probe(path: &str, py: Python) -> PyResult<Py<PyList>> {
+    let res = format::probe(path).map_err(err)?;
+    let out = PyList::empty(py);
+    for r in res {
+        let d = PyDict::new(py);
+        d.set_item("format", r.format)?;
+        d.set_item("confidence", r.confidence)?;
+        out.append(d)?;
+    }
+    Ok(out.unbind())
+}
+
+#[pyfunction]
+fn supported_formats() -> Vec<&'static str> {
+    format::FORMATS.to_vec()
+}
+
+#[pyfunction]
+fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[pymodule]
+fn qemu_fs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Image>()?;
+    m.add_class::<Partition>()?;
+    m.add_class::<Filesystem>()?;
+    m.add_class::<Entry>()?;
+    m.add_function(wrap_pyfunction!(open, m)?)?;
+    m.add_function(wrap_pyfunction!(probe, m)?)?;
+    m.add_function(wrap_pyfunction!(supported_formats, m)?)?;
+    m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}

@@ -1,0 +1,216 @@
+# qemu-fs
+
+把 QEMU 磁盘镜像（block 层）的各种格式解析逻辑移植成 **纯 Rust 库**，并附带 **Python 扩展**（PyO3）和命令行工具。不依赖 QEMU、qemu-img 或任何 C 库，可以直接在 Python 里打开 qcow2 / vmdk / vdi / vhd / vhdx 等镜像，浏览里面的分区和文件系统。
+
+参考实现为 `qemu-src/`（`git clone --depth 1` 的 QEMU master），逐格式对照 `block/*.c` 移植，见 [docs/qemu-mapping.md](docs/qemu-mapping.md)。
+
+## 特性
+
+- **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链、快照元数据)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
+- **分区表**：MBR（含扩展分区链）、GPT（含类型名、分区名、GUID）
+- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）
+- **文件系统写**：FAT、ext4、NTFS 都能建文件、建目录、覆盖写、删除（NTFS 删除除外），可整目录 `import_tree` / `extract`，不需要 root、不需要 FUSE
+- **自动探测**：与 QEMU `bdrv_probe` 相同的魔术字识别
+- **Python 原生 API**：`open / probe / read / partitions / filesystem / ls / cat / walk`
+- **CLI**：`qemu-fs info | probe | partitions | ls | cat | walk | fsinfo`
+- 纯 Rust，单文件 `.so`/wheel，无运行时依赖
+
+## 安装
+
+```bash
+# 从源码构建 wheel（需要 Rust 1.75+）
+cd qemu-fs-rs
+pip install maturin
+maturin build --release -o dist
+pip install dist/qemu_fs-0.1.0-cp38-abi3-manylinux_2_34_x86_64.whl
+
+# 开发模式
+maturin develop --release
+```
+
+## 快速开始
+
+```python
+import qemu_fs
+
+# 自动识别格式
+img = qemu_fs.open("disk.qcow2")
+print(img.format, img.size)          # qcow2 42949672960
+print(img.info()["details"])         # cluster_size / backing_file / snapshots ...
+
+# 直接读虚拟磁盘上的字节
+mbr = img.read(0, 512)               # 第一个扇区
+
+# 分区表
+for p in img.partitions():
+    print(p.index, p.kind, p.start, p.length, p.label)
+
+# 文件系统（自动挑第一个有文件系统的分区，找不到就用整盘）
+fs = img.filesystem()                # 或 img.partitions()[0].filesystem()
+print(fs.kind_name)                  # ext4 / fat32 / ntfs ...
+for e in fs.ls("/etc"):
+    print(e.name, e.size, e.is_dir)
+
+print(fs.read_text("/etc/hostname"))
+data = fs.read_file("/boot/vmlinuz")
+tree = fs.walk("/", max_depth=2)
+
+# 探测
+print(qemu_fs.probe("unknown.img"))  # [{'format': 'qcow2', 'confidence': 100}]
+```
+
+`vmdk` 的分区/文件系统用法相同，因为每个镜像对象都实现了同一套 `BlockDevice` 接口：
+
+```python
+img = qemu_fs.open("vm.vmdk")
+fs = img.filesystem(1)               # 指定第 1 个分区
+print(fs.stat("/var/log/syslog").mtime)
+```
+
+
+## 与内核源码的核对
+
+解析与写路径均以 Debian bookworm 内核 `linux-6.1.176` 源码为准逐项核对，已据此修正：
+
+- **ext4 inline_data 读取**：`fs/ext4/inline.c::ext4_read_inline_data()` —— 前 60 字节取自裸 `i_block`，超出部分是 `system.data` xattr；inode body 内的 `e_value_offs` 相对 `IFIRST(header)`（`raw_inode + 128 + i_extra_isize`），外部块相对块首，长度取 `e_value_size`。
+- **ext4 inline → extent 转换**：`ext4_destroy_inline_data_nolock()` —— 删除 `system.data` xattr（值在 inode body 时重排条目与值区，在外部块时按 `h_refcount` 决定释放还是共享报错）、清 `i_block` 前 60 字节、置 `EXTENTS`、清 `INLINE_DATA`。转换后 `e2fsck -fn` 零报错。
+- **ext4 脏卷判定**：`s_state` 的清卷位/错误位之外，`INCOMPAT_RECOVER (0x4)` 也强制视为需要日志回放，此类卷一律拒写。
+- **FAT 长文件名**：`fs/fat/namei_vfat.c::vfat_build_slots()` —— LFN 槽逆序（最高序号在最低地址并置 0x40），仅在长度非 13 倍数时补一个 `0x0000` 再补 `0xFFFF`。
+- **NTFS 索引**：`fs/ntfs3/index.c::indx_init()` —— INDX 头 `0x10` 是 VCN，`fixed-up` 偏移 `0x28`、槽数 `块/512+1`，`de_off` 8 字节对齐，`total = 块大小 - 0x18`；有 `$INDEX_ALLOCATION` 时根收缩成单个 `LAST|HAS_SUBNODES` 结束项。
+
+## 写入
+
+```python
+import qemu_fs
+
+fs = qemu_fs.open("disk.qcow2").filesystem()
+print(fs.writable())            # True
+
+fs.mkdir("/etc")
+fs.write_text("/etc/hostname", "box\n")
+fs.create("/boot.bin", b"\x00" * 100000)
+fs.remove("/boot.bin")
+
+fs.import_tree("./rootfs")      # 宿主目录 → 镜像，返回文件数
+fs.extract("./out")             # 镜像 → 宿主目录（符号链接按 symlink 重建）
+```
+
+不需要 root，也不需要 `/dev/fuse`：写入直接改块设备上的元数据（FAT 表与目录项、ext4 位图/extent/校验和、NTFS 的 MFT 记录与 `$Bitmap`），写完的镜像可以直接用 `fsck.fat` / `e2fsck` / `ntfsfix` 校验。
+
+
+## API
+
+| 对象 | 成员 | 说明 |
+|---|---|---|
+| 模块 | `open(path, format=None)` | 返回 `Image`，`format="auto"` 为自动探测 |
+| | `probe(path)` | 返回候选格式及置信度 |
+| | `supported_formats()` | 支持的格式名列表 |
+| | `version()` / `__version__` | 版本 |
+| `Image` | `.format` `.size` `.path` | 基本信息 |
+| | `.info()` | 格式元数据 dict（含 `details`） |
+| | `.read(offset, size)` | 读虚拟磁盘字节，越界补零 |
+| | `.read_sector(n, count=1)` | 按 512 字节扇区读 |
+| | `.partitions()` | `Partition` 列表 |
+| | `.filesystem(partition=None)` | 打开文件系统 |
+| | `.slice(offset, length)` | 子视图 |
+| | `.read_all()` | 整体读取（≤1 GiB） |
+| `Partition` | `.index` `.scheme` `.kind` `.label` `.start` `.length` `.bootable` `.uuid` | |
+| | `.open()` `.filesystem()` | 作为独立设备打开 |
+| `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_text()` `.walk()` | |
+| | `.streams(path)` `.read_stream(path, name)` `.read_link(path)` | NTFS 备用数据流 / 符号链接目标 |
+| | `.writable()` | 能否原地写入（设备可写 + 卷状态允许） |
+| | `.create(path, data=None)` `.mkdir(path)` `.write_file(path, bytes)` `.write_text(path, str)` | 创建与覆盖 |
+| | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4；NTFS 删除会报错） |
+| | `.import_tree(src_dir)` `.extract(dest_dir)` | 宿主目录树 ↔ 镜像
+| `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.mtime` `.link_target` `.to_dict()` | |
+
+## 命令行
+
+```bash
+qemu-fs probe disk.qcow2
+qemu-fs info disk.qcow2
+qemu-fs partitions disk.img
+qemu-fs ls disk.img:/etc
+qemu-fs cat disk.img:/etc/hostname
+qemu-fs walk disk.img:/ --depth 3
+qemu-fs fsinfo disk.img
+qemu-fs ls disk.img:/ --partition 2 --format qcow2
+```
+
+## 格式支持矩阵
+
+| 格式 | 探测 | 元数据 | 读数据 | 压缩/特殊 | 说明 |
+|---|---|---|---|---|---|
+| raw | ✅ | — | ✅ | — | 直接映射 |
+| qcow2 | ✅ | ✅ 版本/簇/特性/快照 | ✅ | zlib 压缩簇、扩展 L2、backing 链 | 外部 data-file、zstd、加密不支持 |
+| qcow (v1) | ✅ | ✅ | ✅ | zlib 压缩簇 | |
+| vmdk | ✅ | ✅ 描述符/flags | ✅ | streamOptimized 压缩 grain、zero-grain | 仅单文件，分离多 extent 不支持 |
+| vdi | ✅ | ✅ | ✅ | dynamic/static | 差异盘不支持 |
+| vpc (VHD) | ✅ | ✅ | ✅ | fixed/dynamic | 差异盘不支持 |
+| vhdx | ✅ | ✅ | ✅ | 1 MiB / 32 MiB 块 | 差异盘、部分存在块按零返回 |
+| qed | ✅ | ✅ | ✅ | zero cluster | 带 backing 不支持 |
+| bochs | ✅ | ✅ | ✅ | growing + bitmap | |
+| cloop | ✅ | ✅ | ✅ | zlib 块 | |
+| dmg (UDIF) | ✅ | ✅ plist/blkx | ✅ | raw / zlib 块 | bzip2/lzfse 块不支持 |
+| parallels | ✅ | ✅ | ✅ | v2/v3 头 | 差异盘不支持 |
+
+分区/文件系统：MBR、GPT、FAT12/16/32、ext2/3/4、NTFS（LVM、exFAT、APFS 不在范围内）。
+
+文件系统读写对照：
+
+| 文件系统 | 读 | 建文件/目录 | 覆盖写 | 删除 | 备注 |
+|---|---|---|---|---|---|
+| FAT12/16/32 | ✅ | ✅ | ✅ | ✅ | 8.3 + LFN、FAT32 FSInfo 维护 |
+| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | 需 metadata_csum；extent 树写到 depth 5（每层 340 项，元数据块带校验和）；htree 索引目录写入时重建为线性目录；脏卷先做 jbd2 日志回放再写 |
+| NTFS | ✅ | ✅ | ✅ | ❌ | 索引满时自动新建 INDX 块；删除需 B+ 树再平衡，未实现 |
+
+## 架构
+
+```
+qemu-fs-rs/
+├── src/
+│   ├── io.rs            # BlockDevice trait、FileDevice、SubDevice、字节序工具
+│   ├── format/          # 每个格式一个文件，逐个对照 QEMU block/*.c 移植
+│   │   ├── qcow2.rs qcow1.rs vmdk.rs vdi.rs vpc.rs qed.rs
+│   │   └── bochs.rs cloop.rs dmg.rs parallels.rs vhdx.rs mod.rs(probe/open)
+│   ├── partition.rs     # MBR / GPT
+│   ├── fs/              # fat.rs、ext.rs、mod.rs（自动探测 + 统一视图）
+│   ├── py.rs            # PyO3 绑定
+│   ├── bin/qemu-fs.rs   # CLI
+│   └── lib.rs
+├── tests/
+│   ├── make_images.py   # 按规范生成 19 个测试镜像（含 mkfs.ext4 + debugfs 真实 ext4）
+│   └── test_all.py      # 99 项端到端断言
+├── examples/demo.py
+└── docs/qemu-mapping.md # QEMU 源码 → Rust 模块对照
+```
+
+设计上每一层都是 `BlockDevice`，因此可以任意堆叠：`qcow2 → 分区 → ext4`、`vmdk → 分区 → FAT32`、`qcow2(overlay) → qcow2(base)`。
+
+## 测试
+
+```bash
+python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
+python3 tests/test_all.py        # 154 passed, 0 failed
+```
+
+测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。
+
+写路径另外用外部工具做交叉验证：`fsck.fat -n`、`e2fsck -fn`、`ntfsls` / `ntfscat` / `ntfsfix` 均无报错。
+
+## 已知限制
+
+- **写入范围**：只写文件系统层，不实现镜像创建、快照切换、qcow2 refcount 维护（写 qcow2 内部文件系统时，镜像格式层只做线性映射）。
+- **不提供挂载**：没有 `/dev/fuse` 特权就无法挂载成目录，改用 `extract` / `import_tree` 在宿主目录与镜像之间搬文件。
+- **ext4 写入**：要求 `metadata_csum`（没有它的 `gdt_csum` 卷拒绝写）。extent 树按任意层构造（每层 340 项，直到根 4 个槽位够用，最多 depth 5；叶子与索引块尾都带 crc32c 校验、i_blocks 计入元数据块、重写时回收旧索引块），实测单目录 700 个文件、200 段的 140 KB 碎片文件均通过 `e2fsck`。`htree` 索引目录（`INDEX_FL`）写入时整目录按条目重排成线性目录并清掉索引标志（不维护 dx 哈希树），读出内容不变、`e2fsck` 干净。**日志回放已实现**：`s_state` 非 clean 或带 `INCOMPAT_RECOVER` 时，打开镜像会先按 `fs/jbd2/recovery.c` 做两遍扫描（先找出最后一个带 commit 的事务，再回放描述符块里的数据块），遵守 revoke 记录与 escaped 块（首 4 字节被替换成 0 的块要还原成 magic），支持 tag v1/v2/v3 三种格式与 64 位块号；回放后清空 journal（`s_start=0`、序列号前移、重算 jbd2 超级块 crc32c）、置 `s_state` clean 并清掉 `INCOMPAT_RECOVER`。校验和只做结构校验不拒收，避免误判内核写入的 v2/v3 日志。
+- **NTFS 写入**：可以建文件/目录、覆盖写、在索引根满时新建 `$INDEX_ALLOCATION` 块；**不支持删除**（需要 B+ 树再平衡），也不写压缩/EFS/reparse 属性。
+- **加密镜像**：qcow2 的 AES/LUKS 只识别并报错，不做解密。
+- **差异盘**：vdi/vpc/vhdx/qed 的 child 盘需要父盘链，目前明确报错；qcow2 的 backing 链已支持（最多 8 层）。
+- **vmdk**：只支持单文件（monolithicSparse、streamOptimized、flat），`twoGbMaxExtent*` 等分离型不支持。
+- **文件系统**：ext4 的加密目录（`casefold`/`encrypt`）不支持；exFAT、HFS+、APFS 未实现。
+- **NTFS 读**：MFT 记录（含 update-sequence fixup）、常驻/非驻留属性、runlist（多段碎片、稀疏段）、`$INDEX_ROOT` / `$INDEX_ALLOCATION` 目录索引、大小写不敏感查找、LZNT1 压缩流、命名数据流（ADS）、reparse point（符号链接/junction）。LZNT1 解码器按 `fs/ntfs3/lznt.c` 的 `decompress_chunk()` 实现（长度/偏移的 12 位按位置相关的 `s_max_off[]` 索引切分，不是固定 4/12），已用真实压缩块（1071 B 压 3000 B）验证。**EFS 加密流不解密**（需要用户私钥），会明确报错。
+- 解析器对损坏镜像做边界检查（不 panic），但不像 QEMU 那样提供 `qemu-img check` 级别的完整性校验。
+
+## 许可
+
+QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是其 Rust 移植，因此同样以 **GPL-2.0-or-later** 发布。

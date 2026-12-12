@@ -1,0 +1,16 @@
+/target
+/dist
+/tests/images/*.img
+/tests/images/*.qcow2
+/tests/images/*.vmdk
+/tests/images/*.vdi
+/tests/images/*.vpc
+/tests/images/*.dmg
+/tests/images/*.bochs
+/tests/images/*.cloop
+/tests/images/*.qed
+/tests/images/*.parallels
+/tests/images/*.vhdx
+/tests/images/*.raw
+__pycache__/
+*.pyc

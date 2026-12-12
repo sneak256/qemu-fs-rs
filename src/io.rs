@@ -1,0 +1,423 @@
+//! Block device abstraction.
+//!
+//! Every image format reader is itself a `BlockDevice`, so formats can be
+//! stacked (an image inside a partition inside a qcow2, etc.).
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub msg: String,
+}
+
+impl Error {
+    pub fn new<S: Into<String>>(msg: S) -> Self {
+        Error { msg: msg.into() }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.msg)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::new(format!("io error: {e}"))
+    }
+}
+
+pub type Res<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// A random-access, read-only block device.
+pub trait BlockDevice: Send + Sync {
+    /// Total size in bytes.
+    fn size(&self) -> u64;
+    /// Read exactly `buf.len()` bytes at `offset`. Short/out-of-range reads are
+    /// zero filled (mirrors QEMU's behaviour of zero-extending past EOF).
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()>;
+    /// Write exactly `buf.len()` bytes at `offset`.
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> Result<()> {
+        Err(Error::new(format!(
+            "{}: device is read-only",
+            self.format_name()
+        )))
+    }
+    /// True when `write_at` can succeed.
+    fn writable(&self) -> bool {
+        false
+    }
+    /// Short human readable description, used for `info()`.
+    fn describe(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Format name ("qcow2", "vmdk", ...)
+    fn format_name(&self) -> &'static str;
+}
+
+/// Read a byte range, returning a Vec (short reads zero filled).
+pub fn read_vec(dev: &dyn BlockDevice, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut v = vec![0u8; len];
+    dev.read_at(&mut v, offset)?;
+    Ok(v)
+}
+
+/// A plain file (the "raw" driver and the bottom of every stack).
+pub struct FileDevice {
+    file: Mutex<File>,
+    size: u64,
+    path: PathBuf,
+    rw: bool,
+}
+
+impl FileDevice {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<FileDevice> {
+        let path = path.as_ref().to_path_buf();
+        // Prefer read-write so that write support works on raw images, but keep
+        // working on read-only media or files we may not modify.
+        match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => {
+                let size = file.metadata()?.len();
+                Ok(FileDevice {
+                    file: Mutex::new(file),
+                    size,
+                    path,
+                    rw: true,
+                })
+            }
+            Err(_) => {
+                let file = File::open(&path)
+                    .map_err(|e| Error::new(format!("cannot open {}: {e}", path.display())))?;
+                let size = file.metadata()?.len();
+                Ok(FileDevice {
+                    file: Mutex::new(file),
+                    size,
+                    path,
+                    rw: false,
+                })
+            }
+        }
+    }
+
+    pub fn writable_file(&self) -> bool {
+        self.rw
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl BlockDevice for FileDevice {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let mut f = self.file.lock().unwrap();
+        let want = buf.len() as u64;
+        // Zero-extend past EOF like QEMU does for the protocol layer.
+        let avail = self.size.saturating_sub(offset).min(want);
+        if avail < want {
+            for b in buf.iter_mut() {
+                *b = 0;
+            }
+        }
+        if avail == 0 {
+            return Ok(());
+        }
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(&mut buf[..avail as usize])?;
+        Ok(())
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        if !self.rw {
+            return Err(Error::new(format!(
+                "{}: opened read-only",
+                self.path.display()
+            )));
+        }
+        let end = offset + buf.len() as u64;
+        if end > self.size {
+            return Err(Error::new(format!(
+                "raw: write past end of image ({} > {})",
+                end, self.size
+            )));
+        }
+        let mut f = self.file.lock().unwrap();
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(buf)?;
+        f.flush()?;
+        Ok(())
+    }
+
+    fn writable(&self) -> bool {
+        self.rw
+    }
+
+    fn format_name(&self) -> &'static str {
+        "raw"
+    }
+
+    fn describe(&self) -> Vec<(String, String)> {
+        vec![("file".into(), self.path.display().to_string())]
+    }
+}
+
+/// A window into another device (a partition, an extent, ...).
+pub struct SubDevice {
+    pub parent: Arc<dyn BlockDevice>,
+    pub base: u64,
+    pub len: u64,
+    pub label: String,
+}
+
+impl SubDevice {
+    pub fn new(parent: Arc<dyn BlockDevice>, base: u64, len: u64, label: impl Into<String>) -> Self {
+        let plen = parent.size();
+        let base = base.min(plen);
+        let len = len.min(plen - base);
+        SubDevice {
+            parent,
+            base,
+            len,
+            label: label.into(),
+        }
+    }
+}
+
+impl BlockDevice for SubDevice {
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let want = buf.len() as u64;
+        let avail = self.len.saturating_sub(offset).min(want);
+        if avail < want {
+            for b in buf.iter_mut() {
+                *b = 0;
+            }
+        }
+        if avail == 0 {
+            return Ok(());
+        }
+        self.parent.read_at(&mut buf[..avail as usize], self.base + offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        if offset + buf.len() as u64 > self.len {
+            return Err(Error::new("partition: write past end of partition"));
+        }
+        self.parent.write_at(buf, self.base + offset)
+    }
+
+    fn writable(&self) -> bool {
+        self.parent.writable()
+    }
+
+    fn format_name(&self) -> &'static str {
+        "partition"
+    }
+
+    fn describe(&self) -> Vec<(String, String)> {
+        vec![
+            ("label".into(), self.label.clone()),
+            ("offset".into(), self.base.to_string()),
+            ("length".into(), self.len.to_string()),
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// little/big endian helpers
+// ---------------------------------------------------------------------------
+
+pub fn be16(b: &[u8]) -> u16 {
+    u16::from_be_bytes([b[0], b[1]])
+}
+pub fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+pub fn be64(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+pub fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+pub fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+pub fn le64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+/// Unaligned little-endian u32 at `off`.
+pub fn rd_le16(buf: &[u8], off: usize) -> u16 {
+    le16(&buf[off..off + 2])
+}
+pub fn rd_be16(buf: &[u8], off: usize) -> u16 {
+    be16(&buf[off..off + 2])
+}
+pub fn rd_le32(buf: &[u8], off: usize) -> u32 {
+    le32(&buf[off..off + 4])
+}
+pub fn rd_le64(buf: &[u8], off: usize) -> u64 {
+    le64(&buf[off..off + 8])
+}
+pub fn rd_be32(buf: &[u8], off: usize) -> u32 {
+    be32(&buf[off..off + 4])
+}
+pub fn rd_be64(buf: &[u8], off: usize) -> u64 {
+    be64(&buf[off..off + 8])
+}
+
+pub fn zlib_decompress(src: &[u8], expected: usize) -> Result<Vec<u8>> {
+    use flate2::read::ZlibDecoder;
+    let mut out = Vec::with_capacity(expected);
+    let mut d = ZlibDecoder::new(src);
+    d.read_to_end(&mut out)
+        .map_err(|e| Error::new(format!("zlib: {e}")))?;
+    Ok(out)
+}
+
+
+// ---------------------------------------------------------------------------
+// Block cache
+// ---------------------------------------------------------------------------
+
+/// Read-through block cache with write invalidation.
+///
+/// Filesystem drivers do a lot of small reads (bitmaps, directory blocks,
+/// MFT records). Without caching every one turns into a `pread`; this keeps
+/// the hot ones in memory. Writes punch through and drop the affected block.
+pub struct CachedDevice {
+    inner: Arc<dyn BlockDevice>,
+    block: u64,
+    capacity: usize,
+    map: Mutex<HashMap<u64, Arc<Vec<u8>>>>,
+    order: Mutex<Vec<u64>>,
+}
+
+impl CachedDevice {
+    pub fn new(inner: Arc<dyn BlockDevice>, block: u64, capacity: usize) -> CachedDevice {
+        CachedDevice {
+            inner,
+            block,
+            capacity: capacity.max(4),
+            map: Mutex::new(HashMap::new()),
+            order: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Wrap unless the device is already cached.
+    pub fn wrap(inner: Arc<dyn BlockDevice>) -> Arc<dyn BlockDevice> {
+        if inner.describe().iter().any(|(k, _)| k == "cache") {
+            return inner;
+        }
+        Arc::new(CachedDevice::new(inner, 64 * 1024, 256))
+    }
+
+    fn touch(&self, key: u64) {
+        let mut order = self.order.lock().unwrap();
+        if let Some(p) = order.iter().position(|k| *k == key) {
+            order.remove(p);
+        }
+        order.push(key);
+        while order.len() > self.capacity {
+            let evict = order.remove(0);
+            self.map.lock().unwrap().remove(&evict);
+        }
+    }
+
+    fn block_of(&self, off: u64) -> (u64, usize, usize) {
+        let key = off / self.block;
+        let start = key * self.block;
+        let in_block = (off - start) as usize;
+        (key, start as usize, in_block)
+    }
+
+    fn load(&self, key: u64) -> Result<Arc<Vec<u8>>> {
+        if let Some(v) = self.map.lock().unwrap().get(&key) {
+            return Ok(v.clone());
+        }
+        let start = key * self.block;
+        let size = self.inner.size();
+        let len = if start >= size {
+            0
+        } else {
+            (size - start).min(self.block) as usize
+        };
+        let data = Arc::new(read_vec(&*self.inner, start, len)?);
+        self.map.lock().unwrap().insert(key, data.clone());
+        self.touch(key);
+        Ok(data)
+    }
+}
+
+impl BlockDevice for CachedDevice {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let off = offset + done as u64;
+            let (key, start, in_block) = self.block_of(off);
+            let blk = self.load(key)?;
+            let avail = blk.len().saturating_sub(in_block);
+            if avail == 0 {
+                for b in &mut buf[done..] {
+                    *b = 0;
+                }
+                return Ok(());
+            }
+            let n = avail.min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&blk[in_block..in_block + n]);
+            done += n;
+            let _ = start;
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.inner.write_at(buf, offset)?;
+        // drop every block the write touched
+        let first = offset / self.block;
+        let last = (offset + buf.len() as u64).saturating_sub(1) / self.block;
+        let mut map = self.map.lock().unwrap();
+        for k in first..=last {
+            map.remove(&k);
+        }
+        Ok(())
+    }
+
+    fn writable(&self) -> bool {
+        self.inner.writable()
+    }
+
+    fn format_name(&self) -> &'static str {
+        self.inner.format_name()
+    }
+
+    fn describe(&self) -> Vec<(String, String)> {
+        let mut v = self.inner.describe();
+        v.push(("cache".into(), format!("{} x {} KiB", self.capacity, self.block / 1024)));
+        v
+    }
+}
+
+/// Write helper that also works on read-only devices (returns the error).
+pub fn write_all(dev: &dyn BlockDevice, offset: u64, data: &[u8]) -> Result<()> {
+    dev.write_at(data, offset)
+}
