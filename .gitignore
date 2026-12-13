@@ -14,3 +14,4 @@
 /tests/images/*.raw
 __pycache__/
 *.pyc
+/tests/images/_jc_*.txt

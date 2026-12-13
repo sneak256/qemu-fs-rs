@@ -1,4 +1,5 @@
 import shutil
+import tempfile
 import struct
 import subprocess
 #!/usr/bin/env python3
@@ -1093,12 +1094,16 @@ def _csum_journal_image(work):
         os.remove(work)
     if not _mkfs_ext4(work, 16 << 20, ["-b", "1024", "-O", "metadata_csum,^64bit,^uninit_bg"]):
         return None
-    src_hello = os.path.join(IMG, "_jc_hello.txt")
-    src_world = os.path.join(IMG, "_jc_world.txt")
+    tmpdir = tempfile.mkdtemp(prefix="qfs_jc_")
+    src_hello = os.path.join(tmpdir, "hello.txt")
+    src_world = os.path.join(tmpdir, "world.txt")
     open(src_hello, "w").write("hello original\n")
     open(src_world, "w").write("X" * 15 + "\n")
-    _run(["debugfs", "-w", "-R", f"write {src_hello} /hello.txt", work])
-    _run(["debugfs", "-w", "-R", f"write {src_world} /world.txt", work])
+    try:
+        _run(["debugfs", "-w", "-R", f"write {src_hello} /hello.txt", work])
+        _run(["debugfs", "-w", "-R", f"write {src_world} /world.txt", work])
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
     world_blk = _ext4_block_numbers(work, "/world.txt")[0]
     jstart = _ext4_block_numbers(work, "<8>")[0]
     jlen = len(_ext4_block_numbers(work, "<8>"))
@@ -1168,9 +1173,8 @@ def t_ext4_journal_valid_csum():
         fs = q.open(work, writable=True).filesystem(replay=True, force=True)
         check("ext4 csum journal force replays", fs.read_text("/world.txt").strip() == "VALID-CSUM-REPL")
     finally:
-        for f in (work, os.path.join(IMG, "_jc_hello.txt"), os.path.join(IMG, "_jc_world.txt")):
-            if os.path.exists(f):
-                os.remove(f)
+        if os.path.exists(work):
+            os.remove(work)
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
     t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)

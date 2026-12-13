@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.5.3-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.5.4-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -258,3 +258,7 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 
 - 新增 `journal_csum_mode()`：`s_checksum_type` 与 `feature_incompat` 的 csum_v2/csum_v3 位必须一致，否则拒绝——`type 0` 但 feature 带 csum（原来会直接 `return Ok()` 跳过全部块级校验）、`type 1` 但两个 feature 位都没置、v2 与 v3 同时置位，三种组合都报错。`verify_journal_checksums()` 与 `replay_journal()`（含 `start == 0` 早返回与 `force=True` 路径）共用这套判定。
 - `t_ext4_journal_csum_gate` 补两条：`type 0 + csum_v3 + 坏 descriptor csum` 默认拒绝且镜像 sha256 不变；`type 1 + feature 清空` 同样拒绝。
+
+### 0.5.4
+
+- 打包卫生：`_csum_journal_image()` 的临时输入改到系统临时目录并在写盘后删除，不再落进 `tests/images/`；已从 Git 索引移除 `tests/images/_jc_hello.txt`、`_jc_world.txt`，`.gitignore` 加 `/tests/images/_jc_*.txt`。单跑 `t_ext4_journal_valid_csum` 不会再把工作区弄脏，sdist 不再包含这两个文件。无运行时变化。
