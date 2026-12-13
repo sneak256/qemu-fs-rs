@@ -1531,16 +1531,16 @@ impl Ext {
         let first = be32(jsb, 0x14) as usize;
         let sequence = be32(jsb, 0x18);
         let start = be32(jsb, 0x1c) as usize;
-        if start == 0 || start >= maxlen || first >= maxlen {
-            // nothing logged; just mark the volume clean
-            self.finish_recovery(&sb, sequence)?;
-            return Ok(0);
-        }
         let csum_type = jsb[0x50];
         if csum_type != 0 && csum_type != 1 {
             return Err(Error::new(format!(
                 "ext: unsupported journal checksum type {csum_type} (only 1 = crc32c)"
             )));
+        }
+        if start == 0 || start >= maxlen || first >= maxlen {
+            // nothing logged; just mark the volume clean
+            self.finish_recovery(&sb, sequence)?;
+            return Ok(0);
         }
         let feature_incompat = be32(jsb, 0x28);
         let csum_v2 = feature_incompat & 0x8 != 0;
