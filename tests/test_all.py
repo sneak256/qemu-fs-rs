@@ -1065,6 +1065,26 @@ def t_ext4_journal_csum_gate():
         except Exception as exc:
             check("ext4 type 1 without csum feature refused",
                   "type 1 but no csum feature" in str(exc), str(exc)[:80])
+
+        # s_maxlen says 1024 blocks but i_size only covers 2: every path must
+        # return an error instead of slicing the journal inode out of bounds
+        _csum_journal_image(work)
+        img = bytearray(open(work, "rb").read())
+        jblocks = _ext4_block_numbers(work, "<8>")
+        struct.pack_into(">I", img, jblocks[1] * 1024 + 16, 0x02)  # drop LAST_TAG
+        open(work, "wb").write(img)
+        _run(["debugfs", "-w", "-R", "set_inode_field <8> size 2048", work])
+        for force in (False, True):
+            label = "force" if force else "default"
+            try:
+                q.open(work, writable=True).filesystem(replay=True, force=force)
+                check(f"ext4 short journal inode {label} errors", False, "replay went through")
+            except BaseException as exc:
+                text = str(exc)
+                check(f"ext4 short journal inode {label} errors",
+                      "PanicException" not in type(exc).__name__
+                      and ("outside journal inode" in text or "exceeds the journal inode" in text),
+                      f"{type(exc).__name__}: {text[:70]}")
     finally:
         if os.path.exists(work):
             os.remove(work)
@@ -1104,15 +1124,17 @@ def _csum_journal_image(work, v2=False):
         _run(["debugfs", "-w", "-R", f"write {src_hello} /hello.txt", work])
         _run(["debugfs", "-w", "-R", f"write {src_world} /world.txt", work])
     world_blk = _ext4_block_numbers(work, "/world.txt")[0]
-    jstart = _ext4_block_numbers(work, "<8>")[0]
-    jlen = len(_ext4_block_numbers(work, "<8>"))
+    jblocks = _ext4_block_numbers(work, "<8>")
+    jstart = jblocks[0]
+    jlen = len(jblocks)
     bs = 1024
     big = 0xC03B3998
     img = bytearray(open(work, "rb").read())
     uuid = bytes(img[1024 + 0x68:1024 + 0x78])
 
     def put(i, data):
-        off = (jstart + i) * bs
+        # the journal inode need not be contiguous; map through its block list
+        off = jblocks[i] * bs
         img[off:off + bs] = data
 
     jsb = bytearray(bs)
@@ -1134,9 +1156,17 @@ def _csum_journal_image(work, v2=False):
     tag_csum = _crc32c(struct.pack(">I", 1), seed)
     tag_csum = _crc32c(bytes(data), tag_csum)
     if v2:
-        # tag_s + 64bit: blocknr, 16-bit csum, flags, blocknr_high
-        struct.pack_into(">IHHI", desc, 12, world_blk, tag_csum & 0xFFFF, 0x0A, 0)
+        # tag_s + 64bit is 14 bytes: 12-byte struct plus a 2-byte increment.
+        # Two tags prove the second one starts at +14, not +12.
+        hello_blk = _ext4_block_numbers(work, "/hello.txt")[0]
+        hello_data = bytearray(bs)
+        hello_data[:15] = b"hello original\n"
+        tag2_csum = _crc32c(struct.pack(">I", 1), seed)
+        tag2_csum = _crc32c(bytes(hello_data), tag2_csum)
+        struct.pack_into(">IHHI", desc, 12, world_blk, tag_csum & 0xFFFF, 0x02, 0)
+        struct.pack_into(">IHHI", desc, 26, hello_blk, tag2_csum & 0xFFFF, 0x0A, 0)
         struct.pack_into(">I", desc, bs - 4, _crc32c(bytes(desc), seed))
+        put(3, hello_data)
     else:
         struct.pack_into(">IIII", desc, 12, world_blk, 0x0A, 0, tag_csum)
         struct.pack_into(">I", desc, bs - 4, _crc32c(bytes(desc), seed))
@@ -1146,7 +1176,7 @@ def _csum_journal_image(work, v2=False):
     commit = bytearray(bs)
     struct.pack_into(">III", commit, 0, big, 2, 1)
     struct.pack_into(">I", commit, 16, _crc32c(bytes(commit[0:16] + b"\0" * 4 + commit[20:]), seed))
-    put(3, commit)
+    put(4 if v2 else 3, commit)
 
     struct.pack_into("<H", img, 1024 + 0x3A, 0)
     struct.pack_into("<I", img, 1024 + 0x60, struct.unpack_from("<I", img, 1024 + 0x60)[0] | 4)

@@ -1504,6 +1504,24 @@ fn be16(b: &[u8], o: usize) -> u16 {
     u16::from_be_bytes([b[o], b[o + 1]])
 }
 
+/// Read one journal block, refusing indices outside the journal inode instead
+/// of panicking on a short inode (s_maxlen can disagree with i_size).
+fn jb_at<'a>(jdata: &'a [u8], bs: usize, i: usize) -> Result<&'a [u8]> {
+    let start = i
+        .checked_mul(bs)
+        .ok_or_else(|| Error::new(format!("ext: journal block {i} outside journal inode")))?;
+    let end = start
+        .checked_add(bs)
+        .ok_or_else(|| Error::new(format!("ext: journal block {i} outside journal inode")))?;
+    if end > jdata.len() {
+        return Err(Error::new(format!(
+            "ext: journal block {i} outside journal inode ({} blocks of {bs} bytes)",
+            jdata.len() / bs
+        )));
+    }
+    Ok(&jdata[start..end])
+}
+
 impl Ext {
     /// Offline jbd2 replay, following fs/jbd2/recovery.c: scan the log for the
     /// last fully committed transaction, then copy every metadata block it
@@ -1522,8 +1540,7 @@ impl Ext {
         if jdata.len() < bs * 2 {
             return Err(Error::new("ext: journal is too small"));
         }
-        let jb = |i: usize| -> &[u8] { &jdata[i * bs..(i + 1) * bs] };
-        let jsb = jb(0);
+        let jsb = jb_at(&jdata, bs, 0)?;
         if be32(jsb, 0) != JBD2_MAGIC || be32(jsb, 4) != JBD2_SB_V2 {
             return Err(Error::new("ext: bad journal superblock"));
         }
@@ -1531,6 +1548,7 @@ impl Ext {
         let first = be32(jsb, 0x14) as usize;
         let sequence = be32(jsb, 0x18);
         let start = be32(jsb, 0x1c) as usize;
+        Self::check_journal_extent(jdata.len(), bs, maxlen, first, start)?;
         let csum_mode = Self::journal_csum_mode(jsb)?;
         if start == 0 || start >= maxlen || first >= maxlen {
             // nothing logged; just mark the volume clean
@@ -1564,7 +1582,7 @@ impl Ext {
             if blk >= maxlen {
                 break;
             }
-            let h = jb(blk);
+            let h = jb_at(&jdata, bs, blk)?;
             if be32(h, 0) != JBD2_MAGIC || be32(h, 8) != seq {
                 break;
             }
@@ -1627,7 +1645,7 @@ impl Ext {
         let mut seq = sequence;
         let mut replayed = 0u32;
         while seq < end && blk < maxlen {
-            let h = jb(blk);
+            let h = jb_at(&jdata, bs, blk)?;
             if be32(h, 0) != JBD2_MAGIC || be32(h, 8) != seq {
                 break;
             }
@@ -1655,7 +1673,7 @@ impl Ext {
                         if flags & 2 == 0 {
                             off_next += 16;
                         }
-                        let data = jb(blk).to_vec();
+                        let data = jb_at(&jdata, bs, blk)?.to_vec();
                         blk = adv(blk);
                         off = off_next;
                         let revoked = revokes
@@ -1731,6 +1749,40 @@ impl Ext {
         }
     }
 
+    /// s_maxlen comes from the journal superblock while the block count comes
+    /// from i_size; a short inode or a bogus s_first/s_start must be an error,
+    /// never a slice panic.
+    fn check_journal_extent(
+        len: usize,
+        bs: usize,
+        maxlen: usize,
+        first: usize,
+        start: usize,
+    ) -> Result<()> {
+        if bs == 0 || len % bs != 0 {
+            return Err(Error::new(format!(
+                "ext: journal inode size {len} is not a multiple of the block size {bs}"
+            )));
+        }
+        let n = len / bs;
+        if maxlen == 0 || maxlen > n {
+            return Err(Error::new(format!(
+                "ext: journal superblock maxlen {maxlen} exceeds the journal inode ({n} blocks)"
+            )));
+        }
+        if first >= n {
+            return Err(Error::new(format!(
+                "ext: journal first block {first} outside journal inode ({n} blocks)"
+            )));
+        }
+        if start != 0 && start >= n {
+            return Err(Error::new(format!(
+                "ext: journal start block {start} outside journal inode ({n} blocks)"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_journal_checksums(&self) -> Result<()> {
         let sb = self.read_sb()?;
         let ino = rd_le32(&sb, 0xe0);
@@ -1743,8 +1795,7 @@ impl Ext {
         if jdata.len() < bs * 2 {
             return Err(Error::new("ext: journal is too small"));
         }
-        let jb = |i: usize| -> &[u8] { &jdata[i * bs..(i + 1) * bs] };
-        let jsb = jb(0);
+        let jsb = jb_at(&jdata, bs, 0)?;
         if be32(jsb, 0) != JBD2_MAGIC || be32(jsb, 4) != JBD2_SB_V2 {
             return Err(Error::new("ext: bad journal superblock"));
         }
@@ -1773,6 +1824,7 @@ impl Ext {
         };
         let maxlen = be32(jsb, 0x10) as usize;
         let first = be32(jsb, 0x14) as usize;
+        Self::check_journal_extent(jdata.len(), bs, maxlen, first, be32(jsb, 0x1c) as usize)?;
         let feature_incompat = be32(jsb, 0x28);
         let csum_v3 = feature_incompat & 0x10 != 0;
         let has_64bit = feature_incompat & 0x2 != 0;
@@ -1794,7 +1846,7 @@ impl Ext {
             return Ok(());
         }
         while blk < maxlen && blk < jdata.len() / bs {
-            let h = jb(blk);
+            let h = jb_at(&jdata, bs, blk)?;
             if be32(h, 0) != JBD2_MAGIC || be32(h, 8) != seq {
                 break;
             }
@@ -1821,7 +1873,7 @@ impl Ext {
                         } else {
                             (be16(h, off + 6) as u32, off + tag_size)
                         };
-                        let data = jb(blk);
+                        let data = jb_at(&jdata, bs, blk)?;
                         let computed = crc32c(crc32c(seed, &tx_seq), data);
                         let ok = if csum_v3 {
                             be32(h, off + 12) == computed
