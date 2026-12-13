@@ -1631,7 +1631,7 @@ def t_erofs_compressed():
 
 
 def t_erofs_extended():
-    """64-byte extended inodes carry a real mtime; compact ones do not."""
+    """64-byte extended inodes carry a real mtime; compact ones inherit build_time."""
     print("erofs extended inode")
     img = os.path.join(IMG, "erofs_ext.img")
     if not os.path.exists(img):
@@ -1760,7 +1760,7 @@ def t_erofs_chunk_paths():
         check("erofs chunk sparse listing", [e.name for e in fs.list("/")] == ["h"])
         check("erofs chunk sparse logical size", fs.stat("/h").size == 0x100000)
         data = fs.read_file("/h")
-        check("erofs chunk sparse all-hole read",
+        check("erofs chunk sparse read (1 data chunk + 255 holes)",
               len(data) == 0x100000 and data[:4096] == b"A" * 4096
               and data[4096:] == bytes(0x100000 - 4096), len(data))
     else:
@@ -1791,7 +1791,7 @@ except (ValueError, OSError):
     pass
 import qemu_fs
 try:
-    data = qemu_fs.open(sys.argv[1]).filesystem().read_file("/hello.txt")
+    data = qemu_fs.open(sys.argv[1]).filesystem().read_file(sys.argv[2])
     print("READ", len(data))
 except BaseException as exc:
     print("ERR", type(exc).__name__, str(exc)[:140])
@@ -1808,12 +1808,35 @@ except BaseException as exc:
             with open(p, "wb") as f:
                 f.write(b)
                 f.truncate(0x08000000)      # sparse: i_size == device size
-            r = subprocess.run([sys.executable, "-c", child, p],
+            r = subprocess.run([sys.executable, "-c", child, p, "/hello.txt"],
                                capture_output=True, text=True, timeout=120)
             ok = (r.returncode == 0 and "ERR" in r.stdout and needle in r.stdout
                   and "READ" not in r.stdout)
             check("erofs alloc limit %s" % name.split(".")[0], ok,
                   "rc=%s out=%r err=%r" % (r.returncode, r.stdout.strip()[:100],
+                                           r.stderr.strip()[-100:]))
+
+        # chunk branch must validate table entries before allocating 128 MiB
+        cimg = os.path.join(IMG, "erofs_chunk_idx.img")
+        if os.path.exists(cimg):
+            b = bytearray(open(cimg, "rb").read())
+            nid = _erofs_find(b, "/file")
+            off, _ver, _layout, isize, _size, xattr, _raw = _erofs_inode(b, nid)
+            struct.pack_into("<I", b, off + 8, 0x08000000)
+            table = ((off + isize + xattr + 7) // 8) * 8
+            if len(b) < 0x80000:
+                b.extend(bytes(0x80000 - len(b)))
+            for i in range(32768):
+                struct.pack_into("<HH", b, table + i * 8, 0, 1 if i == 0 else 0)
+                struct.pack_into("<I", b, table + i * 8 + 4, 2 if i == 0 else 0xFFFFFFFF)
+            p = os.path.join(td, "chunk.img")
+            open(p, "wb").write(b)
+            r = subprocess.run([sys.executable, "-c", child, p, "/file"],
+                               capture_output=True, text=True, timeout=120)
+            ok = (r.returncode == 0 and "ERR" in r.stdout
+                  and "multi-device" in r.stdout and "cannot allocate" not in r.stdout)
+            check("erofs alloc limit chunk table first", ok,
+                  "rc=%s out=%r err=%r" % (r.returncode, r.stdout.strip()[:110],
                                            r.stderr.strip()[-100:]))
     finally:
         shutil.rmtree(td, ignore_errors=True)

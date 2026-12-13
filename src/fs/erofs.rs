@@ -262,8 +262,11 @@ impl Erofs {
         }
     }
 
-    fn inline_off(&self, ino: &Inode) -> u64 {
-        ino.inode_off + ino.inode_isize as u64 + ino.xattr_isize as u64
+    fn inline_off(&self, ino: &Inode) -> Result<u64> {
+        ino.inode_off
+            .checked_add(ino.inode_isize as u64)
+            .and_then(|v| v.checked_add(ino.xattr_isize as u64))
+            .ok_or_else(|| Error::new(format!("erofs: nid {} inline offset overflows", ino.nid)))
     }
 
     fn alloc_zeroed(&self, len: usize, nid: u64) -> Result<Vec<u8>> {
@@ -277,6 +280,32 @@ impl Erofs {
         Ok(out)
     }
 
+    fn chunk_blkaddr(
+        &self,
+        table_off: u64,
+        unit: u64,
+        chunk: u64,
+        nid: u64,
+    ) -> Result<u32> {
+        let off = table_off
+            .checked_add(unit.checked_mul(chunk).ok_or_else(|| {
+                Error::new(format!("erofs: nid {nid} chunk index offset overflows"))
+            })?)
+            .ok_or_else(|| {
+                Error::new(format!("erofs: nid {nid} chunk index offset overflows"))
+            })?;
+        let ent = read_vec(&*self.dev, off, unit as usize)?;
+        if unit == 8 {
+            let device_id = rd_le16(&ent, 2);
+            if device_id != 0 {
+                return Err(Error::new(format!(
+                    "erofs: nid {nid} chunk {chunk} uses device {device_id}; multi-device erofs is not supported"
+                )));
+            }
+        }
+        Ok(if unit == 8 { rd_le32(&ent, 4) } else { rd_le32(&ent, 0) })
+    }
+
     fn read_data(&self, ino: &Inode, pos: u64, len: usize) -> Result<Vec<u8>> {
         let end = pos.saturating_add(len as u64).min(ino.size);
         if ino.size == 0 || pos >= end {
@@ -288,7 +317,9 @@ impl Erofs {
                 let nblocks = ino.size.div_ceil(bs);
                 let tail_disk = ino.layout == INODE_FLAT_INLINE;
                 let disk_blocks = if tail_disk { nblocks - 1 } else { nblocks };
-                let disk_bytes = disk_blocks * bs;
+                let disk_bytes = disk_blocks.checked_mul(bs).ok_or_else(|| {
+                    Error::new(format!("erofs: nid {} data size overflows", ino.nid))
+                })?;
                 if disk_blocks > 0 {
                     if ino.raw_blkaddr == NULL_ADDR {
                         return Err(Error::new(format!(
@@ -311,7 +342,7 @@ impl Erofs {
                 }
                 // Validate the inline tail before allocating the output, so a
                 // bogus i_size cannot trigger a huge allocation first.
-                let inline_off = self.inline_off(ino);
+                let inline_off = self.inline_off(ino)?;
                 let inline_len = if tail_disk && ino.size > disk_bytes {
                     ino.size - disk_bytes
                 } else {
@@ -342,8 +373,13 @@ impl Erofs {
                 let mut out = self.alloc_zeroed(total, ino.nid)?;
                 if pos < disk_bytes {
                     let n = (end.min(disk_bytes) - pos) as usize;
-                    self.dev
-                        .read_at(&mut out[..n], ino.raw_blkaddr as u64 * bs + pos)?;
+                    let data_off = (ino.raw_blkaddr as u64)
+                        .checked_mul(bs)
+                        .and_then(|v| v.checked_add(pos))
+                        .ok_or_else(|| {
+                            Error::new(format!("erofs: nid {} data offset overflows", ino.nid))
+                        })?;
+                    self.dev.read_at(&mut out[..n], data_off)?;
                 }
                 if end > disk_bytes {
                     let from = pos.max(disk_bytes);
@@ -367,7 +403,13 @@ impl Erofs {
                     4u64
                 };
                 // indexes start at ALIGN(inode + xattr, unit) in the metadata area
-                let table_off = align_up(self.inline_off(ino), unit);
+                let inline_off = self.inline_off(ino)?;
+                let table_off = inline_off
+                    .checked_add(unit - 1)
+                    .map(|v| v / unit * unit)
+                    .ok_or_else(|| {
+                        Error::new(format!("erofs: nid {} chunk table offset overflows", ino.nid))
+                    })?;
                 let nchunks = ino.size.div_ceil(chunk_size);
                 let table_len = unit.checked_mul(nchunks).ok_or_else(|| {
                     Error::new(format!("erofs: nid {} chunk index table overflows", ino.nid))
@@ -381,45 +423,67 @@ impl Erofs {
                         ino.nid
                     )));
                 }
-                let total = usize::try_from(end - pos)
-                    .map_err(|_| Error::new(format!("erofs: nid {} is too large", ino.nid)))?;
-                let mut out = self.alloc_zeroed(total, ino.nid)?;
-                let mut chunk = pos / chunk_size;
-                while chunk * chunk_size < end {
-                    let ent = read_vec(&*self.dev, table_off + unit * chunk, unit as usize)?;
-                    if unit == 8 {
-                        let device_id = rd_le16(&ent, 2);
-                        if device_id != 0 {
-                            return Err(Error::new(format!(
-                                "erofs: nid {} chunk {chunk} uses device {device_id}; multi-device erofs is not supported",
-                                ino.nid
-                            )));
-                        }
-                    }
-                    let blkaddr = if unit == 8 { rd_le32(&ent, 4) } else { rd_le32(&ent, 0) };
-                    let chunk_start = chunk * chunk_size;
-                    let from = pos.max(chunk_start);
-                    let to = end.min(chunk_start + chunk_size);
-                    let n = (to - from) as usize;
+                let first = pos / chunk_size;
+                let last = end.div_ceil(chunk_size);
+                // Validate every table entry (device id, block address and data
+                // range) before allocating the output, so a malformed image
+                // cannot force a huge allocation first.
+                let mut chunk = first;
+                while chunk < last {
+                    let blkaddr = self.chunk_blkaddr(table_off, unit, chunk, ino.nid)?;
                     if blkaddr != NULL_ADDR {
+                        let start = chunk.checked_mul(chunk_size).ok_or_else(|| {
+                            Error::new(format!("erofs: nid {} chunk offset overflows", ino.nid))
+                        })?;
+                        let chunk_end = start.checked_add(chunk_size).ok_or_else(|| {
+                            Error::new(format!("erofs: nid {} chunk end overflows", ino.nid))
+                        })?;
+                        let from = pos.max(start);
+                        let to = end.min(chunk_end);
+                        let n = (to - from) as u64;
                         let off = (blkaddr as u64)
                             .checked_mul(bs)
-                            .and_then(|v| v.checked_add(from - chunk_start))
+                            .and_then(|v| v.checked_add(from - start))
                             .ok_or_else(|| {
                                 Error::new(format!(
                                     "erofs: nid {} chunk {chunk} offset overflows",
                                     ino.nid
                                 ))
                             })?;
-                        if off
-                            .checked_add(n as u64)
-                            .map_or(true, |e| e > self.dev.size())
-                        {
+                        if off.checked_add(n).map_or(true, |e| e > self.dev.size()) {
                             return Err(Error::new(format!(
                                 "erofs: nid {} chunk {chunk} points outside the image",
                                 ino.nid
                             )));
                         }
+                    }
+                    chunk += 1;
+                }
+                let total = usize::try_from(end - pos)
+                    .map_err(|_| Error::new(format!("erofs: nid {} is too large", ino.nid)))?;
+                let mut out = self.alloc_zeroed(total, ino.nid)?;
+                let mut chunk = first;
+                while chunk < last {
+                    let blkaddr = self.chunk_blkaddr(table_off, unit, chunk, ino.nid)?;
+                    if blkaddr != NULL_ADDR {
+                        let start = chunk.checked_mul(chunk_size).ok_or_else(|| {
+                            Error::new(format!("erofs: nid {} chunk offset overflows", ino.nid))
+                        })?;
+                        let chunk_end = start.checked_add(chunk_size).ok_or_else(|| {
+                            Error::new(format!("erofs: nid {} chunk end overflows", ino.nid))
+                        })?;
+                        let from = pos.max(start);
+                        let to = end.min(chunk_end);
+                        let n = (to - from) as usize;
+                        let off = (blkaddr as u64)
+                            .checked_mul(bs)
+                            .and_then(|v| v.checked_add(from - start))
+                            .ok_or_else(|| {
+                                Error::new(format!(
+                                    "erofs: nid {} chunk {chunk} offset overflows",
+                                    ino.nid
+                                ))
+                            })?;
                         let dst = (from - pos) as usize;
                         self.dev.read_at(&mut out[dst..dst + n], off)?;
                     }
@@ -586,9 +650,6 @@ fn cstr(b: &[u8]) -> &[u8] {
     }
 }
 
-fn align_up(v: u64, a: u64) -> u64 {
-    v.div_ceil(a) * a
-}
 
 fn join_path(base: &str, name: &str) -> String {
     if base == "/" || base.is_empty() {

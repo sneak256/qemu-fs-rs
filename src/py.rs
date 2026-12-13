@@ -46,6 +46,9 @@ fn fmt_ts(ts: u64) -> String {
     )
 }
 
+/// Directory entry. `inode` is a 32-bit view of the filesystem inode number:
+/// nids differing by 2^32 can share it, so do not use it as a unique key; use
+/// `path` for identity within one image.
 #[pyclass(module = "qemu_fs")]
 #[derive(Clone)]
 pub struct Entry {
@@ -61,7 +64,6 @@ pub struct Entry {
     pub size: u64,
     #[pyo3(get)]
     pub mode: u16,
-    #[pyo3(get)]
     pub inode: u32,
     #[pyo3(get)]
     pub mtime: String,
@@ -71,6 +73,14 @@ pub struct Entry {
 
 #[pymethods]
 impl Entry {
+    /// 32-bit view of the filesystem inode number. Nids above 2^32 are
+    /// truncated and can collide, so this is only for display/compatibility,
+    /// never a unique key.
+    #[getter]
+    fn inode(&self) -> u32 {
+        self.inode
+    }
+
     fn __repr__(&self) -> String {
         let kind = if self.is_dir {
             "dir"
