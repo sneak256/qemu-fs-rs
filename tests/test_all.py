@@ -257,7 +257,7 @@ def t_write_fat():
     with open(work, "wb") as f:
         f.write(blob)
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         check("fat writable", fs.writable())
         fs.mkdir("/wdir")
         fs.create("/wdir/a-rather-long-file-name.txt", b"fat write payload\n")
@@ -284,7 +284,7 @@ def t_write_ext4():
     with open(work, "wb") as f:
         f.write(blob)
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         check("ext4 writable", fs.writable())
         fs.mkdir("/wd")
         fs.create("/wd/nested.txt", b"ext4 nested\n")
@@ -313,7 +313,7 @@ def t_write_ntfs():
     with open(work, "wb") as f:
         f.write(blob)
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         check("ntfs writable", fs.writable())
         fs.mkdir("/wdir")
         for i in range(10):
@@ -349,7 +349,7 @@ def t_ext4_inline():
     with open(work, "wb") as f:
         f.write(blob)
     try:
-        wfs = q.open(work).filesystem()
+        wfs = q.open(work, writable=True).filesystem()
         if wfs.writable():
             long_text = b"x" * 2000
             wfs.write_file("/small.txt", long_text)
@@ -406,7 +406,7 @@ def t_write_ext4_dirs():
     work = os.path.join(IMG, "_ext4_bigdir.img")
     shutil.copyfile(src, work)
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         fs.mkdir("/big")
         for i in range(400):
             fs.create(f"/big/file{i:04d}_longname.txt", b"x" * 10)
@@ -433,12 +433,12 @@ def t_write_ext4_htree():
     work = os.path.join(IMG, "_ext4_htree.img")
     shutil.copyfile(src, work)
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         fs.mkdir("/idx")
         for i in range(150):
             fs.create(f"/idx/e{i:04d}_name.txt", b"z")
         rc, _ = _run(["e2fsck", "-fyD", work])
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         before = len(fs.list("/idx"))
         fs.create("/idx/added.txt", b"hello htree")
         fs.remove("/idx/e0000_name.txt")
@@ -529,10 +529,10 @@ def t_ext4_journal_replay():
             ro.create("/nope.txt", b"x")
             check("ext4 default open refuses write", False, "write went through")
         except Exception as exc:
-            check("ext4 default open refuses write", "recovery" in str(exc), str(exc)[:60])
+            check("ext4 default open refuses write", ("read-only" in str(exc) or "recovery" in str(exc)), str(exc)[:60])
         after = hashlib.sha256(open(work, "rb").read()).hexdigest()
         check("ext4 default open leaves image untouched", before == after)
-        fs = q.open(work).filesystem(replay=True)
+        fs = q.open(work, writable=True).filesystem(replay=True)
         check("ext4 journal makes volume writable", fs.writable())
         check("ext4 journal revoke honoured",
               fs.read_text("/hello.txt").strip() == "hello original")
@@ -557,7 +557,7 @@ def t_write_ext4_fragmented():
     work = os.path.join(IMG, "_ext4_frag.img")
     shutil.copyfile(src, work)
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         fs.mkdir("/f")
         for i in range(300):
             fs.create(f"/f/x{i:03d}.bin", b"A" * 700)
@@ -582,7 +582,7 @@ def t_extract_traversal():
     shutil.copyfile(src, work)
     out = os.path.join(IMG, "_extract_trav_out")
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         fs.create("/evil", b"x")
         blob = bytearray(open(work, "rb").read())
         pat = b"\x04\x01evil"
@@ -592,7 +592,7 @@ def t_extract_traversal():
             return
         blob[i:i + len(pat)] = b"\x07\x01../evil"
         open(work, "wb").write(blob)
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         if os.path.isdir(out):
             shutil.rmtree(out)
         os.makedirs(out)
@@ -630,14 +630,14 @@ def t_ext4_uninit_groups():
         if not _mkfs_ext4(work, 512 * 1024 * 1024, ["-O", "uninit_bg"]):
             print("  SKIP ext4 uninit groups (no mkfs.ext4/e2fsck)")
             return
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         payload = pattern(132 * 1024 * 1024, b"UNINITGRP")
         fs.create("/big.bin", payload)
-        back = q.open(work).filesystem().read_file("/big.bin")
+        back = q.open(work, writable=True).filesystem().read_file("/big.bin")
         check("ext4 uninit write data", back == payload, str(len(back)))
         rc, out = _run(["e2fsck", "-fn", work], rc=True)
         check("ext4 uninit fsck clean", rc == 0, out[-200:])
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         fs.remove("/big.bin")
         rc, out = _run(["e2fsck", "-fn", work], rc=True)
         check("ext4 uninit fsck after delete", rc == 0, out[-200:])
@@ -662,7 +662,7 @@ def t_ext4_hardlink_delete():
         ino = out.split("Inode:")[1].split()[0]
         _run(["debugfs", "-w", "-R", "ln /a.txt /b.txt", work])
         _run(["debugfs", "-w", "-R", f"sif <{ino}> links_count 2", work])
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         fs.remove("/a.txt")
         rc, out = _run(["e2fsck", "-fn", work], rc=True)
         check("ext4 hardlink fsck after one unlink", rc == 0, out[-200:])
@@ -780,7 +780,7 @@ def t_fat_overwrite():
     work = os.path.join(IMG, "_fat_over.img")
     shutil.copyfile(base, work)
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         fs.create("/a.bin", pattern(300000, b"AA"))
         fs.create("/a.bin", pattern(1000, b"BB"))
         check("fat overwrite shrink", fs.read_file("/a.bin") == pattern(1000, b"BB"))
@@ -856,7 +856,7 @@ def t_ext4_write_gates():
             if rc != 0:
                 print(f"  SKIP {label} (mkfs refused: {out.strip()[:60]})")
                 continue
-            fs = q.open(work).filesystem()
+            fs = q.open(work, writable=True).filesystem()
             check(f"ext4 {label} not writable", not fs.writable())
             try:
                 fs.create("/x.txt", b"x")
@@ -881,7 +881,7 @@ def t_fat_lfn_overwrite():
     work = os.path.join(IMG, "_fat_lfn.img")
     shutil.copyfile(base, work)
     try:
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         name = "/a-very-long-file-name-for-lfn-test.txt"
         fs.create(name, pattern(5000, b"L1"))
         fs.create(name, pattern(9000, b"L2"))
@@ -909,7 +909,7 @@ def t_symlink_dotdot():
         _run(["debugfs", "-w", "-R", "mkdir /sub", work])
         _run(["debugfs", "-w", "-R", f"write {payload} /f1", work])
         _run(["debugfs", "-w", "-R", "symlink /sub/link ../f1", work])
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         check("symlink .. readlink", fs.readlink("/sub/link") == "../f1", fs.readlink("/sub/link"))
         check("symlink .. resolved", fs.read_file("/sub/link") == b"target payload\n")
     finally:
@@ -928,13 +928,107 @@ def t_ext4_name_limit():
         if not _mkfs_ext4(work, 8 * 1024 * 1024):
             print("  SKIP ext4 name limit (mkfs failed)")
             return
-        fs = q.open(work).filesystem()
+        fs = q.open(work, writable=True).filesystem()
         try:
             fs.create("/" + "n" * 300, b"x")
             check("ext4 rejects 300-byte name", False, "write went through")
         except Exception as exc:
             check("ext4 rejects 300-byte name", "255" in str(exc), str(exc)[:60])
         check("ext4 accepts 255-byte name", (fs.create("/" + "m" * 255, b"ok") or True))
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
+def t_default_read_only():
+    """Opening without writable=True must never modify or accept writes."""
+    print("default read-only")
+    src = os.path.join(IMG, "ext4.img")
+    if not os.path.exists(src):
+        print("  SKIP default read-only (no ext4.img)")
+        return
+    work = os.path.join(IMG, "_ro_default.img")
+    shutil.copyfile(src, work)
+    try:
+        before = hashlib.sha256(open(work, "rb").read()).hexdigest()
+        fs = q.open(work).filesystem()
+        check("default open is read-only", not fs.writable())
+        try:
+            fs.create("/ro.txt", b"x")
+            check("default open rejects create", False, "write went through")
+        except Exception as exc:
+            check("default open rejects create", "read-only" in str(exc), str(exc)[:60])
+        check("default open leaves bytes alone", before == hashlib.sha256(open(work, "rb").read()).hexdigest())
+        fs = q.open(work, writable=True).filesystem()
+        check("writable open accepts create", fs.writable())
+        fs.create("/rw.txt", b"ok")
+        check("writable open wrote", q.open(work).filesystem().read_file("/rw.txt") == b"ok")
+        try:
+            q.open(os.path.join(IMG, "does-not-exist.img"), writable=True)
+            check("writable open of missing file raises", False, "no error")
+        except Exception:
+            check("writable open of missing file raises", True)
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
+def t_fat_lfn_long():
+    """A 200-character name needs several LFN clusters on a 512 B-cluster volume."""
+    print("fat long lfn")
+    base = os.path.join(IMG, "fat32.img")
+    if not os.path.exists(base):
+        print("  SKIP fat long lfn (no fat32.img)")
+        return
+    work = os.path.join(IMG, "_fat_lfn_long.img")
+    shutil.copyfile(base, work)
+    try:
+        fs = q.open(work, writable=True).filesystem()
+        name = "/" + "a" * 196 + ".txt"
+        fs.create(name, pattern(7000, b"LL"))
+        check("fat 200-char name write", fs.read_file(name) == pattern(7000, b"LL"))
+        check("fat 200-char name listed", any(e.name == name[1:] for e in fs.ls("/")))
+        fs.mkdir("/" + "d" * 200)
+        check("fat 200-char dir", fs.exists("/" + "d" * 200))
+        try:
+            fs.create("/" + "x" * 300, b"x")
+            check("fat rejects 300-char name", False, "write went through")
+        except Exception as exc:
+            check("fat rejects 300-char name", "255" in str(exc), str(exc)[:60])
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
+def t_ext4_journal_csum_gate():
+    """A corrupt journal checksum must block replay unless force=True."""
+    print("ext4 journal checksum gate")
+    if not (_which("mkfs.ext4") and _which("debugfs")):
+        print("  SKIP journal csum gate (no e2fsprogs)")
+        return
+    work = os.path.join(IMG, "_ext4_jcsum.img")
+    try:
+        if not _mkfs_ext4(work, 16 << 20, ["-b", "1024", "-O", "^metadata_csum,^uninit_bg,^64bit"]):
+            print("  SKIP journal csum gate (mkfs failed)")
+            return
+        jsb = _ext4_block_numbers(work, "<8>")[0]
+        img = bytearray(open(work, "rb").read())
+        struct.pack_into("<H", img, 1024 + 0x3A, 0)          # not clean
+        incompat = struct.unpack_from("<I", img, 1024 + 0x60)[0] | 4
+        struct.pack_into("<I", img, 1024 + 0x60, incompat)   # needs recovery
+        off = jsb * 1024
+        img[off + 0x50] = 3                                  # csum_v3
+        struct.pack_into(">I", img, off + 0xfc, 0xDEADBEEF)  # wrong csum
+        open(work, "wb").write(img)
+        try:
+            q.open(work, writable=True).filesystem(replay=True)
+            check("ext4 corrupt journal refused", False, "replay went through")
+        except Exception as exc:
+            check("ext4 corrupt journal refused", "checksum mismatch" in str(exc), str(exc)[:80])
+        fs = q.open(work, writable=True).filesystem(replay=True, force=True)
+        check("ext4 force replays corrupt journal", fs.writable())
+        rc, out = _run(["e2fsck", "-fn", work])
+        check("ext4 forced replay fsck clean", rc == 0, out[-160:])
     finally:
         if os.path.exists(work):
             os.remove(work)
@@ -970,6 +1064,7 @@ def main():
     t_write_ext4_dirs()
     t_write_ext4_htree()
     t_ext4_journal_replay()
+    t_ext4_journal_csum_gate()
     t_extract_traversal()
     t_write_ext4_fragmented()
     t_ntfs_compressed_read()
@@ -983,8 +1078,10 @@ def main():
     t_ext4_uninit_flags()
     t_ext4_write_gates()
     t_fat_lfn_overwrite()
+    t_fat_lfn_long()
     t_symlink_dotdot()
     t_ext4_name_limit()
+    t_default_read_only()
     t_errors()
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     if FAILED:

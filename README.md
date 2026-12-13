@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.4.2-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.5.0-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -76,6 +76,15 @@ print(fs.stat("/var/log/syslog").mtime)
 - FAT：覆盖写同样改为先分配后释放，并把 LFN 判定放在卷标位检查之前（此前覆盖写找不到目录槽）。
 - FAT12：子目录改为沿簇链读到 EOC（目录项 size 恒为 0，原实现只读 1 字节）。
 - qcow2：`OFLAG_ZERO`（ZERO_PLAIN / ZERO_ALLOC）必须读零，不再回落到 backing 文件。
+
+### 0.5.0（破坏性默认值变更）
+
+- `FileDevice::open()` 默认只读；要写入必须 `FileDevice::open_with(path, true)` / Rust `format::open_ext(path, fmt, true)` / Python `qemu_fs.open(path, writable=True)`。显式写打开失败会直接报错，不再静默降级成只读。
+- `Ext::open()` 不再自动回放日志；`open_with(OpenOptions { replay_journal, force })` 显式开启。回放失败直接返回错误（镜像可能已被部分修改），不再吞掉后返回只读盘。
+- `Image.filesystem(replay=True)` 要求镜像以 `writable=True` 打开，否则报 `image opened read-only; pass writable=True`；CLI 的 `--replay-journal` / `--force-replay` 隐含可写。
+- 回放前校验 jbd2 超级块与每个 descriptor/commit/revoke 块的 crc32c（按 tag 遍历，不会把数据块误当 commit 块）；校验失败默认拒绝，`force` 才继续。
+- FAT：长名（200+ 字符）跨簇写入；目录扩展从结束标记处开始，避免写在 `0x00` 之后不可见；簇分配带游标，装满卷不再 O(n²)。
+- 文件名统一在 `FsKind` 层校验：ext 按 255 字节，FAT/NTFS 按 255 个 UTF-16 code unit。
 
 ## 与内核源码的核对
 
@@ -200,7 +209,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 171 passed, 0 failed
+python3 tests/test_all.py        # 198 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。

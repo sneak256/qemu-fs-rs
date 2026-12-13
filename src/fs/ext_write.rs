@@ -1693,9 +1693,11 @@ impl Ext {
     }
 
 
-    /// Verify the jbd2 superblock and per-block checksums before replaying.
-    /// A checksum failure means the log is corrupt; the caller decides whether
-    /// to force the replay anyway.
+    /// Verify the jbd2 superblock and the per-block checksums before replaying.
+    /// The walk mirrors `replay_journal()` (same tag size / flags / revoke
+    /// handling) so a data block that happens to look like a commit header is
+    /// skipped as data, not mistaken for one. A failure means a corrupt log;
+    /// only `force` may override it.
     pub(crate) fn verify_journal_checksums(&self) -> Result<()> {
         let sb = self.read_sb()?;
         let ino = rd_le32(&sb, 0xe0);
@@ -1717,45 +1719,103 @@ impl Ext {
         if csum_type == 0 {
             return Ok(());
         }
+        // jbd2_superblock_csum(): crc32c(~0) over journal_superblock_t (1024 B)
         let n = jsb.len().min(1024);
         let mut probe = jsb[..n].to_vec();
         let want = be32(jsb, 0xfc);
-        probe[0xfc.min(n - 4)..0xfc.min(n - 4) + 4].fill(0);
+        probe[n - 4..].fill(0);
         let got = crc32c(!0u32, &probe);
         if got != want {
             return Err(Error::new(format!(
                 "ext: journal superblock checksum mismatch (stored {want:08x}, computed {got:08x}); pass force to replay anyway"
             )));
         }
+        // block checksums are keyed with crc32c(~0, s_uuid), not ~0
+        let seed = crc32c(!0u32, &jsb[0x30..0x40]);
+        let block_csum = |b: &[u8], zero_at: usize| -> u32 {
+            let mut v = b.to_vec();
+            v[zero_at..zero_at + 4].fill(0);
+            crc32c(seed, &v)
+        };
         let maxlen = be32(jsb, 0x10) as usize;
+        let first = be32(jsb, 0x14) as usize;
+        let feature_incompat = be32(jsb, 0x28);
+        let csum_v3 = feature_incompat & 0x10 != 0;
+        let has_64bit = feature_incompat & 0x2 != 0;
+        let tag_size = if csum_v3 {
+            16
+        } else {
+            12 + if feature_incompat & 0x8 != 0 { 2 } else { 0 } - if has_64bit { 0 } else { 4 }
+        };
+        let adv = |b: usize| -> usize {
+            if b + 1 >= maxlen {
+                first
+            } else {
+                b + 1
+            }
+        };
         let mut blk = be32(jsb, 0x1c) as usize;
         let mut seq = be32(jsb, 0x18);
-        while blk < maxlen {
-            if blk >= jdata.len() / bs {
-                break;
-            }
+        if blk == 0 || blk >= maxlen {
+            return Ok(());
+        }
+        while blk < maxlen && blk < jdata.len() / bs {
             let h = jb(blk);
             if be32(h, 0) != JBD2_MAGIC || be32(h, 8) != seq {
                 break;
             }
-            let kind = be32(h, 4);
-            if kind == JBD2_COMMIT {
-                let mut b = h.to_vec();
-                let stored = be32(&b, 16);
-                b[12..20].fill(0);
-                let got = crc32c(!0u32, &b);
-                if got != stored {
-                    return Err(Error::new(format!(
-                        "ext: journal commit block checksum mismatch (stored {stored:08x}, computed {got:08x}); pass force to replay anyway"
-                    )));
+            match be32(h, 4) {
+                JBD2_DESCRIPTOR => {
+                    let stored = be32(h, bs - 4);
+                    if block_csum(h, bs - 4) != stored {
+                        return Err(Error::new(format!(
+                            "ext: journal descriptor block {blk} checksum mismatch; pass force to replay anyway"
+                        )));
+                    }
+                    blk = adv(blk);
+                    let mut off = 12usize;
+                    loop {
+                        if off + tag_size > bs - 4 {
+                            break;
+                        }
+                        let (flags, off2) = if csum_v3 {
+                            (be32(h, off + 4), off + 16)
+                        } else {
+                            (be16(h, off + 6) as u32, off + tag_size)
+                        };
+                        let mut next = off2;
+                        if flags & 2 == 0 {
+                            next += 16;
+                        }
+                        blk = adv(blk);
+                        off = next;
+                        if flags & 8 != 0 {
+                            break;
+                        }
+                    }
                 }
-            }
-            if kind == JBD2_COMMIT {
-                seq += 1;
-            }
-            blk += 1;
-            if blk >= maxlen {
-                break;
+                JBD2_COMMIT => {
+                    let stored = be32(h, 16);
+                    if block_csum(h, 16) != stored {
+                        return Err(Error::new(format!(
+                            "ext: journal commit block {blk} checksum mismatch; pass force to replay anyway"
+                        )));
+                    }
+                    seq += 1;
+                    blk = adv(blk);
+                }
+                JBD2_REVOKE => {
+                    let stored = be32(h, bs - 4);
+                    if block_csum(h, bs - 4) != stored {
+                        return Err(Error::new(format!(
+                            "ext: journal revoke block {blk} checksum mismatch; pass force to replay anyway"
+                        )));
+                    }
+                    blk = adv(blk);
+                }
+                _ => {
+                    blk = adv(blk);
+                }
             }
         }
         Ok(())

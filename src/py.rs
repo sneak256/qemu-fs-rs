@@ -390,6 +390,11 @@ impl Image {
     /// recognisable filesystem is used, falling back to the raw image.
     #[pyo3(signature = (partition=None, replay=false, force=false))]
     fn filesystem(&self, partition: Option<usize>, replay: bool, force: bool) -> PyResult<Filesystem> {
+        if (replay || force) && !self.dev.writable() {
+            return Err(PyRuntimeError::new_err(
+                "image opened read-only; pass qemu_fs.open(path, writable=True) to replay the journal",
+            ));
+        }
         let opts = qemu_fs_ext_opts(replay, force);
         if let Some(idx) = partition {
             let parts = partition::parse(&self.dev);
@@ -439,8 +444,8 @@ impl Image {
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, format=None))]
-fn open(path: &str, format: Option<&str>) -> PyResult<Image> {
+#[pyo3(signature = (path, format=None, *, writable=false))]
+fn open(path: &str, format: Option<&str>, writable: bool) -> PyResult<Image> {
     let fmt_name = match format {
         Some(f) if f != "auto" => f.to_string(),
         _ => {
@@ -450,7 +455,7 @@ fn open(path: &str, format: Option<&str>) -> PyResult<Image> {
                 .ok_or_else(|| PyRuntimeError::new_err("cannot detect image format"))?
         }
     };
-    let dev = format::open(path, Some(&fmt_name)).map_err(err)?;
+    let dev = format::open_ext(path, Some(&fmt_name), writable).map_err(err)?;
     Ok(Image {
         dev,
         path: path.to_string(),

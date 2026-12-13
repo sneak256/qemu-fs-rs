@@ -81,32 +81,31 @@ pub struct FileDevice {
 }
 
 impl FileDevice {
+    /// Open an image read-only. Writing needs an explicit request.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<FileDevice> {
+        Self::open_with(path, false)
+    }
+
+    /// Open an image read-only or read-write. A writable open never silently
+    /// degrades to read-only: if the file cannot be opened for writing the
+    /// caller gets an error instead of a device that quietly rejects writes.
+    pub fn open_with<P: AsRef<Path>>(path: P, writable: bool) -> Result<FileDevice> {
         let path = path.as_ref().to_path_buf();
-        // Prefer read-write so that write support works on raw images, but keep
-        // working on read-only media or files we may not modify.
-        match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(file) => {
-                let size = file.metadata()?.len();
-                Ok(FileDevice {
-                    file: Mutex::new(file),
-                    size,
-                    path,
-                    rw: true,
-                })
-            }
-            Err(_) => {
-                let file = File::open(&path)
-                    .map_err(|e| Error::new(format!("cannot open {}: {e}", path.display())))?;
-                let size = file.metadata()?.len();
-                Ok(FileDevice {
-                    file: Mutex::new(file),
-                    size,
-                    path,
-                    rw: false,
-                })
-            }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if writable {
+            opts.write(true);
         }
+        let file = opts
+            .open(&path)
+            .map_err(|e| Error::new(format!("cannot open {}: {e}", path.display())))?;
+        let size = file.metadata()?.len();
+        Ok(FileDevice {
+            file: Mutex::new(file),
+            size,
+            path,
+            rw: writable,
+        })
     }
 
     pub fn writable_file(&self) -> bool {

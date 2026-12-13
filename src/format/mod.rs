@@ -124,8 +124,19 @@ fn open_with(
 }
 
 /// Open an image, auto-detecting the format ("auto") or forcing one.
+/// Open an image read-only.
 pub fn open(path: &str, format: Option<&str>) -> Result<Arc<dyn BlockDevice>> {
     open_path(std::path::Path::new(path), format, 0)
+}
+
+/// Open an image, optionally asking for write access. `writable` never
+/// degrades silently: an unwritable file is an error.
+pub fn open_ext(
+    path: &str,
+    format: Option<&str>,
+    writable: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    open_path_ext(std::path::Path::new(path), format, 0, writable)
 }
 
 /// Open a path, passing the directory down to formats that need to resolve
@@ -135,9 +146,19 @@ pub fn open_path(
     format: Option<&str>,
     depth: u32,
 ) -> Result<Arc<dyn BlockDevice>> {
+    open_path_ext(path, format, depth, false)
+}
+
+pub fn open_path_ext(
+    path: &std::path::Path,
+    format: Option<&str>,
+    depth: u32,
+    writable: bool,
+) -> Result<Arc<dyn BlockDevice>> {
     // wrap the raw file in an LRU block cache so repeated small reads stop
     // hammering the OS with one pread per 512 bytes
-    let file: Arc<dyn BlockDevice> = CachedDevice::wrap(Arc::new(FileDevice::open(path)?));
+    let file: Arc<dyn BlockDevice> =
+        CachedDevice::wrap(Arc::new(FileDevice::open_with(path, writable)?));
     let fmt = match format {
         Some(f) if f != "auto" => f.to_string(),
         _ => {

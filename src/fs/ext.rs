@@ -178,9 +178,11 @@ impl Ext {
                     }
                 }
                 Err(e) => {
-                    if std::env::var_os("EXT_DEBUG").is_some() {
-                        eprintln!("[ext] journal replay failed: {e}");
-                    }
+                    // the caller asked for a replay; a half-written log must not
+                    // be papered over with a read-only volume
+                    return Err(Error::new(format!(
+                        "ext: journal replay failed: {e} (image may have been partially updated)"
+                    )));
                 }
             }
         }

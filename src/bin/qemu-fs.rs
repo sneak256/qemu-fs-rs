@@ -151,7 +151,8 @@ fn main() -> ExitCode {
         }
     } else if cmd == "ls" || cmd == "cat" || cmd == "walk" || cmd == "fsinfo" {
         let (file, path) = split_target(target);
-        let dev = match format::open(&file, fmt.as_deref()) {
+        // replaying the journal writes to the image, so it implies writable
+        let dev = match format::open_ext(&file, fmt.as_deref(), replay || force) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("error: {e}");

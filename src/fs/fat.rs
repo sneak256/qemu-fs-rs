@@ -31,6 +31,9 @@ pub struct Fat {
     pub serial: u32,
     root_dir_offset: u64,
     root_dir_sectors: u64,
+    /// next cluster to try in alloc_cluster(); without it a full-volume write
+    /// rescans the FAT from cluster 2 for every single cluster (O(n^2))
+    alloc_hint: std::sync::atomic::AtomicU32,
     cluster_base_offset: u64,
 }
 
@@ -107,6 +110,7 @@ impl Fat {
             root_dir_offset,
             root_dir_sectors,
             cluster_base_offset,
+            alloc_hint: std::sync::atomic::AtomicU32::new(2),
         })
     }
 
@@ -450,15 +454,27 @@ impl Fat {
     }
 
     fn alloc_cluster(&self) -> Result<u32> {
+        use std::sync::atomic::Ordering;
         let max = self.max_cluster();
-        let mut c = 2u32;
-        while c <= max {
+        let start = self.alloc_hint.load(Ordering::Relaxed).max(2);
+        let mut c = start;
+        let mut wrapped = false;
+        loop {
+            if c > max {
+                if wrapped {
+                    break;
+                }
+                wrapped = true;
+                c = 2;
+                continue;
+            }
             if self.fat_entry(c)? == 0 {
                 self.set_fat_entry(c, self.eoc_value())?;
                 // zero it so directory listings start on a clean end marker
                 self.dev
                     .write_at(&vec![0u8; self.cluster_size as usize], self.cluster_offset(c))?;
                 self.bump_fsinfo(-1)?;
+                self.alloc_hint.store(c + 1, Ordering::Relaxed);
                 return Ok(c);
             }
             c += 1;
@@ -496,21 +512,6 @@ impl Fat {
         Ok(())
     }
 
-    fn chain_len(&self, start: u32) -> Result<u64> {
-        let mut c = start;
-        let mut n = 0u64;
-        while c >= 2 && !self.is_eoc(c) && n < 1_000_000 {
-            n += 1;
-            let next = self.fat_entry(c)?;
-            if next < 2 || next == c {
-                break;
-            }
-            c = next;
-        }
-        Ok(n)
-    }
-
-    /// FAT32 FSInfo: keep the free-cluster hint honest when it is maintained.
     fn bump_fsinfo(&self, delta: i32) -> Result<()> {
         if self.fat_bits != 32 {
             return Ok(());
@@ -756,31 +757,33 @@ impl Fat {
         let slot = if run >= need {
             run_start.unwrap()
         } else {
-            // grow the directory by one cluster
+            // grow the directory: a long name can need more than one cluster,
+            // so keep appending clusters until the whole LFN run fits
             if self.fat_bits != 32 && dir_cluster == 0 {
                 return Err(Error::new("fat: root directory is full"));
             }
             let sc = if dir_cluster == 0 { self.root_cluster } else { dir_cluster };
-            let last_chain = self.chain_len(sc)?;
-            let _ = last_chain;
-            let extra = self.alloc_cluster()?;
-            // append to the chain
-            let mut c = sc;
-            loop {
-                let next = self.fat_entry(c)?;
-                if next < 2 || self.is_eoc(next) {
-                    self.set_fat_entry(c, extra)?;
-                    break;
+            // entries must start at the first 0x00 terminator: readers stop
+            // there, so appending at the end of the chain would be invisible
+            let start = end_of_dir.min(data.len());
+            while data.len() < start + need * 32 {
+                let extra = self.alloc_cluster()?;
+                let mut c = sc;
+                loop {
+                    let next = self.fat_entry(c)?;
+                    if next < 2 || self.is_eoc(next) {
+                        self.set_fat_entry(c, extra)?;
+                        break;
+                    }
+                    c = next;
                 }
-                c = next;
+                data.resize(data.len() + self.cluster_size as usize, 0);
+                if data.len() > 32 * 1024 * 1024 {
+                    return Err(Error::new("fat: directory grew past 32 MiB, refusing"));
+                }
             }
-            let old_len = data.len();
-            data.resize(old_len + self.cluster_size as usize, 0);
-            old_len
+            start
         };
-        if slot + need * 32 > data.len() {
-            return Err(Error::new("fat: directory entry out of range"));
-        }
         for (k, e) in lfn_bytes.iter().enumerate() {
             data[slot + k * 32..slot + k * 32 + 32].copy_from_slice(e);
         }

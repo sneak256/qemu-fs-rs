@@ -331,8 +331,31 @@ impl FsKind {
         }
     }
 
+    /// ext counts bytes, FAT/NTFS count UTF-16 code units; both cap at 255.
+    fn check_name_len(&self, name: &str) -> Result<()> {
+        let (len, unit) = match self {
+            FsKind::Ext(_) => (name.len(), "bytes"),
+            _ => (name.encode_utf16().count(), "UTF-16 code units"),
+        };
+        if len > 255 {
+            return Err(Error::new(format!(
+                "{}: file name is {len} {unit}, the on-disk limit is 255",
+                self.kind()
+            )));
+        }
+        if name.is_empty() {
+            return Err(Error::new("empty file name"));
+        }
+        Ok(())
+    }
+
+    fn leaf_name(path: &str) -> &str {
+        path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    }
+
     /// Create (or overwrite) a regular file with the given contents.
     pub fn create(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.check_name_len(Self::leaf_name(path))?;
         let real = self.resolve_parent(path)?;
         match self {
             FsKind::Fat(f) => f.create_file(&real, data),
@@ -343,6 +366,7 @@ impl FsKind {
 
     /// Create a directory.
     pub fn mkdir(&self, path: &str) -> Result<()> {
+        self.check_name_len(Self::leaf_name(path))?;
         let real = self.resolve_parent(path)?;
         match self {
             FsKind::Fat(f) => f.mkdir(&real),
