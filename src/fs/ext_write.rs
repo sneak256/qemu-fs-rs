@@ -1808,6 +1808,10 @@ impl Ext {
                     }
                     blk = adv(blk);
                     let mut off = 12usize;
+                    // jbd2_block_tag_csum_verify(): the tag checksum covers
+                    // crc32c(seed, transaction sequence) followed by the whole
+                    // data block; v3 stores 32 bits, v2 only the low 16 bits.
+                    let tx_seq = seq.to_be_bytes();
                     loop {
                         if off + tag_size > bs - 4 {
                             break;
@@ -1817,6 +1821,18 @@ impl Ext {
                         } else {
                             (be16(h, off + 6) as u32, off + tag_size)
                         };
+                        let data = jb(blk);
+                        let computed = crc32c(crc32c(seed, &tx_seq), data);
+                        let ok = if csum_v3 {
+                            be32(h, off + 12) == computed
+                        } else {
+                            be16(h, off + 4) as u32 == computed & 0xFFFF
+                        };
+                        if !ok {
+                            return Err(Error::new(format!(
+                                "ext: journal data block {blk} checksum mismatch in transaction {seq}; pass force to replay anyway"
+                            )));
+                        }
                         let mut next = off2;
                         if flags & 2 == 0 {
                             next += 16;

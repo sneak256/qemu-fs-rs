@@ -1081,7 +1081,7 @@ def _crc32c(data, crc=0xFFFFFFFF):
     return crc & 0xFFFFFFFF
 
 
-def _csum_journal_image(work):
+def _csum_journal_image(work, v2=False):
     """Build an ext4 image whose journal holds one csum_v3 transaction for /world.txt.
 
     Layout: jsb in block 0, descriptor (one tag, SAME_UUID|LAST_TAG) in block 1,
@@ -1094,16 +1094,15 @@ def _csum_journal_image(work):
         os.remove(work)
     if not _mkfs_ext4(work, 16 << 20, ["-b", "1024", "-O", "metadata_csum,^64bit,^uninit_bg"]):
         return None
-    tmpdir = tempfile.mkdtemp(prefix="qfs_jc_")
-    src_hello = os.path.join(tmpdir, "hello.txt")
-    src_world = os.path.join(tmpdir, "world.txt")
-    open(src_hello, "w").write("hello original\n")
-    open(src_world, "w").write("X" * 15 + "\n")
-    try:
+    with tempfile.TemporaryDirectory(prefix="qfs_jc_") as tmpdir:
+        src_hello = os.path.join(tmpdir, "hello.txt")
+        src_world = os.path.join(tmpdir, "world.txt")
+        with open(src_hello, "w") as fh:
+            fh.write("hello original\n")
+        with open(src_world, "w") as fh:
+            fh.write("X" * 15 + "\n")
         _run(["debugfs", "-w", "-R", f"write {src_hello} /hello.txt", work])
         _run(["debugfs", "-w", "-R", f"write {src_world} /world.txt", work])
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
     world_blk = _ext4_block_numbers(work, "/world.txt")[0]
     jstart = _ext4_block_numbers(work, "<8>")[0]
     jlen = len(_ext4_block_numbers(work, "<8>"))
@@ -1120,21 +1119,28 @@ def _csum_journal_image(work):
     struct.pack_into(">III", jsb, 0, big, 4, 0)
     struct.pack_into(">IIIII", jsb, 0x0C, bs, jlen, 1, 1, 1)  # bs, maxlen, first, seq, start
     jsb[0x30:0x40] = uuid
-    struct.pack_into(">I", jsb, 0x28, 0x10)                  # csum_v3
-    jsb[0x50] = 1                                            # crc32c
+    struct.pack_into(">I", jsb, 0x28, 0x8 | 0x2 if v2 else 0x10)  # csum_v2+64bit / csum_v3
+    jsb[0x50] = 1                                                 # crc32c
     struct.pack_into(">I", jsb, 0xfc, _crc32c(bytes(jsb)))
     put(0, jsb)
 
     seed = _crc32c(uuid)
-    desc = bytearray(bs)
-    struct.pack_into(">III", desc, 0, big, 1, 1)
-    struct.pack_into(">IIII", desc, 12, world_blk, 0x0A, 0, 0)  # SAME_UUID | LAST_TAG
-    struct.pack_into(">I", desc, 24, _crc32c(bytes(desc[12:28]), seed))
-    struct.pack_into(">I", desc, bs - 4, _crc32c(bytes(desc), seed))
-    put(1, desc)
-
     data = bytearray(bs)
     data[:16] = b"VALID-CSUM-REPL\n"
+
+    desc = bytearray(bs)
+    struct.pack_into(">III", desc, 0, big, 1, 1)
+    # jbd2_block_tag_csum_verify(): seed, then seq, then the whole data block
+    tag_csum = _crc32c(struct.pack(">I", 1), seed)
+    tag_csum = _crc32c(bytes(data), tag_csum)
+    if v2:
+        # tag_s + 64bit: blocknr, 16-bit csum, flags, blocknr_high
+        struct.pack_into(">IHHI", desc, 12, world_blk, tag_csum & 0xFFFF, 0x0A, 0)
+        struct.pack_into(">I", desc, bs - 4, _crc32c(bytes(desc), seed))
+    else:
+        struct.pack_into(">IIII", desc, 12, world_blk, 0x0A, 0, tag_csum)
+        struct.pack_into(">I", desc, bs - 4, _crc32c(bytes(desc), seed))
+    put(1, desc)
     put(2, data)
 
     commit = bytearray(bs)
@@ -1172,6 +1178,28 @@ def t_ext4_journal_valid_csum():
             check("ext4 csum journal refuses corruption", "checksum mismatch" in str(exc), str(exc)[:80])
         fs = q.open(work, writable=True).filesystem(replay=True, force=True)
         check("ext4 csum journal force replays", fs.read_text("/world.txt").strip() == "VALID-CSUM-REPL")
+
+        # corrupt the data block only; the descriptor block checksum stays valid,
+        # so rejection can only come from the per-tag data checksum
+        _csum_journal_image(work)
+        img = bytearray(open(work, "rb").read())
+        jstart = _ext4_block_numbers(work, "<8>")[0]
+        img[(jstart + 2) * 1024 + 100] ^= 0xFF
+        open(work, "wb").write(img)
+        before = hashlib.sha256(open(work, "rb").read()).hexdigest()
+        try:
+            q.open(work, writable=True).filesystem(replay=True)
+            check("ext4 csum journal refuses corrupt data block", False, "replay went through")
+        except Exception as exc:
+            check("ext4 csum journal refuses corrupt data block",
+                  "data block" in str(exc) and "checksum mismatch" in str(exc), str(exc)[:90])
+        check("ext4 corrupt data block refusal leaves image",
+              hashlib.sha256(open(work, "rb").read()).hexdigest() == before)
+
+        # csum_v2 stores only the low 16 bits of the same tag checksum
+        _csum_journal_image(work, v2=True)
+        fs = q.open(work, writable=True).filesystem(replay=True)
+        check("ext4 csum_v2 journal replays", fs.read_text("/world.txt").strip() == "VALID-CSUM-REPL")
     finally:
         if os.path.exists(work):
             os.remove(work)

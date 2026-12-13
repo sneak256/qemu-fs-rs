@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.5.4-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.6.0-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -209,7 +209,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 206 passed, 0 failed
+python3 tests/test_all.py        # 209 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。
@@ -262,3 +262,9 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 ### 0.5.4
 
 - 打包卫生：`_csum_journal_image()` 的临时输入改到系统临时目录并在写盘后删除，不再落进 `tests/images/`；已从 Git 索引移除 `tests/images/_jc_hello.txt`、`_jc_world.txt`，`.gitignore` 加 `/tests/images/_jc_*.txt`。单跑 `t_ext4_journal_valid_csum` 不会再把工作区弄脏，sdist 不再包含这两个文件。无运行时变化。
+
+### 0.6.0
+
+- 日志校验补到 tag 级：按 `jbd2_block_tag_csum_verify()` 复算 `crc32c(seed, seq)` 再叠整个数据块，`csum_v3` 比较 32 位、`csum_v2` 只比较低 16 位。数据块被改但 descriptor 块尾 csum 仍然正确时，现在会报 `journal data block N checksum mismatch in transaction S`，`force=True` 仍可覆盖。
+- 测试：fixture 的 tag csum 改为内核公式（原来是对 tag 字节算的，只够骗过自己的校验器）；新增“只翻数据块一个字节、descriptor 不动 → 拒绝且镜像 sha256 不变”；新增 `csum_v2`（12 字节 tag、低 16 位）回放用例。
+- `_csum_journal_image()` 的临时文件改用 `tempfile.TemporaryDirectory()`，写临时文件失败也不会漏目录。
