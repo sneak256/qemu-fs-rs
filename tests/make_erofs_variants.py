@@ -6,6 +6,9 @@
   zeros behind it, which is how a no-0padding producer lays data out.  A legal
   LZ4 stream ends with a literal run, so a decoder that keeps parsing the tail
   zeros as another token fails with "invalid lz4 match offset".
+* erofs_lz4_0pad_over.img -- the same over-long streams behind a 0padding
+  superblock: a strict decoder must refuse them, so the strict branch gets its
+  own regression coverage.
 * erofs_compact_14bit.img -- big.bin's map header claims 16 KiB logical clusters
   while COMPACTED_2B is still set.  The kernel only accepts 2-byte compact
   indexes with 4 KiB clusters, so this image is invalid and must be refused.
@@ -251,6 +254,24 @@ def main():
     open("tests/images/erofs_lz4_no0pad_over.img", "wb").write(over)
     print("wrote erofs_lz4_no0pad_over.img (nid %d 4 KiB file, nid %d 100-byte file)"
           % (big["nid"], nested["nid"]))
+
+    # 4) same over-long streams with 0padding still enabled: without
+    #    partial_decoding a strict decoder must reject them, which is what the
+    #    kernel's LZ4_decompress_safe() does.
+    pad = bytearray(b)
+    big2 = next(i for i in inodes if i["size"] == 9000)
+    nested2 = next(i for i in inodes if i["size"] == 5000)
+    pz = compressed_pblks(pad, big2)[0]
+    pa = compressed_pblks(pad, nested2)[0]
+    struct.pack_into("<I", pad, big2["off"] + 8, 4096)
+    struct.pack_into("<I", pad, nested2["off"] + 8, 100)
+    zt = lz4_zeros(8192)
+    pad[pz * BS : (pz + 1) * BS] = bytes(BS - len(zt)) + zt
+    at = lz4_literals(ord("A"), 200)
+    pad[pa * BS : (pa + 1) * BS] = bytes(BS - len(at)) + at
+    fix_sb_checksum(pad)
+    open("tests/images/erofs_lz4_0pad_over.img", "wb").write(pad)
+    print("wrote erofs_lz4_0pad_over.img (0padding, over-long match + literal)")
 
 
 if __name__ == "__main__":

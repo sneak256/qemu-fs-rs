@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.8.2-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.8.3-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -282,6 +282,11 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.8.3
+
+- 只加测试与 fixture，不改解码逻辑：新增 `erofs_lz4_0pad_over.img`（0padding 超级块、同一个解出 8192 字节的零流和 200 个 literal），断言严格分支对超界 match 返回 `match exceeds output`、对超界 literal 返回 `literals out of bounds`。此前 0.8.2 的 0padding fixture 都是精确流，把 `strict_end` 误置为 `false` 也不会失败，这条缺口由本用例补上。
+- 无运行时变化；`erofs_lz4_no0pad_over.img` 继续覆盖宽松分支的截断行为。
 
 ### 0.8.2
 

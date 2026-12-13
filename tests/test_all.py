@@ -1702,6 +1702,27 @@ def t_erofs_lz4_no0pad_over():
     check("erofs no0pad overlong literal", nested == b"A" * 100, nested[:16])
 
 
+def t_erofs_lz4_0pad_over():
+    """Zero-padded images keep the strict decoder: over-long tokens are refused."""
+    print("erofs compressed 0padding overlong pclusters")
+    img = os.path.join(IMG, "erofs_lz4_0pad_over.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs 0padding overlong (no erofs_lz4_0pad_over.img)")
+        return
+    fs = q.open(img).filesystem()
+    check("erofs 0pad overlong list",
+          [e.name for e in fs.list("/")] ==
+          ["big.bin", "dir", "empty", "hello.txt", "link", "many"],
+          [e.name for e in fs.list("/")])
+    for path, want in (("/big.bin", "match exceeds output"),
+                       ("/dir/nested.txt", "literals out of bounds")):
+        try:
+            fs.read_file(path)
+            check("erofs 0pad overlong %s refused" % path, False, "read went through")
+        except Exception as exc:
+            check("erofs 0pad overlong %s refused" % path, want in str(exc), str(exc)[:110])
+
+
 def t_erofs_compact_14bit():
     """COMPACTED_2B is only valid with 4 KiB clusters; other sizes are refused."""
     print("erofs compact index cluster size")
@@ -2021,6 +2042,7 @@ def main():
     t_erofs_compressed_full()
     t_erofs_lz4_no0pad()
     t_erofs_lz4_no0pad_over()
+    t_erofs_lz4_0pad_over()
     t_erofs_compact_14bit()
     t_erofs_extended()
     t_erofs_hardening()
