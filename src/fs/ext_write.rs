@@ -1536,6 +1536,12 @@ impl Ext {
             self.finish_recovery(&sb, sequence)?;
             return Ok(0);
         }
+        let csum_type = jsb[0x50];
+        if csum_type != 0 && csum_type != 1 {
+            return Err(Error::new(format!(
+                "ext: unsupported journal checksum type {csum_type} (only 1 = crc32c)"
+            )));
+        }
         let feature_incompat = be32(jsb, 0x28);
         let csum_v2 = feature_incompat & 0x8 != 0;
         let csum_v3 = feature_incompat & 0x10 != 0;
@@ -1719,11 +1725,18 @@ impl Ext {
         if csum_type == 0 {
             return Ok(());
         }
+        if csum_type != 1 {
+            return Err(Error::new(format!(
+                "ext: unsupported journal checksum type {csum_type} (only 1 = crc32c)"
+            )));
+        }
         // jbd2_superblock_csum(): crc32c(~0) over journal_superblock_t (1024 B)
         let n = jsb.len().min(1024);
         let mut probe = jsb[..n].to_vec();
         let want = be32(jsb, 0xfc);
-        probe[n - 4..].fill(0);
+        // s_checksum lives at 0xfc..0x100 of journal_superblock_t, not at the
+        // end of the 1024-byte block (finish_recovery() already got this right)
+        probe[0xfc..0x100].fill(0);
         let got = crc32c(!0u32, &probe);
         if got != want {
             return Err(Error::new(format!(
@@ -1834,7 +1847,7 @@ impl Ext {
                 jsb[0x18..0x1c].copy_from_slice(&next_sequence.to_be_bytes());
                 jsb[0x1c..0x20].copy_from_slice(&0u32.to_be_bytes());
                 jsb[0x20..0x24].copy_from_slice(&0u32.to_be_bytes());
-                if jsb[0x50] != 0 {
+                if jsb[0x50] == 1 {
                     // jbd2_superblock_csum(): crc32c(~0) over the whole
                     // journal_superblock_t with s_checksum zeroed
                     jsb[0xfc..0x100].fill(0);

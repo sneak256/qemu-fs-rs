@@ -1001,37 +1001,137 @@ def t_fat_lfn_long():
 
 
 def t_ext4_journal_csum_gate():
-    """A corrupt journal checksum must block replay unless force=True."""
-    print("ext4 journal checksum gate")
-    if not (_which("mkfs.ext4") and _which("debugfs")):
-        print("  SKIP journal csum gate (no e2fsprogs)")
+    """Unknown checksum types are refused instead of being treated as crc32c."""
+    print("ext4 journal checksum type")
+    if not _which("mkfs.ext4"):
+        print("  SKIP journal csum type (no mkfs.ext4)")
         return
-    work = os.path.join(IMG, "_ext4_jcsum.img")
+    work = os.path.join(IMG, "_ext4_jcsum_type.img")
     try:
         if not _mkfs_ext4(work, 16 << 20, ["-b", "1024", "-O", "^metadata_csum,^uninit_bg,^64bit"]):
-            print("  SKIP journal csum gate (mkfs failed)")
+            print("  SKIP journal csum type (mkfs failed)")
             return
         jsb = _ext4_block_numbers(work, "<8>")[0]
         img = bytearray(open(work, "rb").read())
-        struct.pack_into("<H", img, 1024 + 0x3A, 0)          # not clean
-        incompat = struct.unpack_from("<I", img, 1024 + 0x60)[0] | 4
-        struct.pack_into("<I", img, 1024 + 0x60, incompat)   # needs recovery
-        off = jsb * 1024
-        img[off + 0x50] = 3                                  # csum_v3
-        struct.pack_into(">I", img, off + 0xfc, 0xDEADBEEF)  # wrong csum
+        struct.pack_into("<H", img, 1024 + 0x3A, 0)
+        struct.pack_into("<I", img, 1024 + 0x60, struct.unpack_from("<I", img, 1024 + 0x60)[0] | 4)
+        img[jsb * 1024 + 0x50] = 3
         open(work, "wb").write(img)
         try:
             q.open(work, writable=True).filesystem(replay=True)
-            check("ext4 corrupt journal refused", False, "replay went through")
+            check("ext4 unknown journal csum refused", False, "replay went through")
         except Exception as exc:
-            check("ext4 corrupt journal refused", "checksum mismatch" in str(exc), str(exc)[:80])
-        fs = q.open(work, writable=True).filesystem(replay=True, force=True)
-        check("ext4 force replays corrupt journal", fs.writable())
-        rc, out = _run(["e2fsck", "-fn", work])
-        check("ext4 forced replay fsck clean", rc == 0, out[-160:])
+            check("ext4 unknown journal csum refused",
+                  "unsupported journal checksum type" in str(exc), str(exc)[:80])
     finally:
         if os.path.exists(work):
             os.remove(work)
+
+
+
+def _crc32c(data, crc=0xFFFFFFFF):
+    """Castagnoli crc32c, bitwise, same convention as src/fs/ext_write.rs."""
+    poly = 0x82F63B78
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (poly if crc & 1 else 0)
+    return crc & 0xFFFFFFFF
+
+
+def _csum_journal_image(work):
+    """Build an ext4 journal with csum_v3 that replays VALID-CSUM-REPL into /world.txt."""
+    if not (_which("mkfs.ext4") and _which("debugfs")):
+        return None
+    if os.path.exists(work):
+        os.remove(work)
+    if not _mkfs_ext4(work, 16 << 20, ["-b", "1024", "-O", "metadata_csum,^64bit,^uninit_bg"]):
+        return None
+    src_hello = os.path.join(IMG, "_jc_hello.txt")
+    src_world = os.path.join(IMG, "_jc_world.txt")
+    open(src_hello, "w").write("hello original\n")
+    open(src_world, "w").write("VALID-CSUM-REPL\n")
+    _run(["debugfs", "-w", "-R", f"write {src_hello} /hello.txt", work])
+    _run(["debugfs", "-w", "-R", f"write {src_world} /world.txt", work])
+    world_blk = _ext4_block_numbers(work, "/world.txt")[0]
+    hello_blk = _ext4_block_numbers(work, "/hello.txt")[0]
+    jstart = _ext4_block_numbers(work, "<8>")[0]
+    maxlen = len(_ext4_block_numbers(work, "<8>"))
+    bs = 1024
+    img = bytearray(open(work, "rb").read())
+    BIG = 0xC03B3998
+    uuid = bytes(img[1024 + 0x68:1024 + 0x78])
+
+    def put(i, data):
+        off = (jstart + i) * bs
+        img[off:off + bs] = data
+
+    jsb = bytearray(bs)
+    struct.pack_into(">III", jsb, 0, BIG, 4, 0)
+    struct.pack_into(">IIIII", jsb, 0x0C, bs, maxlen, 1, 1, 1)
+    jsb[0x30:0x40] = uuid
+    struct.pack_into(">I", jsb, 0x28, 0x10)
+    jsb[0x50] = 1
+    jsb[0xfc:0x100] = b"\0" * 4
+    struct.pack_into(">I", jsb, 0xfc, _crc32c(bytes(jsb)))
+    put(0, jsb)
+
+    seed = _crc32c(uuid)
+    desc = bytearray(bs)
+    struct.pack_into(">III", desc, 0, BIG, 1, 1)
+    struct.pack_into(">IIII", desc, 12, hello_blk, 2, 0, 0)
+    struct.pack_into(">IIII", desc, 28, world_blk, 2, 0, 0)
+    tmp = bytearray(desc)
+    tmp[bs - 4:bs] = b"\0" * 4
+    struct.pack_into(">I", desc, bs - 4, _crc32c(bytes(tmp), seed))
+    put(1, desc)
+
+    d = bytearray(bs)
+    payload = b"VALID-CSUM-REPL\n"
+    d[:len(payload)] = payload
+    put(2, d)
+
+    commit = bytearray(bs)
+    struct.pack_into(">III", commit, 0, BIG, 2, 1)
+    commit[12:20] = b"\0" * 8
+    struct.pack_into(">I", commit, 16, _crc32c(bytes(commit), seed))
+    put(3, commit)
+
+    struct.pack_into("<H", img, 1024 + 0x3A, 0)
+    struct.pack_into("<I", img, 1024 + 0x60, struct.unpack_from("<I", img, 1024 + 0x60)[0] | 4)
+    open(work, "wb").write(img)
+    return hello_blk, world_blk
+
+
+def t_ext4_journal_valid_csum():
+    """A log with a correct csum_v3 must replay; a flipped descriptor byte must be refused."""
+    print("ext4 journal valid csum")
+    work = os.path.join(IMG, "_ext4_jcsum_ok.img")
+    try:
+        built = _csum_journal_image(work)
+        if not built:
+            print("  SKIP journal valid csum (no e2fsprogs)")
+            return
+        fs = q.open(work, writable=True).filesystem(replay=True)
+        check("ext4 csum journal replays", fs.writable())
+        check("ext4 csum journal data landed", fs.read_text("/world.txt").strip() == "VALID-CSUM-REPL")
+        check("ext4 csum journal untouched file intact", fs.read_text("/hello.txt").strip() == "hello original")
+        _csum_journal_image(work)
+        img = bytearray(open(work, "rb").read())
+        jstart = _ext4_block_numbers(work, "<8>")[0]
+        img[(jstart + 1) * 1024 + 60] ^= 0xFF
+        open(work, "wb").write(img)
+        try:
+            q.open(work, writable=True).filesystem(replay=True)
+            check("ext4 csum journal refuses corruption", False, "replay went through")
+        except Exception as exc:
+            check("ext4 csum journal refuses corruption", "checksum mismatch" in str(exc), str(exc)[:80])
+        fs = q.open(work, writable=True).filesystem(replay=True, force=True)
+        check("ext4 csum journal force replays", fs.writable())
+    finally:
+        for f in (work, os.path.join(IMG, "_jc_hello.txt"), os.path.join(IMG, "_jc_world.txt")):
+            if os.path.exists(f):
+                os.remove(f)
 
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
@@ -1064,6 +1164,7 @@ def main():
     t_write_ext4_dirs()
     t_write_ext4_htree()
     t_ext4_journal_replay()
+    t_ext4_journal_valid_csum()
     t_ext4_journal_csum_gate()
     t_extract_traversal()
     t_write_ext4_fragmented()

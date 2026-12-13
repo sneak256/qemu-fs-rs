@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.5.0-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.5.1-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -209,7 +209,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 198 passed, 0 failed
+python3 tests/test_all.py        # 201 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。
@@ -242,3 +242,9 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - `src/fs/*`、`src/io.rs`、`src/partition.rs`、`src/py.rs`、`src/bin/*` 为本项目原创，按 GPL-2.0-or-later 授权。
 - ext4 块组位图初始化是按磁盘格式独立实现的（对照内核 `ext4_init_block_bitmap()` 的语义），不是内核代码的逐行移植。
 - LGPL 部分的对应源码即本仓库。
+
+### 0.5.1
+
+- 修 `verify_journal_checksums()` 里 jbd2 超级块校验和清零位置：`s_checksum` 在 `0xFC..0x100`，之前误清零 1020..1024，导致合法 `csum_v3` 日志被全部判死（只能 `force` 回放）。
+- 日志校验和类型只接受 0（无）与 1（crc32c）；其他类型在 `replay_journal()` 写盘前直接拒绝，不再被当作 crc32c 静默接受；`finish_recovery()` 也只对类型 1 重写校验和。
+- 新增 `t_ext4_journal_valid_csum`：用真实 `csum_v3` 日志（超级块/descriptor/commit 校验和齐全）验证 `replay=True` 成功且数据落地；篡改 descriptor 一个字节后默认拒绝、`force=True` 可通过。
