@@ -1654,6 +1654,52 @@ def t_erofs_compressed_full():
     check("erofs full nested", nested == b"abcdef" * 9000)
 
 
+def t_erofs_lz4_no0pad():
+    """Pclusters without LZ4_0PADDING may end in a literal run, not padding."""
+    print("erofs compressed no-0padding")
+    img = os.path.join(IMG, "erofs_lz4_no0pad.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs no-0padding (no erofs_lz4_no0pad.img)")
+        return
+    fs = q.open(img).filesystem()
+    check("erofs no0pad list",
+          [e.name for e in fs.list("/")] ==
+          ["big.bin", "dir", "empty", "hello.txt", "link", "many"],
+          [e.name for e in fs.list("/")])
+    check("erofs no0pad stat", fs.stat("/big.bin").size == 9000,
+          fs.stat("/big.bin").size)
+    check("erofs no0pad hello", fs.read_file("/hello.txt") == b"hello erofs\n")
+    big = fs.read_file("/big.bin")
+    check("erofs no0pad big size", len(big) == 9000, len(big))
+    check("erofs no0pad big content",
+          hashlib.sha256(big).hexdigest() ==
+          "b5cf211eec2660ba27f391994aafead03efa8eda1fc8341c04332e3e33cc98e1",
+          hashlib.sha256(big).hexdigest())
+    nested = fs.read_file("/dir/nested.txt")
+    check("erofs no0pad nested", nested == b"n" * 5000 and len(nested) == 5000, len(nested))
+    check("erofs no0pad many", len(fs.list("/many")) == 400, len(fs.list("/many")))
+
+
+def t_erofs_compact_14bit():
+    """COMPACTED_2B is only valid with 4 KiB clusters; other sizes are refused."""
+    print("erofs compact index cluster size")
+    img = os.path.join(IMG, "erofs_compact_14bit.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs compact 14-bit (no erofs_compact_14bit.img)")
+        return
+    fs = q.open(img).filesystem()
+    for label, fn in (("list", lambda: fs.list("/")),
+                      ("stat", lambda: fs.stat("/big.bin")),
+                      ("read", lambda: fs.read_file("/big.bin"))):
+        try:
+            fn()
+            check("erofs 2-byte-index clusterbits refused (%s)" % label,
+                  False, "call went through")
+        except Exception as exc:
+            check("erofs 2-byte-index clusterbits refused (%s)" % label,
+                  "2-byte compact indexes" in str(exc), str(exc)[:110])
+
+
 def t_erofs_extended():
     """64-byte extended inodes carry a real mtime; compact ones inherit build_time."""
     print("erofs extended inode")
@@ -1951,6 +1997,8 @@ def main():
     t_erofs_chunk()
     t_erofs_compressed()
     t_erofs_compressed_full()
+    t_erofs_lz4_no0pad()
+    t_erofs_compact_14bit()
     t_erofs_extended()
     t_erofs_hardening()
     t_erofs_chunk_paths()

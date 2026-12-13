@@ -296,6 +296,14 @@ impl Erofs {
                     "erofs: nid {nid} compact index uses {z_clusterbits}-bit clusters"
                 )));
             }
+            // unpack_compacted_index() only accepts 2-byte packs with 4 KiB
+            // clusters; anything else would be parsed as the wrong layout.
+            if z_compact && z_clusterbits != 12 && z_advise & Z_ADVISE_COMPACTED_2B != 0 {
+                return Err(Error::new(format!(
+                    "erofs: nid {nid} uses 2-byte compact indexes with {z_clusterbits}-bit \
+                     clusters; only 4 KiB clusters are supported"
+                )));
+            }
             if z_clusterbits > 16 {
                 return Err(Error::new(format!(
                     "erofs: nid {nid} uses unsupported {z_clusterbits}-bit clusters"
@@ -420,15 +428,20 @@ impl Erofs {
     /// Position of a compact-index entry.  Mirrors
     /// `compacted_load_cluster_from_disk()`: an initial 4-byte region, then
     /// 2-byte entries (with COMPACTED_2B), then 4-byte entries.
-    fn z_compact_pos(&self, ino: &Inode, lcn: u64, total: u64) -> Result<(u64, u32)> {
+    fn z_compact_pos(
+        &self,
+        ino: &Inode,
+        lcn: u64,
+        totalidx: u64,
+    ) -> Result<(u64, u32)> {
         let ebase = ino.z_index_off;
         let mut c4 = (32 - (ebase % 32) as u32) / 4;
         if c4 == 8 {
             c4 = 0;
         }
         let c4 = c4 as u64;
-        let c2 = if ino.z_advise & Z_ADVISE_COMPACTED_2B != 0 && c4 < total {
-            ((total - c4) / 16) * 16
+        let c2 = if ino.z_advise & Z_ADVISE_COMPACTED_2B != 0 && c4 < totalidx {
+            ((totalidx - c4) / 16) * 16
         } else {
             0
         };
@@ -497,7 +510,7 @@ impl Erofs {
         Ok((lo, typ))
     }
 
-    fn z_entry(&self, ino: &Inode, lcn: u64, total: u64) -> Result<ZEntry> {
+    fn z_entry(&self, ino: &Inode, lcn: u64, total: u64, totalidx: u64) -> Result<ZEntry> {
         if lcn >= total {
             return Err(Error::new(format!(
                 "erofs: nid {} logical cluster {lcn} is out of range",
@@ -554,7 +567,7 @@ impl Erofs {
             });
         }
 
-        let (pos, shift) = self.z_compact_pos(ino, lcn, total)?;
+        let (pos, shift) = self.z_compact_pos(ino, lcn, totalidx)?;
         let pack_size = if shift == 1 { 32u64 } else { 8u64 };
         let vcnt = if shift == 1 { 16u32 } else { 2u32 };
         if shift == 1 && ino.z_clusterbits != 12 {
@@ -624,7 +637,11 @@ impl Erofs {
         })
     }
 
-    fn z_lz4_decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
+    /// LZ4 block decoder.  `strict_end` mirrors the kernel's choice between
+    /// `LZ4_decompress_safe()` (zero padding, stream ends exactly) and
+    /// `LZ4_decompress_safe_partial()` (no zero padding, a legacy pcluster may
+    /// carry extra data behind the stream).
+    fn z_lz4_decompress(src: &[u8], dst: &mut [u8], strict_end: bool) -> Result<()> {
         if src.is_empty() {
             return Err(Error::new("erofs: empty lz4 pcluster".to_string()));
         }
@@ -657,6 +674,18 @@ impl Erofs {
             dst[op..op + lit].copy_from_slice(&src[ip..ip + lit]);
             ip += lit;
             op += lit;
+            if op == dst.len() {
+                // The extent is complete.  Without zero padding the pcluster
+                // may hold leftover bytes; parsing them as another token would
+                // read a zero offset and fail on a legal stream that ends with
+                // a literal run.
+                if strict_end && ip < src.len() {
+                    return Err(Error::new(
+                        "erofs: lz4 stream continues past the decoded extent".to_string(),
+                    ));
+                }
+                break;
+            }
             if ip == src.len() {
                 break;
             }
@@ -695,8 +724,11 @@ impl Erofs {
                 op += 1;
             }
             if op == dst.len() {
-                // The rest belongs to zero padding; safe-partial decoding
-                // stops as soon as the requested output is complete.
+                if strict_end && ip < src.len() {
+                    return Err(Error::new(
+                        "erofs: lz4 stream continues past the decoded extent".to_string(),
+                    ));
+                }
                 break;
             }
         }
@@ -715,6 +747,8 @@ impl Erofs {
         let bs = self.block();
         let cluster_size = 1u64 << ino.z_clusterbits;
         let total = ino.size.div_ceil(cluster_size);
+        // erofs_iblks(): compact index packing counts blocks, not clusters.
+        let totalidx = ino.size.div_ceil(bs);
         if total > usize::MAX as u64 {
             return Err(Error::new(format!(
                 "erofs: nid {} has too many logical clusters",
@@ -724,7 +758,11 @@ impl Erofs {
         // Walk and validate every pcluster before allocating the output, so a
         // malformed compressed inode cannot force a huge allocation first.
         let mut extents: Vec<ZExtent> = Vec::new();
-        extents.try_reserve_exact(total as usize).map_err(|_| {
+        // Only reserve a bounded amount up front: a malformed i_size must not
+        // translate into a huge allocation before any index entry is checked.
+        extents
+            .try_reserve_exact((total as usize).min(4096))
+            .map_err(|_| {
             Error::new(format!(
                 "erofs: cannot allocate {} pcluster entries for nid {}",
                 total, ino.nid
@@ -734,7 +772,7 @@ impl Erofs {
         let mut seen_head = false;
         let mut covered = 0u64;
         while lcn < total {
-            let ent = self.z_entry(ino, lcn, total)?;
+            let ent = self.z_entry(ino, lcn, total, totalidx)?;
             if ent.typ == Z_LCLUSTER_TYPE_NONHEAD {
                 lcn += 1;
                 continue;
@@ -745,7 +783,7 @@ impl Erofs {
             let mut next = lcn + 1;
             let mut next_head = None;
             while next < total {
-                let e = self.z_entry(ino, next, total)?;
+                let e = self.z_entry(ino, next, total, totalidx)?;
                 if e.typ != Z_LCLUSTER_TYPE_NONHEAD {
                     next_head = Some(e);
                     break;
@@ -854,7 +892,7 @@ impl Erofs {
                 } else {
                     &src[..]
                 };
-                Self::z_lz4_decompress(src, dst)?;
+                Self::z_lz4_decompress(src, dst, self.zero_padding)?;
             }
         }
         Ok(out)

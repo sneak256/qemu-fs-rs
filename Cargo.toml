@@ -1,6 +1,6 @@
 [package]
 name = "qemu-fs"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Pure-Rust readers for QEMU block-layer disk image formats (qcow2, vmdk, vdi, vhd, qed, ...) with Python bindings"
 license = "GPL-2.0-or-later"

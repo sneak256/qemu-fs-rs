@@ -8,7 +8,7 @@
 
 - **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链（`allow_backing=True` 显式开启）、快照元数据)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
 - **分区表**：MBR（含扩展分区链）、GPT（含类型名、分区名、GUID）
-- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）、EROFS（flat/inline/chunk-based，compact/extended inode，LZ4 压缩 full/compact 索引与 0padding，符号链接；LZMA/tail-packing/多设备镜像明确拒绝）
+- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）、EROFS（flat/inline/chunk-based，compact/extended inode，LZ4 压缩 full/compact 索引、0padding 与无 0padding 镜像，符号链接；LZMA/tail-packing/多设备镜像明确拒绝）
 - **文件系统写**：FAT、ext4、NTFS 都能建文件、建目录、覆盖写、删除（NTFS 删除除外），可整目录 `import_tree` / `extract`，不需要 root、不需要 FUSE
 - **自动探测**：与 QEMU `bdrv_probe` 相同的魔术字识别
 - **Python 原生 API**：`open / probe / read / partitions / filesystem / ls / cat / walk`
@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.8.0-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.8.1-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -282,6 +282,14 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.8.1
+
+- 修 LZ4 解码在无 `LZ4_0PADDING` 镜像上的误判：这类镜像的压缩流左对齐、块尾留零，合法流若以 literal 结尾，尾部零会被当成下一个 token 并报 `invalid lz4 match offset`。现在解码器在输出 extent 填满时立即结束（对应内核的 `LZ4_decompress_safe_partial()`）；带 0padding 的镜像仍按 `LZ4_decompress_safe()` 处理，输出已满但流仍在继续时报错。
+- compact 索引的 2B 拆分改用 `erofs_iblks()`（按块计数，与内核 `compacted_load_cluster_from_disk()` 一致），逻辑簇计数只用于 lcn 范围检查；`COMPACTED_2B` 与 `z_clusterbits != 12` 的组合在 `read_inode()` 直接拒绝，因为内核 `unpack_compacted_index()` 只接受 4 KiB 簇，之前这类镜像会被当成尾部 4B 区解析并报无关的覆盖错误。
+- 压缩 inode 的 extent 列表不再按 `i_size` 预留全量容量（上限 4096 项，其余按已校验的 pcluster 增长），畸形超大 `i_size` 不会先触发一次大分配。
+- 新增 fixture：`erofs_lz4_no0pad.img`（`feature_incompat=0`，压缩流左移、尾部补零，fsck 提取结果与 `erofs_lz4.img` 逐字节一致）与 `erofs_compact_14bit.img`（2B 索引 + 16 KiB 簇）。全量测试 302 passed / 0 failed，vivo `product.img` 175 个文件仍与 `fsck.erofs` 一致。
+- 已知限制不变：压缩文件的 `read(offset, len)` 仍会解出整个文件，`read_file()` 没有 `max_read_size` 上限；overcommit 下 `try_reserve` 可能成功，内存压力留到真正触碰页面时才暴露。
 
 ### 0.8.0
 
