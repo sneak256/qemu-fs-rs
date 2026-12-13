@@ -1034,6 +1034,36 @@ def t_ext4_journal_csum_gate():
                   "unsupported journal checksum type" in str(exc), str(exc)[:80])
         check("ext4 unknown journal csum force leaves image",
               hashlib.sha256(open(work, "rb").read()).hexdigest() == before)
+
+        # type 0 with the csum_v3 feature still set must not skip verification
+        _csum_journal_image(work)
+        img = bytearray(open(work, "rb").read())
+        jsb = _ext4_block_numbers(work, "<8>")[0]
+        img[jsb * 1024 + 0x50] = 0
+        img[(jsb + 1) * 1024 + 1020] ^= 0xFF
+        open(work, "wb").write(img)
+        before = hashlib.sha256(open(work, "rb").read()).hexdigest()
+        try:
+            q.open(work, writable=True).filesystem(replay=True)
+            check("ext4 type 0 with csum feature refused", False, "replay went through")
+        except Exception as exc:
+            check("ext4 type 0 with csum feature refused",
+                  "type 0 but csum feature set" in str(exc), str(exc)[:80])
+        check("ext4 type 0 refusal leaves image",
+              hashlib.sha256(open(work, "rb").read()).hexdigest() == before)
+
+        # type 1 without any csum feature is just as inconsistent
+        _csum_journal_image(work)
+        img = bytearray(open(work, "rb").read())
+        jsb = _ext4_block_numbers(work, "<8>")[0]
+        struct.pack_into(">I", img, jsb * 1024 + 0x28, 0)
+        open(work, "wb").write(img)
+        try:
+            q.open(work, writable=True).filesystem(replay=True)
+            check("ext4 type 1 without csum feature refused", False, "replay went through")
+        except Exception as exc:
+            check("ext4 type 1 without csum feature refused",
+                  "type 1 but no csum feature" in str(exc), str(exc)[:80])
     finally:
         if os.path.exists(work):
             os.remove(work)

@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.5.2-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.5.3-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -209,7 +209,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 203 passed, 0 failed
+python3 tests/test_all.py        # 206 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。
@@ -253,3 +253,8 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 
 - `replay_journal()` 的 `csum_type` 检查移到 `start == 0` 早返回之前：`force=True` 遇到未知类型（如 3）时直接报错，不再进 `finish_recovery()` 改镜像。
 - 重写 `t_ext4_journal_valid_csum` 的 fixture：单个 tag 指向 `/world.txt`、`flags = SAME_UUID|LAST_TAG`，数据在块 2、commit 在块 3；`/world.txt` 初始为 15 个 `X`，回放后必须是 `VALID-CSUM-REPL`（0.5.1 的用例没设 LAST_TAG，回放块数为 0，断言的是文件初始值，属假阳性）。校验和类型门禁补 `force=True` + `start=0` 断言：必须报 unsupported，且镜像 sha256 不变。
+
+### 0.5.3
+
+- 新增 `journal_csum_mode()`：`s_checksum_type` 与 `feature_incompat` 的 csum_v2/csum_v3 位必须一致，否则拒绝——`type 0` 但 feature 带 csum（原来会直接 `return Ok()` 跳过全部块级校验）、`type 1` 但两个 feature 位都没置、v2 与 v3 同时置位，三种组合都报错。`verify_journal_checksums()` 与 `replay_journal()`（含 `start == 0` 早返回与 `force=True` 路径）共用这套判定。
+- `t_ext4_journal_csum_gate` 补两条：`type 0 + csum_v3 + 坏 descriptor csum` 默认拒绝且镜像 sha256 不变；`type 1 + feature 清空` 同样拒绝。

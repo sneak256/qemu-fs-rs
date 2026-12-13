@@ -1531,20 +1531,14 @@ impl Ext {
         let first = be32(jsb, 0x14) as usize;
         let sequence = be32(jsb, 0x18);
         let start = be32(jsb, 0x1c) as usize;
-        let csum_type = jsb[0x50];
-        if csum_type != 0 && csum_type != 1 {
-            return Err(Error::new(format!(
-                "ext: unsupported journal checksum type {csum_type} (only 1 = crc32c)"
-            )));
-        }
+        let csum_mode = Self::journal_csum_mode(jsb)?;
         if start == 0 || start >= maxlen || first >= maxlen {
             // nothing logged; just mark the volume clean
             self.finish_recovery(&sb, sequence)?;
             return Ok(0);
         }
+        let (csum_v2, csum_v3) = csum_mode.unwrap_or((false, false));
         let feature_incompat = be32(jsb, 0x28);
-        let csum_v2 = feature_incompat & 0x8 != 0;
-        let csum_v3 = feature_incompat & 0x10 != 0;
         let has_64bit = feature_incompat & 0x2 != 0;
         // journal_tag_bytes(): 16 for csum v3, else the 12-byte tag struct
         // minus the 4-byte high block number when 64bit is off
@@ -1704,6 +1698,39 @@ impl Ext {
     /// handling) so a data block that happens to look like a commit header is
     /// skipped as data, not mistaken for one. A failure means a corrupt log;
     /// only `force` may override it.
+    /// jbd2 derives csum_v2/csum_v3 from the incompat feature bits, not from
+    /// s_checksum_type; a header where the two disagree is not a log we can
+    /// verify, so refuse it instead of silently skipping the checks.
+    fn journal_csum_mode(jsb: &[u8]) -> Result<Option<(bool, bool)>> {
+        let feature_incompat = be32(jsb, 0x28);
+        let csum_v2 = feature_incompat & 0x8 != 0;
+        let csum_v3 = feature_incompat & 0x10 != 0;
+        if csum_v2 && csum_v3 {
+            return Err(Error::new("ext: journal has both csum_v2 and csum_v3"));
+        }
+        match jsb[0x50] {
+            0 => {
+                if csum_v2 || csum_v3 {
+                    return Err(Error::new(
+                        "ext: journal checksum type 0 but csum feature set",
+                    ));
+                }
+                Ok(None)
+            }
+            1 => {
+                if !csum_v2 && !csum_v3 {
+                    return Err(Error::new(
+                        "ext: journal checksum type 1 but no csum feature",
+                    ));
+                }
+                Ok(Some((csum_v2, csum_v3)))
+            }
+            t => Err(Error::new(format!(
+                "ext: unsupported journal checksum type {t} (only 1 = crc32c)"
+            ))),
+        }
+    }
+
     pub(crate) fn verify_journal_checksums(&self) -> Result<()> {
         let sb = self.read_sb()?;
         let ino = rd_le32(&sb, 0xe0);
@@ -1721,14 +1748,8 @@ impl Ext {
         if be32(jsb, 0) != JBD2_MAGIC || be32(jsb, 4) != JBD2_SB_V2 {
             return Err(Error::new("ext: bad journal superblock"));
         }
-        let csum_type = jsb[0x50];
-        if csum_type == 0 {
+        if Self::journal_csum_mode(jsb)?.is_none() {
             return Ok(());
-        }
-        if csum_type != 1 {
-            return Err(Error::new(format!(
-                "ext: unsupported journal checksum type {csum_type} (only 1 = crc32c)"
-            )));
         }
         // jbd2_superblock_csum(): crc32c(~0) over journal_superblock_t (1024 B)
         let n = jsb.len().min(1024);
