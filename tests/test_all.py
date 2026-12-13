@@ -1723,6 +1723,29 @@ def t_erofs_lz4_0pad_over():
             check("erofs 0pad overlong %s refused" % path, want in str(exc), str(exc)[:110])
 
 
+def t_writable_guard():
+    """A writable open must fail loudly for formats without a write path."""
+    print("writable open guard")
+    img = os.path.join(IMG, "qcow2_ext4.img")
+    if not os.path.exists(img):
+        print("  SKIP writable guard (no qcow2_ext4.img)")
+        return
+    fs = q.open(img).filesystem()
+    check("qcow2 ext read-only open", fs.writable() is False, fs.writable())
+    check("qcow2 ext list", [e.name for e in fs.list("/")] == ["lost+found", "small.txt"],
+          [e.name for e in fs.list("/")])
+    raw = q.open(os.path.join(IMG, "ext4_inline.img")).filesystem()
+    check("qcow2 ext content", fs.read_file("/small.txt") == raw.read_file("/small.txt"))
+    try:
+        q.open(img, writable=True)
+        check("qcow2 writable refused", False, "open went through")
+    except Exception as exc:
+        check("qcow2 writable refused",
+              "writable open is not supported" in str(exc), str(exc)[:110])
+    check("raw writable still allowed",
+          q.open(os.path.join(IMG, "ext4_inline.img"), writable=True).filesystem().writable() is True)
+
+
 def t_erofs_compact_14bit():
     """COMPACTED_2B is only valid with 4 KiB clusters; other sizes are refused."""
     print("erofs compact index cluster size")
@@ -2038,6 +2061,7 @@ def main():
     t_ntfs()
     t_erofs()
     t_erofs_chunk()
+    t_writable_guard()
     t_erofs_compressed()
     t_erofs_compressed_full()
     t_erofs_lz4_no0pad()

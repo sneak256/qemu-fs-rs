@@ -198,7 +198,15 @@ pub fn open_path_ext_opts(
                 .ok_or_else(|| Error::new("cannot detect image format"))?
         }
     };
-    open_with(file, &fmt, path.parent(), depth, allow_backing)
+    let dev = open_with(file, &fmt, path.parent(), depth, allow_backing)?;
+    // A writable open must not degrade into a silently read-only image: the
+    // format layer only implements block writes for raw images.
+    if writable && !dev.writable() {
+        return Err(Error::new(format!(
+            "{fmt}: writable open is not supported; only raw images can be written in place"
+        )));
+    }
+    Ok(dev)
 }
 
 /// Open an already-open device with an explicit format.

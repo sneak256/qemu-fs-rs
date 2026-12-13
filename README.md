@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.8.3-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.8.4-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -282,6 +282,12 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.8.4
+
+- 修 `qemu_fs.open(path, writable=True)` 在非 raw 镜像上静默降级：qcow2/vmdk/vdi 等格式层只实现读路径，返回的设备 `writable()` 恒为 false，于是 `filesystem()` 拿到一个只读盘，写操作报 `ext: image is read-only`，与文档“写打开失败会直接报错”的约定相反。现在 `open_ext_opts()` 在格式化之后检查 `writable && !dev.writable()`，直接报 `qcow2: writable open is not supported; only raw images can be written in place`；镜像仍可只读打开。
+- 新增 `tests/images/qcow2_ext4.img`（`tests/make_qcow2.py` 生成的最小 QCOW2 v2：64 KiB 簇、只落 3 个非零数据簇、refcount 表留空），覆盖“qcow2 里套 ext4”的只读读取与写打开拒绝；raw 镜像的 `writable=True` 仍然返回可写盘。
+- 写支持范围不变：只有 raw 镜像能原地写，qcow2/vmdk/vdi 等格式没有簇分配与 L2/refcount 更新路径，本版不实现。
 
 ### 0.8.3
 
