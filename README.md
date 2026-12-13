@@ -8,7 +8,7 @@
 
 - **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链（`allow_backing=True` 显式开启）、快照元数据)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
 - **分区表**：MBR（含扩展分区链）、GPT（含类型名、分区名、GUID）
-- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）、EROFS（flat/inline/chunk-based，compact/extended inode，符号链接；压缩与多设备镜像明确拒绝）
+- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）、EROFS（flat/inline/chunk-based，compact/extended inode，LZ4 压缩 full/compact 索引与 0padding，符号链接；LZMA/tail-packing/多设备镜像明确拒绝）
 - **文件系统写**：FAT、ext4、NTFS 都能建文件、建目录、覆盖写、删除（NTFS 删除除外），可整目录 `import_tree` / `extract`，不需要 root、不需要 FUSE
 - **自动探测**：与 QEMU `bdrv_probe` 相同的魔术字识别
 - **Python 原生 API**：`open / probe / read / partitions / filesystem / ls / cat / walk`
@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.7.3-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.8.0-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -282,6 +282,14 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.8.0
+
+- EROFS now decodes LZ4-compressed files and directories for both `COMPRESSED_FULL` (layout 1) and `COMPRESSED_COMPACT` (layout 3) inodes. Compact indexes support the initial 4-byte region, `COMPACTED_2B` 16-entry bit packs and the trailing 4-byte entries; full layout uses the 8-byte per-lcluster indexes.
+- The LZ4 block decoder is implemented in-crate (no new dependency) and decodes only the requested decompressed extent, so `LZ4_0PADDING` leading zero padding is skipped and trailing bytes cannot be mistaken for another token. Plain (`SHIFTED` / `INTERLACED`) tail pclusters are handled as well.
+- Compressed pclusters are validated (index type, cluster range, block address and image bounds) before the output buffer is allocated; malformed compressed inodes therefore report a format error instead of first trying to materialize `i_size`.
+- Verified against a real vivo OTA: every file in `odm.img` (11 files, including the 1,239,811-byte `precompiled_sepolicy`) and `product.img` (175 files, 397 MB) matches `fsck.erofs` byte for byte. New fixtures cover compact and legacy-full LZ4 images, including a 9,000-byte compressed file whose final PLAIN entry sits exactly at EOF.
+- Still rejected explicitly: LZMA/other algorithms, big pclusters (`COMPR_CFGS`), tail-packing (`INLINE_PCLUSTER`), fragments/dedupe and multi-device images. `read_file()` still materializes the whole file and has no configurable size cap.
 
 ### 0.7.3
 

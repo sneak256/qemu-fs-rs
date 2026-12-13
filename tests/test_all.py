@@ -1616,18 +1616,42 @@ def t_erofs_chunk():
 
 
 def t_erofs_compressed():
-    """A compressed erofs image is refused, not decoded as garbage."""
-    print("erofs compressed")
+    """LZ4-compressed erofs with compact indexes is decoded."""
+    print("erofs compressed compact")
     img = os.path.join(IMG, "erofs_lz4.img")
     if not os.path.exists(img):
         print("  SKIP erofs compressed (no erofs_lz4.img)")
         return
-    try:
-        fs = q.open(img).filesystem()
-        fs.list("/")
-        check("erofs compressed refused", False, "listing went through")
-    except Exception as exc:
-        check("erofs compressed refused", "compressed" in str(exc), str(exc)[:100])
+    fs = q.open(img).filesystem()
+    names = [e.name for e in fs.list("/")]
+    check("erofs compressed list", "big.bin" in names and "many" in names, names)
+    check("erofs compressed small file", fs.read_file("/hello.txt") == b"hello erofs\n")
+    big = fs.read_file("/big.bin")
+    check("erofs compressed 9000-byte file", len(big) == 9000 and big[0] == 0, len(big))
+    nested = fs.read_file("/dir/nested.txt")
+    check("erofs compressed 5000-byte file", len(nested) == 5000 and nested == b"n" * 5000)
+    check("erofs compressed many dir", len(fs.list("/many")) == 400)
+
+
+def t_erofs_compressed_full():
+    """LZ4-compressed erofs with legacy/full indexes is decoded."""
+    print("erofs compressed full")
+    img = os.path.join(IMG, "erofs_lz4_full.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs compressed full (no erofs_lz4_full.img)")
+        return
+    fs = q.open(img).filesystem()
+    check("erofs full list", [e.name for e in fs.list("/")] ==
+          ["hello.txt", "pattern.bin", "sub", "text.txt", "zeros.bin"],
+          [e.name for e in fs.list("/")])
+    pattern = fs.read_file("/pattern.bin")
+    check("erofs full pattern", len(pattern) == 50000 and pattern[:8] == bytes([0, 7, 14, 21, 28, 35, 42, 49]))
+    text = fs.read_file("/text.txt")
+    check("erofs full text", len(text) == 90000 and text.startswith(b"The quick brown fox"))
+    zeros = fs.read_file("/zeros.bin")
+    check("erofs full zeros", zeros == b"\0" * 30000)
+    nested = fs.read_file("/sub/nested.bin")
+    check("erofs full nested", nested == b"abcdef" * 9000)
 
 
 def t_erofs_extended():
@@ -1926,6 +1950,7 @@ def main():
     t_erofs()
     t_erofs_chunk()
     t_erofs_compressed()
+    t_erofs_compressed_full()
     t_erofs_extended()
     t_erofs_hardening()
     t_erofs_chunk_paths()
