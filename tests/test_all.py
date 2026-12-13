@@ -1723,8 +1723,20 @@ def t_erofs_lz4_0pad_over():
             check("erofs 0pad overlong %s refused" % path, want in str(exc), str(exc)[:110])
 
 
+def _qcow2_l2(path):
+    """Return (l2_table_offset, first L2 entry, refcount list)."""
+    b = open(path, "rb").read()
+    cs = 1 << 16
+    l2_off = struct.unpack_from(">Q", b, 65536)[0] & 0x00fffffffffffe00
+    entry = struct.unpack_from(">Q", b, l2_off)[0]
+    rc_off = struct.unpack_from(">Q", b, 48)[0]
+    rc_blk = struct.unpack_from(">Q", b, rc_off)[0] & 0x00fffffffffffe00
+    rc = [struct.unpack_from(">H", b, rc_blk + 2 * i)[0] for i in range(len(b) // cs)]
+    return l2_off, entry, rc
+
+
 def t_writable_guard():
-    """A writable open must fail loudly for formats without a write path."""
+    """Formats without a write path refuse writable opens; qcow2 now writes."""
     print("writable open guard")
     img = os.path.join(IMG, "qcow2_ext4.img")
     if not os.path.exists(img):
@@ -1736,14 +1748,89 @@ def t_writable_guard():
           [e.name for e in fs.list("/")])
     raw = q.open(os.path.join(IMG, "ext4_inline.img")).filesystem()
     check("qcow2 ext content", fs.read_file("/small.txt") == raw.read_file("/small.txt"))
-    try:
-        q.open(img, writable=True)
-        check("qcow2 writable refused", False, "open went through")
-    except Exception as exc:
-        check("qcow2 writable refused",
-              "writable open is not supported" in str(exc), str(exc)[:110])
+    check("qcow2 writable open allowed",
+          q.open(img, writable=True).filesystem().writable() is True)
+    vmdk = os.path.join(IMG, "disk.vmdk")
+    if os.path.exists(vmdk):
+        try:
+            q.open(vmdk, writable=True)
+            check("vmdk writable refused", False, "open went through")
+        except Exception as exc:
+            check("vmdk writable refused",
+                  "writable open is not supported" in str(exc), str(exc)[:110])
     check("raw writable still allowed",
           q.open(os.path.join(IMG, "ext4_inline.img"), writable=True).filesystem().writable() is True)
+
+
+def t_qcow2_write():
+    """Writes through a qcow2 container land in the guest filesystem."""
+    print("qcow2 write path")
+    src = os.path.join(IMG, "qcow2_ext4.img")
+    if not os.path.exists(src):
+        print("  SKIP qcow2 write (no qcow2_ext4.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_qcow2_w_")
+    try:
+        work = os.path.join(td, "disk.qcow2")
+        shutil.copy(src, work)
+        before = os.path.getsize(work)
+        fs = q.open(work, writable=True).filesystem()
+        check("qcow2 write writable", fs.writable() is True, fs.writable())
+        fs.write_text("/new.txt", "hello qcow2\n")
+        fs.mkdir("/d")
+        fs.write_text("/d/n.txt", "nested\n")
+        fs.write_file("/small.txt", b"X" * 3000)
+        fs.write_file("/big.bin", bytes(range(256)) * 200)
+        check("qcow2 write list", [e.name for e in fs.list("/")] ==
+              ["lost+found", "small.txt", "new.txt", "d", "big.bin"],
+              [e.name for e in fs.list("/")])
+        fs2 = q.open(work).filesystem()
+        check("qcow2 reopen read-only", fs2.writable() is False)
+        check("qcow2 new file", fs2.read_file("/new.txt") == b"hello qcow2\n",
+              fs2.read_file("/new.txt"))
+        check("qcow2 new dir file", fs2.read_file("/d/n.txt") == b"nested\n")
+        small = fs2.read_file("/small.txt")
+        check("qcow2 overwrite", small == b"X" * 3000, (len(small), small[:8]))
+        big = fs2.read_file("/big.bin")
+        check("qcow2 big file", big == bytes(range(256)) * 200, len(big))
+        check("qcow2 grew", os.path.getsize(work) > before,
+              (before, os.path.getsize(work)))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_qcow2_cow():
+    """A shared cluster (refcount 2) is copied before it is overwritten."""
+    print("qcow2 copy-on-write")
+    src = os.path.join(IMG, "qcow2_ext4.img")
+    if not os.path.exists(src):
+        print("  SKIP qcow2 COW (no qcow2_ext4.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_qcow2_cow_")
+    try:
+        work = os.path.join(td, "disk.qcow2")
+        shutil.copy(src, work)
+        cs = 1 << 16
+        b = bytearray(open(work, "rb").read())
+        rc_off = struct.unpack_from(">Q", b, 48)[0]
+        rc_blk = struct.unpack_from(">Q", b, rc_off)[0] & 0x00fffffffffffe00
+        struct.pack_into(">H", b, rc_blk + 3 * 2, 2)
+        open(work, "wb").write(b)
+        old = bytes(b[3 * cs:4 * cs])
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/new.txt", "hello cow\n")
+        _, entry, rc = _qcow2_l2(work)
+        host = (entry & 0x00fffffffffffe00) // cs
+        after = open(work, "rb").read()
+        check("qcow2 cow moved cluster", host != 3, host)
+        check("qcow2 cow kept old cluster", after[3 * cs:4 * cs] == old)
+        check("qcow2 cow old refcount", rc[3] == 1, rc[3])
+        check("qcow2 cow new refcount", rc[host] == 1, rc[host])
+        fs2 = q.open(work).filesystem()
+        check("qcow2 cow readable", [e.name for e in fs2.list("/")] ==
+              ["lost+found", "small.txt", "new.txt"], [e.name for e in fs2.list("/")])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
 
 
 def t_erofs_compact_14bit():
@@ -2062,6 +2149,8 @@ def main():
     t_erofs()
     t_erofs_chunk()
     t_writable_guard()
+    t_qcow2_write()
+    t_qcow2_cow()
     t_erofs_compressed()
     t_erofs_compressed_full()
     t_erofs_lz4_no0pad()

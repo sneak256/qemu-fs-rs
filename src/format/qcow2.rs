@@ -56,13 +56,21 @@ pub struct Qcow2 {
     pub compression_type: u8,
     pub data_file: Option<String>,
     pub snapshots: Vec<Snapshot>,
-    l1: Vec<u64>,
+    pub writable: bool,
+    l1: Mutex<Vec<u64>>,
     l1_size: u32,
+    l1_table_offset: u64,
     ext_l2: bool,
     csize_shift: u32,
     csize_mask: u64,
     cluster_offset_mask: u64,
     l2_cache: Mutex<HashMap<u64, Arc<Vec<u8>>>>,
+    refcount_table_offset: u64,
+    refcount_table_clusters: u32,
+    rc_width: u64,
+    rc_entries: u64,
+    rc_cache: Mutex<HashMap<u64, Vec<u8>>>,
+    alloc_hint: Mutex<u64>,
 }
 
 fn rd_be16(b: &[u8], o: usize) -> u16 {
@@ -309,8 +317,40 @@ impl Qcow2 {
 
         // Encryption: we can parse but not decrypt (AES-CBC with key from
         // secret object is out of scope, mirroring "no key supplied").
-        let _ = refcount_table_offset;
-        let _ = refcount_table_clusters;
+        let rc_width = if (3..=6).contains(&refcount_order) {
+            (1u64 << refcount_order) / 8
+        } else {
+            0
+        };
+        let rc_entries = if rc_width == 0 { 0 } else { cluster_size / rc_width };
+        let device_writable = dev.writable();
+        if device_writable {
+            if crypt_method != 0 {
+                return Err(Error::new(
+                    "qcow2: cannot open an encrypted image for writing",
+                ));
+            }
+            if data_file.is_some() {
+                return Err(Error::new(
+                    "qcow2: writing images with an external data file is not supported",
+                ));
+            }
+            if incompatible_features & (1 << 4) != 0 {
+                return Err(Error::new(
+                    "qcow2: writing extended L2 images is not supported",
+                ));
+            }
+            if rc_width == 0 {
+                return Err(Error::new(format!(
+                    "qcow2: refcount_order {refcount_order} is not supported for writing"
+                )));
+            }
+            if backing_file.is_some() && backing.is_none() {
+                return Err(Error::new(
+                    "qcow2: writable opens need the backing file content; pass allow_backing=true",
+                ));
+            }
+        }
 
         Ok(Qcow2 {
             dev,
@@ -330,13 +370,21 @@ impl Qcow2 {
             snapshots,
             backing_missing,
             backing,
-            l1,
+            writable: device_writable,
+            l1: Mutex::new(l1),
             l1_size,
+            l1_table_offset,
             ext_l2: incompatible_features & (1 << 4) != 0,
             csize_shift,
             csize_mask,
             cluster_offset_mask,
             l2_cache: Mutex::new(HashMap::new()),
+            refcount_table_offset,
+            refcount_table_clusters,
+            rc_width,
+            rc_entries,
+            rc_cache: Mutex::new(HashMap::new()),
+            alloc_hint: Mutex::new(0),
         })
     }
 
@@ -349,7 +397,7 @@ impl Qcow2 {
     }
 
     fn l2_table(&self, l1_index: usize) -> Result<Arc<Vec<u8>>> {
-        let e = self.l1[l1_index];
+        let e = self.l1.lock().unwrap()[l1_index];
         let off = e & L1E_OFFSET_MASK;
         if off == 0 {
             return Err(Error::new("qcow2: L1 entry unallocated"));
@@ -407,7 +455,7 @@ impl Qcow2 {
     fn read_cluster(&self, cluster_index: u64, out: &mut [u8]) -> Result<()> {
         let lb = self.l2_bits();
         let l1_index = (cluster_index >> lb) as usize;
-        if l1_index >= self.l1.len() {
+        if l1_index >= self.l1.lock().unwrap().len() {
             return self.read_unallocated(cluster_index, out);
         }
         let slot_mask = (1u64 << lb) - 1;
@@ -451,6 +499,232 @@ impl Qcow2 {
         }
         self.dev.read_at(out, entry & L2E_OFFSET_MASK)
     }
+
+    // ---- write path -------------------------------------------------------
+
+    fn l1_get(&self, i: usize) -> u64 {
+        self.l1.lock().unwrap()[i]
+    }
+
+    fn write_be64_at(&self, off: u64, v: u64) -> Result<()> {
+        self.dev.write_at(&v.to_be_bytes(), off)
+    }
+
+    fn rc_block(&self, idx: u64) -> Result<u64> {
+        let entries = self.refcount_table_clusters as u64 * self.cluster_size / 8;
+        if idx >= entries {
+            return Err(Error::new(
+                "qcow2: refcount table is too small for the image",
+            ));
+        }
+        let raw = read_vec(&*self.dev, self.refcount_table_offset + idx * 8, 8)?;
+        Ok(rd_be64(&raw, 0) & L1E_OFFSET_MASK)
+    }
+
+    fn rc_load(&self, off: u64) -> Result<Vec<u8>> {
+        if let Some(b) = self.rc_cache.lock().unwrap().get(&off) {
+            return Ok(b.clone());
+        }
+        let b = read_vec(&*self.dev, off, self.cluster_size as usize)?;
+        let mut c = self.rc_cache.lock().unwrap();
+        if c.len() > 64 {
+            c.clear();
+        }
+        c.insert(off, b.clone());
+        Ok(b)
+    }
+
+    fn rc_store(&self, off: u64, blk: &[u8]) -> Result<()> {
+        self.write_cluster_at(off, blk)?;
+        let mut c = self.rc_cache.lock().unwrap();
+        if c.len() > 64 {
+            c.clear();
+        }
+        c.insert(off, blk.to_vec());
+        Ok(())
+    }
+
+    fn refcount(&self, cluster: u64) -> Result<u64> {
+        let idx = cluster / self.rc_entries;
+        let off = self.rc_block(idx)?;
+        if off == 0 {
+            return Ok(0);
+        }
+        let blk = self.rc_load(off)?;
+        Ok(rc_get(
+            &blk,
+            (cluster % self.rc_entries) as usize,
+            self.rc_width,
+        ))
+    }
+
+    fn set_refcount(&self, cluster: u64, val: u64, depth: u32) -> Result<()> {
+        if depth > 8 {
+            return Err(Error::new("qcow2: refcount allocation recursed too deep"));
+        }
+        let idx = cluster / self.rc_entries;
+        let mut off = self.rc_block(idx)?;
+        if off == 0 {
+            if val == 0 {
+                return Ok(());
+            }
+            let nb = self.alloc_cluster(depth + 1)?;
+            let mut blk = vec![0u8; self.cluster_size as usize];
+            let inside = nb / self.rc_entries == idx;
+            if inside {
+                rc_put(&mut blk, (nb % self.rc_entries) as usize, self.rc_width, 1);
+            }
+            self.rc_store(nb * self.cluster_size, &blk)?;
+            self.write_be64_at(self.refcount_table_offset + idx * 8, nb * self.cluster_size)?;
+            if !inside {
+                self.set_refcount(nb, 1, depth + 1)?;
+            }
+            off = nb * self.cluster_size;
+        }
+        let mut blk = self.rc_load(off)?;
+        rc_put(
+            &mut blk,
+            (cluster % self.rc_entries) as usize,
+            self.rc_width,
+            val,
+        );
+        self.rc_store(off, &blk)
+    }
+
+    fn alloc_cluster(&self, depth: u32) -> Result<u64> {
+        if depth > 8 {
+            return Err(Error::new("qcow2: cluster allocation recursed too deep"));
+        }
+        let cs = self.cluster_size;
+        let total = self.dev.size() / cs;
+        let hint = *self.alloc_hint.lock().unwrap();
+        let mut found = None;
+        for ci in hint..total {
+            if self.refcount(ci)? == 0 {
+                found = Some(ci);
+                break;
+            }
+        }
+        if found.is_none() {
+            for ci in 0..hint.min(total) {
+                if self.refcount(ci)? == 0 {
+                    found = Some(ci);
+                    break;
+                }
+            }
+        }
+        let ci = match found {
+            Some(ci) => ci,
+            None => {
+                let ci = total;
+                self.dev.ensure_len((ci + 1) * cs)?;
+                ci
+            }
+        };
+        self.set_refcount(ci, 1, depth + 1)?;
+        *self.alloc_hint.lock().unwrap() = ci + 1;
+        Ok(ci)
+    }
+
+    fn write_cluster_at(&self, off: u64, data: &[u8]) -> Result<()> {
+        debug_assert_eq!(data.len() as u64, self.cluster_size);
+        self.dev.ensure_len(off + self.cluster_size)?;
+        self.dev.write_at(data, off)
+    }
+
+    fn l2_entry_of(&self, ci: u64) -> Result<Option<u64>> {
+        let lb = self.l2_bits();
+        let li = (ci >> lb) as usize;
+        if li >= self.l1.lock().unwrap().len() {
+            return Ok(None);
+        }
+        if self.l1_get(li) & L1E_OFFSET_MASK == 0 {
+            return Ok(None);
+        }
+        let table = self.l2_table(li)?;
+        let slot = (ci & ((1u64 << lb) - 1)) as usize;
+        Ok(Some(rd_be64(&table, slot * 8)))
+    }
+
+    fn ensure_l2(&self, li: usize) -> Result<u64> {
+        if li >= self.l1.lock().unwrap().len() {
+            return Err(Error::new(
+                "qcow2: write targets an L1 entry outside the table",
+            ));
+        }
+        let cur = self.l1_get(li);
+        if cur & L1E_OFFSET_MASK != 0 {
+            return Ok(cur & L1E_OFFSET_MASK);
+        }
+        let cluster = self.alloc_cluster(0)?;
+        let off = cluster * self.cluster_size;
+        self.write_cluster_at(off, &vec![0u8; self.cluster_size as usize])?;
+        let entry = off | OFLAG_COPIED;
+        self.write_be64_at(self.l1_table_offset + li as u64 * 8, entry)?;
+        self.l1.lock().unwrap()[li] = entry;
+        Ok(off)
+    }
+
+    fn set_l2_entry(&self, ci: u64, entry: u64) -> Result<()> {
+        let lb = self.l2_bits();
+        let li = (ci >> lb) as usize;
+        let slot = (ci & ((1u64 << lb) - 1)) as usize;
+        let off = self.ensure_l2(li)?;
+        let mut table = (*self.l2_table(li)?).clone();
+        table[slot * 8..slot * 8 + 8].copy_from_slice(&entry.to_be_bytes());
+        self.write_cluster_at(off, &table)?;
+        self.l2_cache.lock().unwrap().insert(off, Arc::new(table));
+        Ok(())
+    }
+
+    fn write_cluster_bytes(&self, ci: u64, in_cluster: usize, data: &[u8]) -> Result<()> {
+        let cs = self.cluster_size as usize;
+        let entry = self.l2_entry_of(ci)?;
+        if let Some(e) = entry {
+            if e & OFLAG_COMPRESSED != 0 {
+                return Err(Error::new(
+                    "qcow2: writing into a compressed cluster is not supported",
+                ));
+            }
+        }
+        let full = in_cluster == 0 && data.len() == cs;
+        let mut buf = if full {
+            vec![0u8; cs]
+        } else {
+            let mut w = vec![0u8; cs];
+            self.read_cluster(ci, &mut w)?;
+            w
+        };
+        buf[in_cluster..in_cluster + data.len()].copy_from_slice(data);
+        let old_host = entry.map(|e| e & L2E_OFFSET_MASK).unwrap_or(0);
+        let zero_flag = entry.map(|e| e & OFLAG_ZERO != 0).unwrap_or(false);
+        let mut new_entry = None;
+        if old_host != 0 {
+            let host_cluster = old_host / self.cluster_size;
+            let rc = self.refcount(host_cluster)?;
+            if rc <= 1 && !zero_flag {
+                self.write_cluster_at(old_host, &buf)?;
+                if entry.unwrap() & OFLAG_COPIED == 0 {
+                    new_entry = Some(old_host | OFLAG_COPIED);
+                }
+            } else {
+                let nc = self.alloc_cluster(0)?;
+                self.write_cluster_at(nc * self.cluster_size, &buf)?;
+                if rc > 0 {
+                    self.set_refcount(host_cluster, rc - 1, 0)?;
+                }
+                new_entry = Some(nc * self.cluster_size | OFLAG_COPIED);
+            }
+        } else {
+            let nc = self.alloc_cluster(0)?;
+            self.write_cluster_at(nc * self.cluster_size, &buf)?;
+            new_entry = Some(nc * self.cluster_size | OFLAG_COPIED);
+        }
+        if let Some(e) = new_entry {
+            self.set_l2_entry(ci, e)?;
+        }
+        Ok(())
+    }
 }
 
 impl BlockDevice for Qcow2 {
@@ -492,6 +766,33 @@ impl BlockDevice for Qcow2 {
         Ok(())
     }
 
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        if !self.writable {
+            return Err(Error::new("qcow2: image is read-only"));
+        }
+        if offset
+            .checked_add(buf.len() as u64)
+            .map_or(true, |e| e > self.size)
+        {
+            return Err(Error::new("qcow2: write past end of virtual disk"));
+        }
+        let cs = self.cluster_size;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = offset + done as u64;
+            let ci = pos / cs;
+            let in_cluster = (pos % cs) as usize;
+            let n = ((cs - in_cluster as u64).min((buf.len() - done) as u64)) as usize;
+            self.write_cluster_bytes(ci, in_cluster, &buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn writable(&self) -> bool {
+        self.writable
+    }
+
     fn format_name(&self) -> &'static str {
         "qcow2"
     }
@@ -518,6 +819,7 @@ impl BlockDevice for Qcow2 {
             ("extended_l2".into(), self.ext_l2.to_string()),
             ("snapshots".into(), self.snapshots.len().to_string()),
             ("copied_flag".into(), (OFLAG_COPIED != 0).to_string()),
+            ("writable".into(), self.writable.to_string()),
         ];
         if let Some(b) = &self.backing_file {
             v.push(("backing_file".into(), b.clone()));
@@ -566,6 +868,26 @@ pub fn feature_list(bits: u64, names: &[(&str, &str)]) -> String {
         out.push(format!("unknown 0x{unknown:x}"));
     }
     out.join(", ")
+}
+
+fn rc_get(blk: &[u8], pos: usize, width: u64) -> u64 {
+    let off = pos * width as usize;
+    match width {
+        1 => blk[off] as u64,
+        2 => rd_be16(blk, off) as u64,
+        4 => rd_be32(blk, off) as u64,
+        _ => rd_be64(blk, off),
+    }
+}
+
+fn rc_put(blk: &mut [u8], pos: usize, width: u64, val: u64) {
+    let off = pos * width as usize;
+    match width {
+        1 => blk[off] = val as u8,
+        2 => blk[off..off + 2].copy_from_slice(&(val as u16).to_be_bytes()),
+        4 => blk[off..off + 4].copy_from_slice(&(val as u32).to_be_bytes()),
+        _ => blk[off..off + 8].copy_from_slice(&val.to_be_bytes()),
+    }
 }
 
 fn read_vec_or_zero(dev: &dyn BlockDevice, off: u64, len: usize) -> Result<Vec<u8>> {

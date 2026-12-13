@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -57,6 +58,15 @@ pub trait BlockDevice: Send + Sync {
     fn writable(&self) -> bool {
         false
     }
+    /// Grow the underlying storage to at least `len` bytes. Only file-backed
+    /// devices and wrappers around them implement this; images that cannot
+    /// grow keep the default error.
+    fn ensure_len(&self, _len: u64) -> Result<()> {
+        Err(Error::new(format!(
+            "{}: this device cannot grow",
+            self.format_name()
+        )))
+    }
     /// Short human readable description, used for `info()`.
     fn describe(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -75,7 +85,7 @@ pub fn read_vec(dev: &dyn BlockDevice, offset: u64, len: usize) -> Result<Vec<u8
 /// A plain file (the "raw" driver and the bottom of every stack).
 pub struct FileDevice {
     file: Mutex<File>,
-    size: u64,
+    size: AtomicU64,
     path: PathBuf,
     rw: bool,
 }
@@ -102,7 +112,7 @@ impl FileDevice {
         let size = file.metadata()?.len();
         Ok(FileDevice {
             file: Mutex::new(file),
-            size,
+            size: AtomicU64::new(size),
             path,
             rw: writable,
         })
@@ -119,14 +129,15 @@ impl FileDevice {
 
 impl BlockDevice for FileDevice {
     fn size(&self) -> u64 {
-        self.size
+        self.size.load(Ordering::Relaxed)
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         let mut f = self.file.lock().unwrap();
         let want = buf.len() as u64;
         // Zero-extend past EOF like QEMU does for the protocol layer.
-        let avail = self.size.saturating_sub(offset).min(want);
+        let size = self.size.load(Ordering::Relaxed);
+        let avail = size.saturating_sub(offset).min(want);
         if avail < want {
             for b in buf.iter_mut() {
                 *b = 0;
@@ -147,11 +158,12 @@ impl BlockDevice for FileDevice {
                 self.path.display()
             )));
         }
+        let size = self.size.load(Ordering::Relaxed);
         let end = offset + buf.len() as u64;
-        if end > self.size {
+        if end > size {
             return Err(Error::new(format!(
                 "raw: write past end of image ({} > {})",
-                end, self.size
+                end, size
             )));
         }
         let mut f = self.file.lock().unwrap();
@@ -163,6 +175,21 @@ impl BlockDevice for FileDevice {
 
     fn writable(&self) -> bool {
         self.rw
+    }
+
+    fn ensure_len(&self, len: u64) -> Result<()> {
+        if !self.rw {
+            return Err(Error::new(format!(
+                "{}: opened read-only, cannot grow",
+                self.path.display()
+            )));
+        }
+        if len > self.size.load(Ordering::Relaxed) {
+            let f = self.file.lock().unwrap();
+            f.set_len(len)?;
+            self.size.store(len, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn format_name(&self) -> &'static str {
@@ -413,6 +440,10 @@ impl BlockDevice for CachedDevice {
 
     fn writable(&self) -> bool {
         self.inner.writable()
+    }
+
+    fn ensure_len(&self, len: u64) -> Result<()> {
+        self.inner.ensure_len(len)
     }
 
     fn format_name(&self) -> &'static str {

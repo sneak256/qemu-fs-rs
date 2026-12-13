@@ -6,7 +6,7 @@
 
 ## 特性
 
-- **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链（`allow_backing=True` 显式开启）、快照元数据)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
+- **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链（`allow_backing=True` 显式开启）、快照元数据、可写：簇分配 + 引用计数 + COW)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
 - **分区表**：MBR（含扩展分区链）、GPT（含类型名、分区名、GUID）
 - **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）、EROFS（flat/inline/chunk-based，compact/extended inode，LZ4 压缩 full/compact 索引、0padding 与无 0padding 镜像（含 legacy 超长 pcluster 截断），符号链接；LZMA/tail-packing/多设备镜像明确拒绝）
 - **文件系统写**：FAT、ext4、NTFS 都能建文件、建目录、覆盖写、删除（NTFS 删除除外），可整目录 `import_tree` / `extract`，不需要 root、不需要 FUSE
@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.8.4-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.9.0-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -282,6 +282,14 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.9.0
+
+- qcow2 支持原地写入，`qemu_fs.open(path, writable=True)` 现在返回真正可写的盘：未分配簇按需分配（必要时扩展镜像文件），L2 表缺失时分配并回写 L1，引用计数表/块按需分配并维护；`refcount == 1` 的簇直接原地写，`refcount > 1`（快照或 backing 共享的簇）先复制到新簇再修改，旧簇计数减一，保证共享者看到的内容不变。
+- 为此新增 `BlockDevice::ensure_len()`（默认报错，`FileDevice` 与 `CachedDevice` 实现），并给 `FileDevice` 的尺寸加了原子更新，分配新簇时可以安全地增长镜像文件；`qcow2` 的 `read_at`/`write_at` 共用同一套 L1/L2 缓存，写入后同步失效。
+- 明确拒绝：压缩簇上写入、extended L2、外部 data file、加密镜像；有 backing 文件但没以 `allow_backing=True` 加载时，可写打开直接报错，避免把 backing 内容当成零覆盖。
+- 新增 `tests/images/qcow2_ext4.img`（`tests/make_qcow2.py` 生成：64 KiB 簇、完整引用计数表/块、只有 3 个非零数据簇但仍可分配），覆盖写文件、建目录、覆盖已有文件、跨簇大文件、重新只读打开校验，以及“共享簇 refcount=2 时 COW”用例（断言旧簇字节不变、旧簇计数回到 1、新簇计数为 1）。全量 327 passed / 0 failed。
+- 已知限制：写入不提供崩溃一致性（没有 dirty bit、写顺序屏障和 journal），断电可能留下泄漏簇或半写状态；qemu-img check 未做交叉验证（环境无 qemu-img）；快照存在时可写但只更新当前 L1，快照自身内容不动。
 
 ### 0.8.4
 
