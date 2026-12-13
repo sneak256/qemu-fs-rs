@@ -7,6 +7,8 @@ pub mod fat;
 pub mod ntfs;
 
 use crate::io::*;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
 pub enum FsKind {
@@ -65,6 +67,381 @@ pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<
         }
     }
     Err(Error::new("no supported filesystem found (FAT12/16/32, ext2/3/4)"))
+}
+
+
+fn extract_safe_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+/// Validate a symlink target without touching the host.  Symlink targets are
+/// interpreted relative to the directory containing the link, so `parent`
+/// carries that directory's components below the extraction root.
+fn extract_check_link_target(parent: &[String], link: &str) -> Result<()> {
+    if link.is_empty() {
+        return Err(Error::new("extract: refusing empty symlink target"));
+    }
+    if link.contains('\0') || link.contains('\\') {
+        return Err(Error::new(format!(
+            "extract: refusing unsafe symlink target {:?}",
+            link
+        )));
+    }
+    if link.starts_with('/') {
+        return Err(Error::new(format!(
+            "extract: refusing absolute symlink target {:?}",
+            link
+        )));
+    }
+    let mut depth = parent.len();
+    for part in link.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return Err(Error::new(format!(
+                        "extract: symlink target {:?} escapes the extraction root",
+                        link
+                    )));
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct ExtractDir {
+    _file: std::fs::File,
+    fd: std::os::fd::RawFd,
+}
+
+#[cfg(unix)]
+impl ExtractDir {
+    fn open_root(dest: &std::path::Path) -> Result<Self> {
+        match std::fs::symlink_metadata(dest) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return Err(Error::new(format!(
+                        "extract: destination {} is a symlink; refusing to follow it",
+                        dest.display()
+                    )));
+                }
+                if !md.is_dir() {
+                    return Err(Error::new(format!(
+                        "extract: destination {} is not a directory",
+                        dest.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dest).map_err(|e| {
+                    Error::new(format!(
+                        "extract: cannot create destination {}: {e}",
+                        dest.display()
+                    ))
+                })?;
+                let md = std::fs::symlink_metadata(dest)?;
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(Error::new(format!(
+                        "extract: destination {} is not a real directory",
+                        dest.display()
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(Error::new(format!(
+                    "extract: cannot inspect destination {}: {e}",
+                    dest.display()
+                )));
+            }
+        }
+        let c = std::ffi::CString::new(dest.as_os_str().as_bytes())
+            .map_err(|_| Error::new("extract: destination contains NUL"))?;
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(Error::new(format!(
+                "extract: cannot open destination {} without following symlinks: {e}",
+                dest.display()
+            )));
+        }
+        Ok(ExtractDir {
+            _file: unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) },
+            fd,
+        })
+    }
+
+    fn open_child(&self, name: &str, path: &std::path::Path) -> Result<Self> {
+        let c = extract_cstring(name)?;
+        let fd = unsafe {
+            libc::openat(
+                self.fd,
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            let msg = match e.raw_os_error() {
+                Some(libc::ELOOP) => format!(
+                    "extract: refusing symlink at {}; symlinks are never followed",
+                    path.display()
+                ),
+                Some(libc::ENOTDIR) => format!(
+                    "extract: {} exists and is not a real directory (symlinks are never followed)",
+                    path.display()
+                ),
+                _ => format!("extract: cannot open directory {}: {e}", path.display()),
+            };
+            return Err(Error::new(msg));
+        }
+        Ok(ExtractDir {
+            _file: unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) },
+            fd,
+        })
+    }
+
+    fn make_child_dir(&self, name: &str, path: &std::path::Path) -> Result<Self> {
+        let c = extract_cstring(name)?;
+        let rc = unsafe { libc::mkdirat(self.fd, c.as_ptr(), 0o755 as libc::mode_t) };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(Error::new(format!(
+                    "extract: cannot create directory {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+        self.open_child(name, path)
+    }
+
+    fn create_file(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        data: &[u8],
+        overwrite: bool,
+    ) -> Result<()> {
+        let c = extract_cstring(name)?;
+        let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if overwrite {
+            flags |= libc::O_TRUNC;
+        } else {
+            flags |= libc::O_EXCL;
+        }
+        let fd = unsafe {
+            libc::openat(
+                self.fd,
+                c.as_ptr(),
+                flags,
+                0o644 as libc::mode_t,
+            )
+        };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            let msg = match e.raw_os_error() {
+                Some(libc::ELOOP) => format!(
+                    "extract: refusing symlink at {}; symlinks are never followed",
+                    path.display()
+                ),
+                Some(libc::EEXIST) => format!(
+                    "extract: refusing to overwrite existing path {} (a symlink is never followed; pass overwrite=True for regular files)",
+                    path.display()
+                ),
+                _ => format!("extract: cannot create {}: {e}", path.display()),
+            };
+            return Err(Error::new(msg));
+        }
+        let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        use std::io::Write;
+        f.write_all(data)?;
+        f.flush()?;
+        Ok(())
+    }
+
+    fn create_symlink(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        target: &str,
+        overwrite: bool,
+    ) -> Result<()> {
+        let c = extract_cstring(name)?;
+        let t = extract_cstring(target)?;
+        if overwrite {
+            let rc = unsafe { libc::unlinkat(self.fd, c.as_ptr(), 0) };
+            if rc != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    if e.raw_os_error() == Some(libc::EISDIR) {
+                        return Err(Error::new(format!(
+                            "extract: refusing to replace directory {}",
+                            path.display()
+                        )));
+                    }
+                    return Err(Error::new(format!(
+                        "extract: cannot replace {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let rc = unsafe { libc::symlinkat(t.as_ptr(), self.fd, c.as_ptr()) };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(Error::new(format!(
+                "extract: cannot create symlink {}: {e}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn extract_cstring(s: &str) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(s)
+        .map_err(|_| Error::new(format!("extract: path component contains NUL: {s:?}")))
+}
+
+#[cfg(not(unix))]
+struct ExtractDir {
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(unix))]
+impl ExtractDir {
+    fn open_root(dest: &std::path::Path) -> Result<Self> {
+        let md = std::fs::symlink_metadata(dest)?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(Error::new(format!(
+                "extract: destination {} is not a real directory",
+                dest.display()
+            )));
+        }
+        Ok(ExtractDir { path: dest.to_path_buf() })
+    }
+
+    fn child_path(&self, name: &str, path: &std::path::Path) -> Result<ExtractDir> {
+        let p = self.path.join(name);
+        if let Ok(md) = std::fs::symlink_metadata(&p) {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return Err(Error::new(format!(
+                    "extract: {} is not a real directory",
+                    path.display()
+                )));
+            }
+        }
+        Ok(ExtractDir { path: p })
+    }
+
+    fn make_child_dir(&self, name: &str, path: &std::path::Path) -> Result<Self> {
+        let p = self.path.join(name);
+        std::fs::create_dir(&p).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
+        self.child_path(name, path)
+    }
+
+    fn create_file(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        data: &[u8],
+        overwrite: bool,
+    ) -> Result<()> {
+        let p = self.path.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true);
+        if overwrite {
+            opts.truncate(true);
+        } else {
+            opts.create_new(true);
+        }
+        let mut f = opts.open(&p).map_err(|e| {
+            Error::new(format!("extract: cannot create {}: {e}", path.display()))
+        })?;
+        use std::io::Write;
+        f.write_all(data)?;
+        Ok(())
+    }
+
+    fn create_symlink(
+        &self,
+        _name: &str,
+        _path: &std::path::Path,
+        _target: &str,
+        _overwrite: bool,
+    ) -> Result<()> {
+        Err(Error::new(
+            "extract: symlink extraction is only supported on Unix",
+        ))
+    }
+}
+
+fn extract_walk(
+    fs: &FsKind,
+    path: &str,
+    dir: &ExtractDir,
+    out: &std::path::Path,
+    rel: &[String],
+    n: &mut usize,
+    overwrite: bool,
+    allow_symlinks: bool,
+) -> Result<()> {
+    for e in fs.list(path)? {
+        if !extract_safe_name(&e.name) {
+            return Err(Error::new(format!(
+                "extract: refusing unsafe entry name {:?} under {}",
+                e.name, path
+            )));
+        }
+        let target = out.join(&e.name);
+        if e.is_symlink {
+            if !allow_symlinks {
+                return Err(Error::new(format!(
+                    "extract: refusing symlink {} (pass allow_symlinks=True to allow safe relative targets)",
+                    target.display()
+                )));
+            }
+            let link = e.link_target.clone().unwrap_or_default();
+            extract_check_link_target(rel, &link)?;
+            dir.create_symlink(&e.name, &target, &link, overwrite)?;
+            *n += 1;
+        } else if e.is_dir {
+            let child = dir.make_child_dir(&e.name, &target)?;
+            let mut child_rel = rel.to_vec();
+            child_rel.push(e.name.clone());
+            extract_walk(
+                fs,
+                &e.path,
+                &child,
+                &target,
+                &child_rel,
+                n,
+                overwrite,
+                allow_symlinks,
+            )?;
+        } else {
+            let data = fs.read_file(&e.path)?;
+            dir.create_file(&e.name, &target, &data, overwrite)?;
+            *n += 1;
+        }
+    }
+    Ok(())
 }
 
 impl FsKind {
@@ -435,47 +812,31 @@ impl FsKind {
 
     /// Copy the whole tree out to a host directory.
     ///
-    /// Entry names come from the image, so they are treated as untrusted: a
-    /// crafted filesystem can carry a name like `..` or `a/b` and make the
-    /// extraction write outside `dest`. Such entries are rejected.
+    /// Entry names come from the image, so they are treated as untrusted:
+    /// names like `..` or `a/b` are rejected.  The host side is untrusted
+    /// too: extraction never follows a pre-existing symlink, refuses to
+    /// overwrite files unless the caller explicitly opts in, and rejects
+    /// image symlinks by default.
     pub fn extract(&self, dest: &std::path::Path) -> Result<usize> {
-        fn safe_name(name: &str) -> bool {
-            !name.is_empty()
-                && name != "."
-                && name != ".."
-                && !name.contains(['/', '\\', '\0'])
-        }
-        fn walk(fs: &FsKind, path: &str, out: &std::path::Path, n: &mut usize) -> Result<()> {
-            std::fs::create_dir_all(out)?;
-            for e in fs.list(path)? {
-                if !safe_name(&e.name) {
-                    return Err(Error::new(format!(
-                        "extract: refusing unsafe entry name {:?} under {}",
-                        e.name, path
-                    )));
-                }
-                let target = out.join(&e.name);
-                if e.is_dir {
-                    std::fs::create_dir_all(&target)?;
-                    walk(fs, &e.path, &target, n)?;
-                } else if e.is_symlink {
-                    let link = e.link_target.clone().unwrap_or_default();
-                    #[cfg(unix)]
-                    {
-                        let _ = std::fs::remove_file(&target);
-                        std::os::unix::fs::symlink(&link, &target)?;
-                    }
-                    *n += 1;
-                } else {
-                    let data = fs.read_file(&e.path)?;
-                    std::fs::write(&target, &data)?;
-                    *n += 1;
-                }
-            }
-            Ok(())
-        }
+        self.extract_with(dest, false, false)
+    }
+
+    /// Extract with explicit host-side policy.
+    ///
+    /// `overwrite` permits replacing an existing regular file (never a
+    /// symlink or directory).  `allow_symlinks` permits image symlinks whose
+    /// target is relative and, after lexical normalization, stays inside the
+    /// extraction root.  Absolute targets and `..` escapes are always
+    /// rejected.
+    pub fn extract_with(
+        &self,
+        dest: &std::path::Path,
+        overwrite: bool,
+        allow_symlinks: bool,
+    ) -> Result<usize> {
+        let root = ExtractDir::open_root(dest)?;
         let mut n = 0usize;
-        walk(self, "/", dest, &mut n)?;
+        extract_walk(self, "/", &root, dest, &[], &mut n, overwrite, allow_symlinks)?;
         Ok(n)
     }
 

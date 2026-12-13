@@ -1,6 +1,6 @@
 [package]
 name = "qemu-fs"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "Pure-Rust readers for QEMU block-layer disk image formats (qcow2, vmdk, vdi, vhd, qed, ...) with Python bindings"
 license = "GPL-2.0-or-later"
@@ -12,6 +12,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py38"], optional = true }
 flate2 = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [[bin]]
 name = "qemu-fs"

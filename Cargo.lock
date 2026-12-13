@@ -166,9 +166,10 @@ dependencies = [
 
 [[package]]
 name = "qemu-fs"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "flate2",
+ "libc",
  "pyo3",
 ]
 

@@ -6,7 +6,7 @@
 
 ## 特性
 
-- **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链、快照元数据)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
+- **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链（`allow_backing=True` 显式开启）、快照元数据)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
 - **分区表**：MBR（含扩展分区链）、GPT（含类型名、分区名、GUID）
 - **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）
 - **文件系统写**：FAT、ext4、NTFS 都能建文件、建目录、覆盖写、删除（NTFS 删除除外），可整目录 `import_tree` / `extract`，不需要 root、不需要 FUSE
@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.6.1-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.6.2-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -77,6 +77,12 @@ print(fs.stat("/var/log/syslog").mtime)
 - FAT12：子目录改为沿簇链读到 EOC（目录项 size 恒为 0，原实现只读 1 字节）。
 - qcow2：`OFLAG_ZERO`（ZERO_PLAIN / ZERO_ALLOC）必须读零，不再回落到 backing 文件。
 
+### 0.6.2 安全修复
+
+- `extract` 不再信任宿主目标目录：每个目录和文件都用 `openat` + `O_NOFOLLOW` 创建/打开，遇到目标目录里预置的 symlink 直接报错，不再把文件写到链接指向的位置；目标目录本身是 symlink 也拒绝。
+- `extract` 默认 `create_new`，已存在的普通文件不会被静默覆盖；需要替换时显式 `extract(dest, overwrite=True)`。镜像里的 symlink 默认拒绝；`allow_symlinks=True` 只接受相对、且按组件归一化后仍在目标根内的 target，绝对路径和 `..` 逃逸一律拒绝。
+- qcow2 backing 默认不再自动打开。`qemu_fs.open(path, allow_backing=True)` / Rust `format::open_ext_opts(..., true)` / CLI `--allow-backing` 显式开启；开启后仍要求 backing 的 canonical path 位于镜像目录内，绝对路径、`../..` 和指向目录外的 symlink 都会被拒绝。默认关闭时读取未分配簇会报明确的 `backing loading disabled`，不会碰 backing 文件。
+
 ### 0.5.0（破坏性默认值变更）
 
 - `FileDevice::open()` 默认只读；要写入必须 `FileDevice::open_with(path, true)` / Rust `format::open_ext(path, fmt, true)` / Python `qemu_fs.open(path, writable=True)`。显式写打开失败会直接报错，不再静默降级成只读。
@@ -110,7 +116,8 @@ fs.create("/boot.bin", b"\x00" * 100000)
 fs.remove("/boot.bin")
 
 fs.import_tree("./rootfs")      # 宿主目录 → 镜像，返回文件数
-fs.extract("./out")             # 镜像 → 宿主目录（符号链接按 symlink 重建）
+fs.extract("./out")             # 镜像 → 宿主目录（默认不覆盖、不跟随宿主 symlink、拒绝镜像 symlink）
+fs.extract("./out", overwrite=True, allow_symlinks=True)  # 显式允许覆盖和安全的相对 symlink
 ```
 
 不需要 root，也不需要 `/dev/fuse`：写入直接改块设备上的元数据（FAT 表与目录项、ext4 位图/extent/校验和、NTFS 的 MFT 记录与 `$Bitmap`），写完的镜像可以直接用 `fsck.fat` / `e2fsck` / `ntfsfix` 校验。
@@ -120,7 +127,7 @@ fs.extract("./out")             # 镜像 → 宿主目录（符号链接按 syml
 
 | 对象 | 成员 | 说明 |
 |---|---|---|
-| 模块 | `open(path, format=None)` | 返回 `Image`，`format="auto"` 为自动探测 |
+| 模块 | `open(path, format=None, *, writable=False, allow_backing=False)` | 返回 `Image`，`format="auto"` 为自动探测；qcow2 backing 需显式 `allow_backing=True` |
 | | `probe(path)` | 返回候选格式及置信度 |
 | | `supported_formats()` | 支持的格式名列表 |
 | | `version()` / `__version__` | 版本 |
@@ -139,7 +146,7 @@ fs.extract("./out")             # 镜像 → 宿主目录（符号链接按 syml
 | | `.writable()` | 能否原地写入（设备可写 + 卷状态允许） |
 | | `.create(path, data=None)` `.mkdir(path)` `.write_file(path, bytes)` `.write_text(path, str)` | 创建与覆盖 |
 | | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4；NTFS 删除会报错） |
-| | `.import_tree(src_dir)` `.extract(dest_dir)` | 宿主目录树 ↔ 镜像
+| | `.import_tree(src_dir)` `.extract(dest_dir, *, overwrite=False, allow_symlinks=False)` | 宿主目录树 ↔ 镜像；默认不覆盖、不跟随 symlink、拒绝镜像 symlink |
 | `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.mtime` `.link_target` `.to_dict()` | |
 
 ## 命令行
@@ -147,6 +154,7 @@ fs.extract("./out")             # 镜像 → 宿主目录（符号链接按 syml
 ```bash
 qemu-fs probe disk.qcow2
 qemu-fs info disk.qcow2
+qemu-fs info --allow-backing overlay.qcow2
 qemu-fs partitions disk.img
 qemu-fs ls disk.img:/etc
 qemu-fs cat disk.img:/etc/hostname
@@ -209,7 +217,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 211 passed, 0 failed
+python3 tests/test_all.py        # 238 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。
@@ -219,12 +227,12 @@ python3 tests/test_all.py        # 211 passed, 0 failed
 ## 已知限制
 
 - **写入范围**：只写文件系统层，不实现镜像创建、快照切换、qcow2 refcount 维护（写 qcow2 内部文件系统时，镜像格式层只做线性映射）。
-- **`extract` 按不可信输入处理目录项名**：镜像里的名字可能是 `..` 或带 `/`（伪造卷可以这么写），这类条目会被拒绝并报错，避免把文件写到目标目录之外。
+- **`extract` 按不可信输入处理目录项名和宿主目标**：镜像里的名字可能是 `..` 或带 `/`，这类条目会被拒绝；宿主目标目录里预置的 symlink 用 `O_NOFOLLOW` 拒绝，默认不覆盖已有文件，镜像 symlink 默认拒绝。`allow_symlinks=True` 仍要求 target 归一化后位于目标根内。
 - **不提供挂载**：没有 `/dev/fuse` 特权就无法挂载成目录，改用 `extract` / `import_tree` 在宿主目录与镜像之间搬文件。
 - **ext4 写入**：要求 `metadata_csum`（没有它的 `gdt_csum` 卷拒绝写）。extent 树按任意层构造（每层 340 项，直到根 4 个槽位够用，最多 depth 5；叶子与索引块尾都带 crc32c 校验、i_blocks 计入元数据块、重写时回收旧索引块），实测单目录 700 个文件、200 段的 140 KB 碎片文件均通过 `e2fsck`。`htree` 索引目录（`INDEX_FL`）写入时整目录按条目重排成线性目录并清掉索引标志（不维护 dx 哈希树），读出内容不变、`e2fsck` 干净。**日志回放已实现**：`s_state` 非 clean 或带 `INCOMPAT_RECOVER` 时，打开镜像会先按 `fs/jbd2/recovery.c` 做两遍扫描（先找出最后一个带 commit 的事务，再回放描述符块里的数据块），遵守 revoke 记录与 escaped 块（首 4 字节被替换成 0 的块要还原成 magic），支持 tag v1/v2/v3 三种格式与 64 位块号；回放后清空 journal（`s_start=0`、序列号前移、重算 jbd2 超级块 crc32c）、置 `s_state` clean 并清掉 `INCOMPAT_RECOVER`。校验和只做结构校验不拒收，避免误判内核写入的 v2/v3 日志。
 - **NTFS 写入**：可以建文件/目录、覆盖写、在索引根满时新建 `$INDEX_ALLOCATION` 块；**不支持删除**（需要 B+ 树再平衡），也不写压缩/EFS/reparse 属性。
 - **加密镜像**：qcow2 的 AES/LUKS 只识别并报错，不做解密。
-- **差异盘**：vdi/vpc/vhdx/qed 的 child 盘需要父盘链，目前明确报错；qcow2 的 backing 链已支持（最多 8 层）。
+- **差异盘**：vdi/vpc/vhdx/qed 的 child 盘需要父盘链，目前明确报错；qcow2 的 backing 链已支持（最多 8 层），但默认不打开，需要 `allow_backing=True`，且每个 backing 必须位于其镜像目录内。
 - **vmdk**：只支持单文件（monolithicSparse、streamOptimized、flat），`twoGbMaxExtent*` 等分离型不支持。
 - **文件系统**：ext4 的加密目录（`casefold`/`encrypt`）不支持；exFAT、HFS+、APFS 未实现。
 - **NTFS 读**：MFT 记录（含 update-sequence fixup）、常驻/非驻留属性、runlist（多段碎片、稀疏段）、`$INDEX_ROOT` / `$INDEX_ALLOCATION` 目录索引、大小写不敏感查找、LZNT1 压缩流、命名数据流（ADS）、reparse point（符号链接/junction）。LZNT1 解码器按 `fs/ntfs3/lznt.c` 的 `decompress_chunk()` 实现（长度/偏移的 12 位按位置相关的 `s_max_off[]` 索引切分，不是固定 4/12），已用真实压缩块（1071 B 压 3000 B）验证。**EFS 加密流不解密**（需要用户私钥），会明确报错。

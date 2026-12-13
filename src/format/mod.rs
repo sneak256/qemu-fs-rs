@@ -104,10 +104,16 @@ fn open_with(
     format: &str,
     base_dir: Option<&std::path::Path>,
     depth: u32,
+    allow_backing: bool,
 ) -> Result<Arc<dyn BlockDevice>> {
     let d: Arc<dyn BlockDevice> = match format {
         "raw" => dev,
-        "qcow2" => Arc::new(qcow2::Qcow2::open_with(dev, base_dir, depth)?),
+        "qcow2" => Arc::new(qcow2::Qcow2::open_with_opts(
+            dev,
+            base_dir,
+            depth,
+            allow_backing,
+        )?),
         "qcow" => Arc::new(qcow1::Qcow1::open(dev)?),
         "vmdk" => Arc::new(vmdk::Vmdk::open(dev)?),
         "vdi" => Arc::new(vdi::Vdi::open(dev)?),
@@ -139,6 +145,20 @@ pub fn open_ext(
     open_path_ext(std::path::Path::new(path), format, 0, writable)
 }
 
+/// Open an image with an explicit policy for qcow2 backing files.
+///
+/// `allow_backing` defaults to false everywhere else: a backing name is
+/// image-controlled, so opening it is a separate trust decision. When true,
+/// the resolved backing path must still stay below the image directory.
+pub fn open_ext_opts(
+    path: &str,
+    format: Option<&str>,
+    writable: bool,
+    allow_backing: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    open_path_ext_opts(std::path::Path::new(path), format, 0, writable, allow_backing)
+}
+
 /// Open a path, passing the directory down to formats that need to resolve
 /// relative children (qcow2 backing files).
 pub fn open_path(
@@ -155,6 +175,16 @@ pub fn open_path_ext(
     depth: u32,
     writable: bool,
 ) -> Result<Arc<dyn BlockDevice>> {
+    open_path_ext_opts(path, format, depth, writable, false)
+}
+
+pub fn open_path_ext_opts(
+    path: &std::path::Path,
+    format: Option<&str>,
+    depth: u32,
+    writable: bool,
+    allow_backing: bool,
+) -> Result<Arc<dyn BlockDevice>> {
     // wrap the raw file in an LRU block cache so repeated small reads stop
     // hammering the OS with one pread per 512 bytes
     let file: Arc<dyn BlockDevice> =
@@ -168,10 +198,10 @@ pub fn open_path_ext(
                 .ok_or_else(|| Error::new("cannot detect image format"))?
         }
     };
-    open_with(file, &fmt, path.parent(), depth)
+    open_with(file, &fmt, path.parent(), depth, allow_backing)
 }
 
 /// Open an already-open device with an explicit format.
 pub fn open_dev(dev: Arc<dyn BlockDevice>, format: &str) -> Result<Arc<dyn BlockDevice>> {
-    open_with(dev, format, None, 0)
+    open_with(dev, format, None, 0, false)
 }

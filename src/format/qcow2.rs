@@ -5,6 +5,7 @@
 
 use crate::io::*;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const QCOW_MAGIC: u32 = 0x5146_49fb;
@@ -77,6 +78,15 @@ impl Qcow2 {
         dev: Arc<dyn BlockDevice>,
         base_dir: Option<&std::path::Path>,
         depth: u32,
+    ) -> Result<Qcow2> {
+        Qcow2::open_with_opts(dev, base_dir, depth, false)
+    }
+
+    pub fn open_with_opts(
+        dev: Arc<dyn BlockDevice>,
+        base_dir: Option<&std::path::Path>,
+        depth: u32,
+        allow_backing: bool,
     ) -> Result<Qcow2> {
         let hdr = read_vec(&*dev, 0, 104)?;
         if hdr.len() < 72 {
@@ -214,17 +224,82 @@ impl Qcow2 {
         }
 
         // Resolve the backing file (relative to this image's directory).
+        //
+        // The backing name comes from the image and is untrusted. `join`
+        // alone is not enough: an absolute name replaces the directory and a
+        // `../..` name walks out of it, which would turn `Image::read` into an
+        // arbitrary-file-read primitive. Resolve both sides and require the
+        // backing file to stay below the image directory.
         let mut backing: Option<Arc<dyn BlockDevice>> = None;
         let mut backing_missing = None;
         if let (Some(name), Some(dir)) = (&backing_file, base_dir) {
-            let p = dir.join(name);
-            if depth < 8 && p.exists() {
-                match crate::format::open_path(&p, None, depth + 1) {
-                    Ok(d) => backing = Some(d),
-                    Err(e) => backing_missing = Some(format!("{name}: {e}")),
+            if !allow_backing {
+                backing_missing = Some(format!(
+                    "{name}: backing loading disabled (pass allow_backing=true to opt in)"
+                ));
+            } else if name.is_empty() || name.contains('\0') {
+                return Err(Error::new("qcow2: invalid backing file name"));
+            } else if Path::new(name).is_absolute() {
+                return Err(Error::new(format!(
+                    "qcow2: backing file {:?} is absolute; refusing to open it outside the image directory",
+                    name
+                )));
+            } else {
+                let base = if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir
+                };
+                match std::fs::canonicalize(base) {
+                    Ok(base) => match std::fs::canonicalize(dir.join(name)) {
+                        Ok(resolved) => {
+                            if !resolved.starts_with(&base) {
+                                return Err(Error::new(format!(
+                                    "qcow2: backing file {:?} resolves outside the image directory ({}); refusing to open it",
+                                    name,
+                                    resolved.display()
+                                )));
+                            }
+                            if depth >= 8 {
+                                backing_missing = Some(format!("{name}: backing chain too deep"));
+                            } else {
+                                match std::fs::metadata(&resolved) {
+                                    Ok(md) if !md.is_file() => {
+                                        backing_missing =
+                                            Some(format!("{name}: backing is not a regular file"));
+                                    }
+                                    Ok(_) => match crate::format::open_path_ext_opts(
+                                        &resolved,
+                                        None,
+                                        depth + 1,
+                                        false,
+                                        true,
+                                    ) {
+                                        Ok(d) => backing = Some(d),
+                                        Err(e) => {
+                                            backing_missing = Some(format!("{name}: {e}"))
+                                        }
+                                    },
+                                    Err(e) => {
+                                        backing_missing = Some(format!(
+                                            "{name}: cannot stat backing file: {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            backing_missing = Some(format!(
+                                "{name}: cannot resolve backing file: {e}"
+                            ));
+                        }
+                    },
+                    Err(e) => {
+                        backing_missing = Some(format!(
+                            "{name}: cannot resolve image directory: {e}"
+                        ));
+                    }
                 }
-            } else if !p.exists() {
-                backing_missing = Some(format!("{name}: file not found"));
             }
         }
 

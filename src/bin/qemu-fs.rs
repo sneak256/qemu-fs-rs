@@ -32,8 +32,9 @@ fn usage() -> ExitCode {
          \x20   --force-replay                   replay even if journal checksums fail\n\
          \n\
          options:\n\
-         \x20 --format F     force image format\n\
-         \x20 --partition N  operate inside partition N\n"
+         \x20 --format F       force image format\n\
+         \x20 --partition N    operate inside partition N\n\
+         \x20 --allow-backing  open qcow2 backing files (confined to image directory)\n"
     );
     ExitCode::from(2)
 }
@@ -56,6 +57,7 @@ fn main() -> ExitCode {
     let mut depth = 2usize;
     let mut replay = false;
     let mut force = false;
+    let mut allow_backing = false;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -75,6 +77,10 @@ fn main() -> ExitCode {
             "--force-replay" => {
                 replay = true;
                 force = true;
+                i += 1;
+            }
+            "--allow-backing" => {
+                allow_backing = true;
                 i += 1;
             }
             "--depth" if i + 1 < args.len() => {
@@ -107,7 +113,7 @@ fn main() -> ExitCode {
         }
     } else if cmd == "info" {
         let (file, _) = split_target(target);
-        match format::open(&file, fmt.as_deref()) {
+        match format::open_ext_opts(&file, fmt.as_deref(), false, allow_backing) {
             Ok(dev) => {
                 println!("file:   {file}");
                 println!("format: {}", dev.format_name());
@@ -124,7 +130,7 @@ fn main() -> ExitCode {
         }
     } else if cmd == "partitions" {
         let (file, _) = split_target(target);
-        match format::open(&file, fmt.as_deref()) {
+        match format::open_ext_opts(&file, fmt.as_deref(), false, allow_backing) {
             Ok(dev) => {
                 let parts = partition::parse(&dev);
                 if parts.is_empty() {
@@ -152,7 +158,12 @@ fn main() -> ExitCode {
     } else if cmd == "ls" || cmd == "cat" || cmd == "walk" || cmd == "fsinfo" {
         let (file, path) = split_target(target);
         // replaying the journal writes to the image, so it implies writable
-        let dev = match format::open_ext(&file, fmt.as_deref(), replay || force) {
+        let dev = match format::open_ext_opts(
+            &file,
+            fmt.as_deref(),
+            replay || force,
+            allow_backing,
+        ) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("error: {e}");

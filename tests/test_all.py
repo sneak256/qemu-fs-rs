@@ -217,10 +217,92 @@ def t_dmg_zlib():
 
 
 def t_backing():
-    img = q.open(os.path.join(IMG, "overlay.qcow2"))
+    img = q.open(os.path.join(IMG, "overlay.qcow2"), allow_backing=True)
     check("backing name", img.info()["details"]["backing_file"] == "base.qcow2")
     expect_bytes("backing read through", img.read(0, 16), b"BASEDATA-")
     expect_bytes("backing own cluster", img.read(65536, 16), b"OVERLAYD-")
+
+
+def _patch_qcow2_backing(src, dst, name):
+    blob = bytearray(open(src, "rb").read())
+    off = struct.unpack_from(">Q", blob, 8)[0]
+    cap = struct.unpack_from(">I", blob, 16)[0]
+    raw = name.encode()
+    if off + len(raw) > len(blob):
+        raise RuntimeError("qcow2 header has no room for backing name")
+    blob[off:off + cap] = b"\0" * cap
+    blob[off:off + len(raw)] = raw
+    struct.pack_into(">I", blob, 16, len(raw))
+    with open(dst, "wb") as f:
+        f.write(blob)
+
+
+def t_qcow2_backing_escape():
+    """A backing name from the image must not reach outside its directory."""
+    print("qcow2 backing escape")
+    src = os.path.join(IMG, "overlay.qcow2")
+    if not os.path.exists(src):
+        print("  SKIP qcow2 backing escape (no overlay.qcow2)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_backing_", dir=IMG)
+    outer = os.path.dirname(td)
+    secret = os.path.join(outer, "_qfs_backing_secret.qcow2")
+    outside = os.path.join(outer, "_qfs_backing_outside.qcow2")
+    try:
+        with open(secret, "wb") as f:
+            f.write(b"SECRET-BACKING" * 100)
+        # Default: the backing name is parsed for info but never opened.
+        default = os.path.join(td, "default.qcow2")
+        _patch_qcow2_backing(src, default, "/etc/passwd")
+        img = q.open(default)
+        check("qcow2 backing disabled by default",
+              img.info()["details"].get("backing_file") == "/etc/passwd")
+        try:
+            img.read(0, 16)
+            check("qcow2 disabled backing does not read", False, "read succeeded")
+        except Exception as exc:
+            check("qcow2 disabled backing does not read",
+                  "backing" in str(exc) and "disabled" in str(exc), str(exc)[:120])
+        cases = [
+            ("absolute", "/etc/passwd"),
+            ("relative escape", "../" + os.path.basename(secret)),
+        ]
+        for label, name in cases:
+            dst = os.path.join(td, label.replace(" ", "_") + ".qcow2")
+            _patch_qcow2_backing(src, dst, name)
+            try:
+                q.open(dst, allow_backing=True)
+                check(f"qcow2 rejects {label} backing", False, "image opened")
+            except Exception as exc:
+                check(f"qcow2 rejects {label} backing",
+                      "absolute" in str(exc) or "outside" in str(exc), str(exc)[:120])
+        # A symlink inside the image directory that points outside it.
+        with open(outside, "wb") as f:
+            f.write(b"OUTSIDE-BACKING" * 100)
+        dst = os.path.join(td, "symlink.qcow2")
+        _patch_qcow2_backing(src, dst, "base.qcow2")
+        os.symlink(outside, os.path.join(td, "base.qcow2"))
+        try:
+            q.open(dst, allow_backing=True)
+            check("qcow2 rejects symlink backing escape", False, "image opened")
+        except Exception as exc:
+            check("qcow2 rejects symlink backing escape",
+                  "outside" in str(exc), str(exc)[:120])
+        os.remove(os.path.join(td, "base.qcow2"))
+        # The normal same-directory backing must still work (t_backing also covers it).
+        shutil.copyfile(os.path.join(IMG, "base.qcow2"), os.path.join(td, "base.qcow2"))
+        ok = os.path.join(td, "ok.qcow2")
+        _patch_qcow2_backing(src, ok, "base.qcow2")
+        try:
+            q.open(ok, allow_backing=True)
+            check("qcow2 accepts in-directory backing", True)
+        except Exception as exc:
+            check("qcow2 accepts in-directory backing", False, str(exc)[:120])
+    finally:
+        for f in (secret, outside):
+            if os.path.exists(f):
+                os.remove(f)
+        shutil.rmtree(td, ignore_errors=True)
 
 
 def t_probe():
@@ -574,6 +656,165 @@ def t_write_ext4_fragmented():
 
 
 
+def t_extract_host_symlink():
+    """extract must never follow a symlink that already exists in dest."""
+    print("extract host symlink")
+    src = os.path.join(IMG, "ext4.img")
+    if not os.path.exists(src):
+        print("  SKIP extract host symlink (no ext4.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_extract_host_", dir=IMG)
+    work = os.path.join(td, "w.img")
+    out = os.path.join(td, "out")
+    outside = os.path.join(td, "outside")
+    try:
+        shutil.copyfile(src, work)
+        fs = q.open(work, writable=True).filesystem()
+        try:
+            fs.mkdir("/xdir")
+        except Exception:
+            pass
+        fs.create("/xdir/pwned.txt", b"pwned")
+        os.makedirs(out)
+        os.makedirs(outside)
+        os.symlink(outside, os.path.join(out, "xdir"))
+        for overwrite in (False, True):
+            try:
+                fs.extract(out, overwrite=overwrite)
+                check(f"extract rejects host symlink dir (overwrite={overwrite})", False,
+                      "no error raised")
+            except Exception as exc:
+                msg = str(exc)
+                check(f"extract rejects host symlink dir (overwrite={overwrite})",
+                      "symlink" in msg or "not a real directory" in msg, msg[:100])
+            check(f"extract did not write through host symlink (overwrite={overwrite})",
+                  not os.path.exists(os.path.join(outside, "pwned.txt")))
+        # A symlink at the final file path must not be opened/truncated.
+        out_file = os.path.join(td, "out-file")
+        outside_file = os.path.join(td, "outside-file")
+        os.makedirs(out_file)
+        with open(outside_file, "wb") as f:
+            f.write(b"outside payload")
+        os.symlink(outside_file, os.path.join(out_file, "qfs-link.txt"))
+        fs.create("/qfs-link.txt", b"image payload")
+        for overwrite in (False, True):
+            try:
+                fs.extract(out_file, overwrite=overwrite)
+                check(f"extract rejects symlink file (overwrite={overwrite})", False,
+                      "no error raised")
+            except Exception as exc:
+                check(f"extract rejects symlink file (overwrite={overwrite})",
+                      "symlink" in str(exc) or "existing" in str(exc), str(exc)[:100])
+        with open(outside_file, "rb") as f:
+            check("extract did not write through symlink file", f.read() == b"outside payload")
+
+        # A destination that is itself a symlink must be rejected too.
+        real = os.path.join(td, "real")
+        destlink = os.path.join(td, "destlink")
+        os.makedirs(real)
+        os.symlink(real, destlink)
+        try:
+            fs.extract(destlink)
+            check("extract rejects symlink destination", False, "no error raised")
+        except Exception as exc:
+            check("extract rejects symlink destination",
+                  "symlink" in str(exc) or "real directory" in str(exc), str(exc)[:100])
+        check("extract symlink destination left empty", not os.listdir(real))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_extract_no_overwrite():
+    """A regular file in dest is not replaced unless overwrite=True."""
+    print("extract no overwrite")
+    src = os.path.join(IMG, "ext4.img")
+    if not os.path.exists(src):
+        print("  SKIP extract no overwrite (no ext4.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_extract_over_", dir=IMG)
+    work = os.path.join(td, "w.img")
+    out = os.path.join(td, "out")
+    try:
+        shutil.copyfile(src, work)
+        fs = q.open(work, writable=True).filesystem()
+        fs.create("/qfs-overwrite.txt", b"image payload")
+        os.makedirs(out)
+        with open(os.path.join(out, "qfs-overwrite.txt"), "wb") as f:
+            f.write(b"host payload")
+        try:
+            fs.extract(out)
+            check("extract refuses existing regular file", False, "no error raised")
+        except Exception as exc:
+            check("extract refuses existing regular file",
+                  "overwrite" in str(exc) or "existing" in str(exc), str(exc)[:100])
+        with open(os.path.join(out, "qfs-overwrite.txt"), "rb") as f:
+            check("extract left existing file intact", f.read() == b"host payload")
+        fs.extract(out, overwrite=True)
+        with open(os.path.join(out, "qfs-overwrite.txt"), "rb") as f:
+            check("extract overwrite=True replaces file", f.read() == b"image payload")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_extract_image_symlink():
+    """Image symlinks are refused by default; only safe relative targets pass."""
+    print("extract image symlink")
+    if not (_which("mkfs.ext4") and _which("debugfs")):
+        print("  SKIP extract image symlink (no e2fsprogs)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_extract_link_", dir=IMG)
+    payload = os.path.join(td, "payload")
+    try:
+        with open(payload, "wb") as f:
+            f.write(b"payload\n")
+        work = os.path.join(td, "safe.img")
+        if not _mkfs_ext4(work, 16 * 1024 * 1024):
+            print("  SKIP extract image symlink (mkfs failed)")
+            return
+        _run(["debugfs", "-w", "-R", "mkdir /sub", work])
+        _run(["debugfs", "-w", "-R", f"write {payload} /f1", work])
+        _run(["debugfs", "-w", "-R", "symlink /sub/link ../f1", work])
+        fs = q.open(work, writable=True).filesystem()
+        out = os.path.join(td, "safe-out")
+        os.makedirs(out)
+        try:
+            fs.extract(out)
+            check("extract refuses image symlink by default", False, "no error raised")
+        except Exception as exc:
+            check("extract refuses image symlink by default",
+                  "symlink" in str(exc), str(exc)[:100])
+        check("extract default did not create image symlink",
+              not os.path.lexists(os.path.join(out, "sub", "link")))
+        fs.extract(out, allow_symlinks=True)
+        link = os.path.join(out, "sub", "link")
+        check("extract allows safe relative symlink", os.path.islink(link))
+        check("extract safe symlink target preserved",
+              os.readlink(link) == "../f1", os.readlink(link) if os.path.islink(link) else "")
+        with open(os.path.join(out, "f1"), "rb") as f:
+            check("extract safe symlink payload", f.read() == b"payload\n")
+
+        for label, target in (("absolute", "/tmp/qfs_extract_escape"),
+                              ("escape", "../../etc/passwd")):
+            bad = os.path.join(td, f"{label}.img")
+            if not _mkfs_ext4(bad, 16 * 1024 * 1024):
+                continue
+            _run(["debugfs", "-w", "-R", f"symlink /bad {target}", bad])
+            bfs = q.open(bad, writable=True).filesystem()
+            bout = os.path.join(td, f"{label}-out")
+            os.makedirs(bout)
+            try:
+                bfs.extract(bout, allow_symlinks=True)
+                check(f"extract refuses {label} symlink", False, "no error raised")
+            except Exception as exc:
+                check(f"extract refuses {label} symlink",
+                      ("absolute" in str(exc)) if label == "absolute" else ("escape" in str(exc)),
+                      str(exc)[:120])
+            check(f"extract {label} symlink left no link",
+                  not os.path.lexists(os.path.join(bout, "bad")))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def t_extract_traversal():
     src = os.path.join(IMG, "ext4.img")
     if not os.path.exists(src):
@@ -698,7 +939,7 @@ def t_qcow2_zero_cluster():
         struct.pack_into(">Q", head, l2_off + 0, 1)   # ZERO_PLAIN over a backing file
         struct.pack_into(">Q", head, l2_off + 8, 0)   # unallocated -> backing
         open(path, "wb").write(bytes(head))
-        img = q.open(path)
+        img = q.open(path, allow_backing=True)
         check("qcow2 zero cluster reads zero", img.read(0, 64) == bytes(64), repr(img.read(0, 16)))
         expect = pattern(cluster * 2, b"BACKINGDATA")[cluster:cluster + 11]
         check("qcow2 unallocated reads backing", img.read(cluster, 11) == expect, repr(img.read(cluster, 11)))
@@ -1251,6 +1492,7 @@ def main():
     t_vmdk_stream()
     t_dmg_zlib()
     t_backing()
+    t_qcow2_backing_escape()
     t_fat32()
     t_ext4()
     t_partitions(os.path.join(IMG, "mbr_ext4.img"), "mbr", "mbr")
@@ -1267,6 +1509,9 @@ def main():
     t_ext4_journal_valid_csum()
     t_ext4_journal_csum_gate()
     t_extract_traversal()
+    t_extract_host_symlink()
+    t_extract_no_overwrite()
+    t_extract_image_symlink()
     t_write_ext4_fragmented()
     t_ntfs_compressed_read()
     t_ntfs_lznt1()

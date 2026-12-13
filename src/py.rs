@@ -293,8 +293,21 @@ impl Filesystem {
     }
 
     /// Dump the whole tree into a host directory. Returns the file count.
-    fn extract(&self, dest: &str) -> PyResult<usize> {
-        self.fs.extract(std::path::Path::new(dest)).map_err(err)
+    ///
+    /// By default this never overwrites an existing path, never follows a
+    /// symlink inside `dest`, and rejects symlinks from the image. Pass
+    /// `overwrite=True` for regular files and `allow_symlinks=True` only for
+    /// safe relative symlink targets.
+    #[pyo3(signature = (dest, *, overwrite=false, allow_symlinks=false))]
+    fn extract(
+        &self,
+        dest: &str,
+        overwrite: bool,
+        allow_symlinks: bool,
+    ) -> PyResult<usize> {
+        self.fs
+            .extract_with(std::path::Path::new(dest), overwrite, allow_symlinks)
+            .map_err(err)
     }
 
     /// Copy a host directory tree into the filesystem. Returns the file count.
@@ -444,8 +457,13 @@ impl Image {
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, format=None, *, writable=false))]
-fn open(path: &str, format: Option<&str>, writable: bool) -> PyResult<Image> {
+#[pyo3(signature = (path, format=None, *, writable=false, allow_backing=false))]
+fn open(
+    path: &str,
+    format: Option<&str>,
+    writable: bool,
+    allow_backing: bool,
+) -> PyResult<Image> {
     let fmt_name = match format {
         Some(f) if f != "auto" => f.to_string(),
         _ => {
@@ -455,7 +473,7 @@ fn open(path: &str, format: Option<&str>, writable: bool) -> PyResult<Image> {
                 .ok_or_else(|| PyRuntimeError::new_err("cannot detect image format"))?
         }
     };
-    let dev = format::open_ext(path, Some(&fmt_name), writable).map_err(err)?;
+    let dev = format::open_ext_opts(path, Some(&fmt_name), writable, allow_backing).map_err(err)?;
     Ok(Image {
         dev,
         path: path.to_string(),
