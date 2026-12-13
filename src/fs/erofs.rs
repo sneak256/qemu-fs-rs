@@ -14,11 +14,21 @@ const SUPER_OFFSET: u64 = 1024;
 const SUPER_SIZE: usize = 128;
 
 const FEATURE_COMPAT_SB_CHKSUM: u32 = 0x1;
+const FEATURE_INCOMPAT_LZ4_0PADDING: u32 = 0x1;
 const FEATURE_INCOMPAT_COMPR_CFGS: u32 = 0x2;
+const FEATURE_INCOMPAT_CHUNKED_FILE: u32 = 0x4;
 const FEATURE_INCOMPAT_DEVICE_TABLE: u32 = 0x8;
 const FEATURE_INCOMPAT_ZTAILPACKING: u32 = 0x10;
 const FEATURE_INCOMPAT_FRAGMENTS: u32 = 0x20;
 const FEATURE_INCOMPAT_DEDUPE: u32 = 0x20;
+/// EROFS_ALL_FEATURE_INCOMPAT from fs/erofs/erofs_fs.h.
+const FEATURE_INCOMPAT_ALL: u32 = FEATURE_INCOMPAT_LZ4_0PADDING
+    | FEATURE_INCOMPAT_COMPR_CFGS
+    | FEATURE_INCOMPAT_CHUNKED_FILE
+    | FEATURE_INCOMPAT_DEVICE_TABLE
+    | FEATURE_INCOMPAT_ZTAILPACKING
+    | FEATURE_INCOMPAT_FRAGMENTS
+    | FEATURE_INCOMPAT_DEDUPE;
 
 const INODE_FLAT_PLAIN: u32 = 0;
 const INODE_COMPRESSED_FULL: u32 = 1;
@@ -44,8 +54,10 @@ pub struct ErofsEntry {
     pub size: u64,
     pub mode: u16,
     pub inode: u32,
-    pub mtime: u32,
+    pub mtime: u64,
     pub link_target: Option<String>,
+    /// Full 64-bit node id; `inode` above is only the public 32-bit view.
+    nid: u64,
 }
 
 struct Inode {
@@ -68,6 +80,8 @@ pub struct Erofs {
     pub blocks: u32,
     pub meta_blkaddr: u32,
     pub root_nid: u64,
+    pub build_time: u64,
+    pub build_time_nsec: u32,
     pub volume_name: String,
     pub uuid: [u8; 16],
     pub feature_incompat: u32,
@@ -114,6 +128,12 @@ impl Erofs {
                 )));
             }
         }
+        if feature_incompat & !FEATURE_INCOMPAT_ALL != 0 {
+            return Err(Error::new(format!(
+                "erofs: unknown feature_incompat bits set ({feature_incompat:#x}); \
+                 known mask is {FEATURE_INCOMPAT_ALL:#x}"
+            )));
+        }
         let unsupported = feature_incompat
             & (FEATURE_INCOMPAT_COMPR_CFGS
                 | FEATURE_INCOMPAT_DEVICE_TABLE
@@ -133,6 +153,8 @@ impl Erofs {
             blocks: rd_le32(&sb, 0x24),
             meta_blkaddr: rd_le32(&sb, 0x28),
             root_nid: rd_le16(&sb, 0x0e) as u64,
+            build_time: rd_le64(&sb, 0x18),
+            build_time_nsec: rd_le32(&sb, 0x20),
             volume_name: String::from_utf8_lossy(cstr(&sb[0x40..0x50])).into_owned(),
             uuid,
             feature_incompat,
@@ -180,10 +202,17 @@ impl Erofs {
         };
         let mode = rd_le16(&raw, 0x04);
         let (size, mtime) = if version == 0 {
-            (rd_le32(&raw, 0x08) as u64, 0)
+            // erofs_read_inode(): compact inodes inherit the build time.
+            (rd_le32(&raw, 0x08) as u64, self.build_time)
         } else {
             (rd_le64(&raw, 0x08), rd_le64(&raw, 0x20))
         };
+        let dev_size = self.dev.size();
+        if size > dev_size {
+            return Err(Error::new(format!(
+                "erofs: nid {nid} size {size} exceeds device size {dev_size}"
+            )));
+        }
         let raw_blkaddr = rd_le32(&raw, 0x10);
         let chunkformat = rd_le16(&raw, 0x10);
         let chunkbits = if layout == INODE_CHUNK_BASED {
@@ -237,6 +266,21 @@ impl Erofs {
                 let tail_disk = ino.layout == INODE_FLAT_INLINE;
                 let disk_blocks = if tail_disk { nblocks - 1 } else { nblocks };
                 let disk_bytes = disk_blocks * bs;
+                if disk_blocks > 0 {
+                    if ino.raw_blkaddr == NULL_ADDR {
+                        return Err(Error::new(format!(
+                            "erofs: nid {} has a null data block address",
+                            ino.nid
+                        )));
+                    }
+                    let data_end = ino.raw_blkaddr as u64 * bs + disk_bytes;
+                    if data_end > self.dev.size() {
+                        return Err(Error::new(format!(
+                            "erofs: nid {} data blocks exceed the image",
+                            ino.nid
+                        )));
+                    }
+                }
                 let mut out = vec![0u8; (end - pos) as usize];
                 if pos < disk_bytes {
                     let n = (end.min(disk_bytes) - pos) as usize;
@@ -246,8 +290,24 @@ impl Erofs {
                 if end > disk_bytes {
                     let from = pos.max(disk_bytes);
                     let inline_len = ino.size - disk_bytes;
+                    // erofs_map_blocks_flatmode(): the tail must stay inside the
+                    // block that holds the inode; otherwise it would read the
+                    // next block's bytes as file data.
+                    let inline_off = self.inline_off(ino);
+                    if (inline_off % bs) + inline_len > bs {
+                        return Err(Error::new(format!(
+                            "erofs: inline data cross block boundary @ nid {}",
+                            ino.nid
+                        )));
+                    }
+                    if inline_off.checked_add(inline_len).map_or(true, |e| e > self.dev.size()) {
+                        return Err(Error::new(format!(
+                            "erofs: inline data outside the image @ nid {}",
+                            ino.nid
+                        )));
+                    }
                     let mut tail = vec![0u8; inline_len as usize];
-                    self.dev.read_at(&mut tail, self.inline_off(ino))?;
+                    self.dev.read_at(&mut tail, inline_off)?;
                     let dst_off = (from - pos) as usize;
                     let src_off = (from - disk_bytes) as usize;
                     let n = (end - from) as usize;
@@ -265,6 +325,16 @@ impl Erofs {
                 };
                 // indexes start at ALIGN(inode + xattr, unit) in the metadata area
                 let table_off = align_up(self.inline_off(ino), unit);
+                let nchunks = ino.size.div_ceil(chunk_size);
+                if table_off
+                    .checked_add(unit * nchunks)
+                    .map_or(true, |e| e > self.dev.size())
+                {
+                    return Err(Error::new(format!(
+                        "erofs: nid {} chunk index table exceeds the image",
+                        ino.nid
+                    )));
+                }
                 let mut out = Vec::with_capacity((end - pos) as usize);
                 let mut chunk = pos / chunk_size;
                 while chunk * chunk_size < end {
@@ -277,12 +347,16 @@ impl Erofs {
                     if blkaddr == NULL_ADDR {
                         out.resize(out.len() + n, 0);
                     } else {
+                        let off = blkaddr as u64 * bs + (from - chunk_start);
+                        if off + n as u64 > self.dev.size() {
+                            return Err(Error::new(format!(
+                                "erofs: nid {} chunk {chunk} points outside the image",
+                                ino.nid
+                            )));
+                        }
                         let start = out.len();
                         out.resize(start + n, 0);
-                        self.dev.read_at(
-                            &mut out[start..],
-                            blkaddr as u64 * bs + (from - chunk_start),
-                        )?;
+                        self.dev.read_at(&mut out[start..], off)?;
                     }
                     chunk += 1;
                 }
@@ -296,6 +370,14 @@ impl Erofs {
     }
 
     fn read_all(&self, ino: &Inode) -> Result<Vec<u8>> {
+        if ino.size > self.dev.size() {
+            return Err(Error::new(format!(
+                "erofs: nid {} size {} exceeds device size {}",
+                ino.nid,
+                ino.size,
+                self.dev.size()
+            )));
+        }
         let size = usize::try_from(ino.size)
             .map_err(|_| Error::new(format!("erofs: nid {} is too large", ino.nid)))?;
         self.read_data(ino, 0, size)
@@ -356,7 +438,8 @@ impl Erofs {
                     size: child.size,
                     mode: child.mode,
                     inode: nid as u32,
-                    mtime: child.mtime as u32,
+                    mtime: child.mtime,
+                    nid,
                     link_target: if is_symlink {
                         Some(self.symlink_target(&child)?)
                     } else {
@@ -377,7 +460,7 @@ impl Erofs {
                 .iter()
                 .find(|e| e.name == part)
                 .ok_or_else(|| Error::new(format!("erofs: not found: {path}")))?;
-            ino = self.read_inode(e.inode as u64)?;
+            ino = self.read_inode(e.nid)?;
         }
         Ok(ino)
     }
@@ -398,7 +481,8 @@ impl Erofs {
             size: ino.size,
             mode: ino.mode,
             inode: ino.nid as u32,
-            mtime: ino.mtime as u32,
+            mtime: ino.mtime,
+            nid: ino.nid,
             link_target: if t == "symlink" {
                 Some(self.symlink_target(&ino)?)
             } else {
@@ -421,6 +505,8 @@ impl Erofs {
             ("block_size".into(), self.block_size.to_string()),
             ("blocks".into(), self.blocks.to_string()),
             ("root_nid".into(), self.root_nid.to_string()),
+            ("build_time".into(), self.build_time.to_string()),
+            ("build_time_nsec".into(), self.build_time_nsec.to_string()),
             ("volume_name".into(), self.volume_name.clone()),
             ("feature_incompat".into(), format!("{:#x}", self.feature_incompat)),
             ("feature_compat".into(), format!("{:#x}", self.feature_compat)),

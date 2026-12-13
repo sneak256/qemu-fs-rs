@@ -1475,6 +1475,86 @@ def t_ext4_journal_valid_csum():
         if os.path.exists(work):
             os.remove(work)
 
+
+def _erofs_crc32c(crc, data):
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc
+
+
+def _erofs_u16(b, off):
+    return struct.unpack_from("<H", b, off)[0]
+
+
+def _erofs_u32(b, off):
+    return struct.unpack_from("<I", b, off)[0]
+
+
+def _erofs_u64(b, off):
+    return struct.unpack_from("<Q", b, off)[0]
+
+
+def _erofs_reseal(b):
+    """Recompute the superblock crc32c after mutating an image."""
+    bs = 1 << b[1024 + 0x0C]
+    if _erofs_u32(b, 1024 + 0x08) & 1:
+        b[1024 + 0x04:1024 + 0x08] = b"\0\0\0\0"
+        got = _erofs_crc32c(0xFFFFFFFF, bytes(b[1024:bs]))
+        struct.pack_into("<I", b, 1024 + 0x04, got)
+
+
+def _erofs_inode(blob, nid):
+    bs = 1 << blob[1024 + 0x0C]
+    off = _erofs_u32(blob, 1024 + 0x28) * bs + nid * 32
+    fmt = _erofs_u16(blob, off)
+    version = fmt & 1
+    layout = (fmt >> 1) & 7
+    isize = 32 if version == 0 else 64
+    size = _erofs_u32(blob, off + 8) if version == 0 else _erofs_u64(blob, off + 8)
+    xic = _erofs_u16(blob, off + 2)
+    xattr = 0 if xic == 0 else 12 + 4 * (xic - 1)
+    return off, version, layout, isize, size, xattr, _erofs_u32(blob, off + 0x10)
+
+
+def _erofs_dir_data(blob, nid):
+    off, _ver, layout, isize, size, xattr, raw = _erofs_inode(blob, nid)
+    bs = 1 << blob[1024 + 0x0C]
+    if layout == 0:          # flat plain
+        return bytes(blob[raw * bs:raw * bs + size])
+    if layout == 2:          # flat inline
+        start = off + isize + xattr
+        return bytes(blob[start:start + size])
+    raise RuntimeError("test helper: unsupported erofs dir layout %d" % layout)
+
+
+def _erofs_find(blob, path):
+    """Resolve a path in a fixture to its full 64-bit nid (test-side parser)."""
+    nid = _erofs_u16(blob, 1024 + 0x0E)
+    for part in path.strip("/").split("/"):
+        data = _erofs_dir_data(blob, nid)
+        bs = 1 << blob[1024 + 0x0C]
+        found = None
+        for base in range(0, len(data), bs):
+            blk = data[base:base + bs]
+            nameoff = _erofs_u16(blk, 8)
+            count = nameoff // 12
+            for i in range(count):
+                noff = _erofs_u16(blk, i * 12 + 8)
+                nend = _erofs_u16(blk, (i + 1) * 12 + 8) if i + 1 < count else len(blk)
+                name = blk[noff:nend].split(b"\0")[0].decode("utf-8", "replace")
+                if name == part:
+                    found = _erofs_u64(blk, i * 12)
+                    break
+            if found is not None:
+                break
+        if found is None:
+            raise RuntimeError("test helper: %s not found in fixture" % path)
+        nid = found
+    return nid
+
+
 def _erofs_big_bytes():
     return bytes((i * 7) % 251 for i in range(9000))
 
@@ -1497,6 +1577,8 @@ def t_erofs():
     st = fs.stat("/empty")
     check("erofs stat empty", st.size == 0 and not st.is_dir)
     check("erofs stat dir", fs.stat("/dir").is_dir)
+    check("erofs compact mtime inherits build_time",
+          fs.stat("/hello.txt").mtime == "2023-11-14 22:13:20 UTC", fs.stat("/hello.txt").mtime)
     check("erofs readlink", fs.readlink("/link") == "hello.txt")
     many = fs.list("/many")
     check("erofs multi-block dir", len(many) == 400 and sorted(e.name for e in many)[0] == "f000", len(many))
@@ -1561,6 +1643,155 @@ def t_erofs_extended():
     mt = fs.stat("/hello.txt").mtime
     check("erofs extended mtime", bool(mt) and "1970" not in str(mt), str(mt))
 
+
+def t_erofs_hardening():
+    """Malformed images must produce ordinary errors, not panics or huge allocs."""
+    print("erofs malformed images")
+    img = os.path.join(IMG, "erofs.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs malformed (no erofs.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_erofs_bad_")
+    try:
+        # inline tail may not cross the block that holds the inode
+        b = bytearray(open(img, "rb").read())
+        hello = _erofs_find(b, "/hello.txt")
+        struct.pack_into("<I", b, _erofs_inode(b, hello)[0] + 8, 0x301)
+        _erofs_reseal(b)
+        p = os.path.join(td, "cross.img")
+        open(p, "wb").write(b)
+        try:
+            q.open(p).filesystem().read_file("/hello.txt")
+            check("erofs inline cross-block refused", False, "read went through")
+        except Exception as exc:
+            check("erofs inline cross-block refused",
+                  "cross block boundary" in str(exc), str(exc)[:110])
+
+        # a huge i_size must be rejected before vec![0; size]
+        b = bytearray(open(img, "rb").read())
+        struct.pack_into("<I", b, _erofs_inode(b, hello)[0] + 8, 0xFFFFFFFF)
+        _erofs_reseal(b)
+        p = os.path.join(td, "huge.img")
+        open(p, "wb").write(b)
+        try:
+            fs = q.open(p).filesystem()
+            fs.read_file("/hello.txt")
+            check("erofs huge i_size refused", False, "read went through")
+        except Exception as exc:
+            check("erofs huge i_size refused",
+                  "exceeds device size" in str(exc), str(exc)[:110])
+
+        # unknown incompat feature bits are refused up front
+        b = bytearray(open(img, "rb").read())
+        struct.pack_into("<I", b, 1024 + 0x50, 0x100)
+        _erofs_reseal(b)
+        p = os.path.join(td, "feature.img")
+        open(p, "wb").write(b)
+        try:
+            q.open(p).filesystem().list("/")
+            check("erofs unknown feature refused", False, "listing went through")
+        except Exception as exc:
+            check("erofs unknown feature refused",
+                  "unknown feature_incompat" in str(exc), str(exc)[:110])
+
+        # extended inode mtime is 64-bit and must not be truncated to u32
+        ext = os.path.join(IMG, "erofs_ext.img")
+        if os.path.exists(ext):
+            b = bytearray(open(ext, "rb").read())
+            hello = _erofs_find(b, "/hello.txt")
+            off, version, *_ = _erofs_inode(b, hello)
+            check("erofs extended helper sees 64-byte inode", version == 1, version)
+            struct.pack_into("<Q", b, off + 0x20, 0x100000000)
+            _erofs_reseal(b)
+            p = os.path.join(td, "mtime64.img")
+            open(p, "wb").write(b)
+            mt = q.open(p).filesystem().stat("/hello.txt").mtime
+            check("erofs extended mtime keeps 64 bits", str(mt).startswith("2106-02-07"), str(mt))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_erofs_chunk_paths():
+    """Multi-chunk files, chunk boundaries, holes and 8-byte chunk indexes."""
+    print("erofs chunk paths")
+    multi = os.path.join(IMG, "erofs_chunk_multi.img")
+    if os.path.exists(multi):
+        fs = q.open(multi).filesystem()
+        chunky = bytes((i * 7) % 251 for i in range(40000))
+        check("erofs chunk multi size", fs.stat("/chunky.bin").size == 40000)
+        check("erofs chunk multi data", fs.read_file("/chunky.bin") == chunky)
+        sparse = b"S" * 4096 + b"\0" * 4096 + b"T" * 4096
+        check("erofs chunk sparse file", fs.read_file("/sparse.bin") == sparse)
+    else:
+        print("  SKIP erofs chunk multi (no erofs_chunk_multi.img)")
+
+    indexed = os.path.join(IMG, "erofs_chunk_idx.img")
+    if os.path.exists(indexed):
+        fs = q.open(indexed).filesystem()
+        check("erofs chunk idx listing", [e.name for e in fs.list("/")] == ["file"])
+        expect = b"A" * 4096 + b"\0" * 4096 + b"B" * 4096
+        check("erofs chunk idx 8-byte entries", fs.read_file("/file") == expect)
+        check("erofs chunk idx hole size", fs.stat("/file").size == 12288)
+    else:
+        print("  SKIP erofs chunk idx (no erofs_chunk_idx.img)")
+
+
+
+def t_erofs_nid64():
+    """A dirent nid above 2^32 must resolve to the right inode (sparse image)."""
+    print("erofs 64-bit nid")
+    td = tempfile.mkdtemp(prefix="qfs_erofs_nid64_")
+    p = os.path.join(td, "nid64.img")
+    bs = 4096
+    nid = 0x100000000
+    try:
+        with open(p, "wb") as f:
+            sb = bytearray(128)
+            struct.pack_into("<I", sb, 0, 0xE0F5E1E2)
+            sb[0x0C] = 12
+            struct.pack_into("<H", sb, 0x0E, 36)
+            struct.pack_into("<Q", sb, 0x10, 2)
+            struct.pack_into("<I", sb, 0x24, 4)
+            struct.pack_into("<I", sb, 0x28, 0)
+            f.seek(1024)
+            f.write(sb)
+            root_off = 36 * 32
+            root = bytearray(32)
+            struct.pack_into("<H", root, 0, 2 << 1)   # flat inline
+            struct.pack_into("<H", root, 4, 0o040755)
+            struct.pack_into("<I", root, 8, 40)
+            f.seek(root_off)
+            f.write(root)
+            d = bytearray(40)
+            for i, (child, nameoff, ftype) in enumerate(((36, 36, 2), (36, 37, 2), (nid, 39, 1))):
+                struct.pack_into("<Q", d, i * 12, child)
+                struct.pack_into("<H", d, i * 12 + 8, nameoff)
+                d[i * 12 + 10] = ftype
+            d[36:40] = b"...h"                   # "." + ".." + "h"
+            f.seek(root_off + 32)
+            f.write(d)
+            f.seek(nid * 32)
+            fi = bytearray(32)
+            struct.pack_into("<H", fi, 4, 0o100644)
+            struct.pack_into("<I", fi, 8, 5)
+            struct.pack_into("<I", fi, 16, 2)
+            f.write(fi)
+            f.seek(2 * bs)
+            f.write(b"hello")
+            f.truncate(nid * 32 + 32)
+    except OSError as exc:
+        print("  SKIP erofs nid64 (%s)" % exc)
+        shutil.rmtree(td, ignore_errors=True)
+        return
+    try:
+        fs = q.open(p).filesystem()
+        check("erofs nid64 listing", [e.name for e in fs.list("/")] == ["h"])
+        check("erofs nid64 stat", fs.stat("/h").size == 5)
+        check("erofs nid64 read", fs.read_file("/h") == b"hello")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
     t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)
@@ -1590,6 +1821,9 @@ def main():
     t_erofs_chunk()
     t_erofs_compressed()
     t_erofs_extended()
+    t_erofs_hardening()
+    t_erofs_chunk_paths()
+    t_erofs_nid64()
     t_write_fat()
     t_write_ext4()
     t_write_ntfs()

@@ -31,7 +31,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn fmt_ts(ts: u32) -> String {
+fn fmt_ts(ts: u64) -> String {
     if ts == 0 {
         return String::new();
     }

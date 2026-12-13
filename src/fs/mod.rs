@@ -28,7 +28,7 @@ pub struct UnifiedEntry {
     pub size: u64,
     pub mode: u16,
     pub inode: u32,
-    pub mtime: u32,
+    pub mtime: u64,
     pub link_target: Option<String>,
 }
 
@@ -512,7 +512,7 @@ impl FsKind {
                     size: e.size,
                     mode: e.mode,
                     inode: e.inode,
-                    mtime: e.mtime,
+                    mtime: e.mtime as u64,
                     link_target: e.link_target,
                 })
                 .collect()),
@@ -705,7 +705,7 @@ impl FsKind {
                     size: e.size,
                     mode: e.mode,
                     inode: e.inode,
-                    mtime: e.mtime,
+                    mtime: e.mtime as u64,
                     link_target: e.link_target,
                 })
             }
@@ -720,7 +720,7 @@ impl FsKind {
                     size: m.size,
                     mode: if m.is_dir { 0o040755 } else { 0o100644 },
                     inode: m.mft_ref as u32,
-                    mtime: m.mtime,
+                    mtime: m.mtime as u64,
                     link_target: None,
                 })
             }
