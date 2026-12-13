@@ -37,3 +37,7 @@ keep their original licenses. Corresponding source for the LGPL parts is this
 repository.
 
 QEMU license texts: https://gitlab.com/qemu-project/qemu/-/blob/master/LICENSE
+
+EROFS (src/fs/erofs.rs) is original code written against the on-disk format
+documented in Linux fs/erofs/erofs_fs.h (dual-licensed GPL-2.0-only OR
+Apache-2.0); no kernel source code was copied into this project.

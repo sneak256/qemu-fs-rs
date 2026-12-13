@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Filesystem auto-detection and a uniform view over FAT / ext.
 
+pub mod erofs;
 pub mod ext;
 pub mod ext_write;
 pub mod fat;
@@ -15,6 +16,7 @@ pub enum FsKind {
     Fat(fat::Fat),
     Ext(ext::Ext),
     Ntfs(ntfs::Ntfs),
+    Erofs(erofs::Erofs),
 }
 
 #[derive(Clone)]
@@ -44,6 +46,12 @@ pub fn detect(dev: Arc<dyn BlockDevice>) -> Result<FsKind> {
 }
 
 pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<FsKind> {
+    // erofs: magic 0xE0F5E1E2 at offset 1024
+    if let Ok(m) = read_vec(&*dev, 1024, 4) {
+        if rd_le32(&m, 0) == 0xE0F5_E1E2 {
+            return Ok(FsKind::Erofs(erofs::Erofs::open(dev)?));
+        }
+    }
     // ext family: magic 0xEF53 at offset 1024 + 0x38
     if let Ok(sb) = read_vec(&*dev, 0x438, 2) {
         if rd_le16(&sb, 0) == 0xef53 {
@@ -462,6 +470,7 @@ impl FsKind {
                 }
             }
             FsKind::Ntfs(_) => "ntfs",
+            FsKind::Erofs(_) => "erofs",
         }
     }
 
@@ -470,6 +479,7 @@ impl FsKind {
             FsKind::Fat(f) => f.info(),
             FsKind::Ext(e) => e.info(),
             FsKind::Ntfs(n) => n.info(),
+            FsKind::Erofs(e) => e.info(),
         }
     }
 
@@ -524,6 +534,21 @@ impl FsKind {
                 }
                 Ok(v)
             }
+            FsKind::Erofs(e) => Ok(e
+                .list(p)?
+                .into_iter()
+                .map(|x| UnifiedEntry {
+                    path: x.path,
+                    name: x.name,
+                    is_dir: x.is_dir,
+                    is_symlink: x.is_symlink,
+                    size: x.size,
+                    mode: x.mode,
+                    inode: x.inode,
+                    mtime: x.mtime,
+                    link_target: x.link_target,
+                })
+                .collect()),
         }
     }
 
@@ -601,6 +626,7 @@ impl FsKind {
             FsKind::Fat(f) => f.read_file(&real),
             FsKind::Ext(e) => e.read_file(&real),
             FsKind::Ntfs(n) => n.read_file(&real),
+            FsKind::Erofs(e) => e.read_file(&real),
         }
     }
 
@@ -644,6 +670,7 @@ impl FsKind {
             }
             // FAT has no symbolic links: reparse points do not exist there
             FsKind::Fat(_) => Ok(None),
+            FsKind::Erofs(e) => Ok(e.stat(path)?.link_target.clone()),
         }
     }
 
@@ -697,6 +724,20 @@ impl FsKind {
                     link_target: None,
                 })
             }
+            FsKind::Erofs(e) => {
+                let x = e.stat(path)?;
+                Ok(UnifiedEntry {
+                    name: x.name,
+                    path: x.path,
+                    is_dir: x.is_dir,
+                    is_symlink: x.is_symlink,
+                    size: x.size,
+                    mode: x.mode,
+                    inode: x.inode,
+                    mtime: x.mtime,
+                    link_target: x.link_target,
+                })
+            }
         }
     }
 
@@ -705,6 +746,7 @@ impl FsKind {
             FsKind::Fat(f) => f.writable(),
             FsKind::Ext(e) => e.writable(),
             FsKind::Ntfs(n) => n.writable(),
+            FsKind::Erofs(_) => false,
         }
     }
 
@@ -738,6 +780,7 @@ impl FsKind {
             FsKind::Fat(f) => f.create_file(&real, data),
             FsKind::Ext(e) => e.create_file(&real, data),
             FsKind::Ntfs(n) => n.create_file(&real, data),
+            FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
         }
     }
 
@@ -749,6 +792,7 @@ impl FsKind {
             FsKind::Fat(f) => f.mkdir(&real),
             FsKind::Ext(e) => e.mkdir(&real),
             FsKind::Ntfs(n) => n.mkdir(&real),
+            FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
         }
     }
 
@@ -759,6 +803,7 @@ impl FsKind {
             FsKind::Fat(f) => f.remove(&real),
             FsKind::Ext(e) => e.remove(&real),
             FsKind::Ntfs(n) => n.remove(&real),
+            FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
         }
     }
 

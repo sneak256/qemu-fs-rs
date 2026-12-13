@@ -8,7 +8,7 @@
 
 - **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链（`allow_backing=True` 显式开启）、快照元数据)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
 - **分区表**：MBR（含扩展分区链）、GPT（含类型名、分区名、GUID）
-- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）
+- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）、EROFS（flat/inline/chunk-based，compact/extended inode，符号链接；压缩与多设备镜像明确拒绝）
 - **文件系统写**：FAT、ext4、NTFS 都能建文件、建目录、覆盖写、删除（NTFS 删除除外），可整目录 `import_tree` / `extract`，不需要 root、不需要 FUSE
 - **自动探测**：与 QEMU `bdrv_probe` 相同的魔术字识别
 - **Python 原生 API**：`open / probe / read / partitions / filesystem / ls / cat / walk`
@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.6.2-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.7.0-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -217,7 +217,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 238 passed, 0 failed
+python3 tests/test_all.py        # 261 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。
@@ -282,3 +282,9 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.7.0
+
+- 新增只读 EROFS 支持（`src/fs/erofs.rs`）：按 Linux 6.1 `fs/erofs/erofs_fs.h` 的磁盘格式实现，不是移植内核代码。支持 32 字节 compact / 64 字节 extended inode、flat plain / flat inline（尾块内联）/ chunk-based（chunk 索引或 4 字节块映射、空洞补零）数据布局、多块目录、符号链接、`feature_compat` 的超级块校验和（crc32c 覆盖块内 1024 字节之后的部分）。
+- 压缩（LZ4/LZMA、tail-packing、fragments/dedupe）与多设备镜像在打开或读取 inode 时明确报 `compressed erofs is not supported`，不会把压缩数据当文件内容返回；写操作报 `filesystem is read-only`。
+- 测试用真实 `mkfs.erofs 1.5` 生成的镜像（默认布局、`--chunksize=4096`、`-zlz4hc`、`--preserve-mtime` 扩展 inode），覆盖目录遍历、跨块文件、内联文件、符号链接、400 项多块目录、extract 与只读拒绝。

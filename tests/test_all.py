@@ -1474,6 +1474,93 @@ def t_ext4_journal_valid_csum():
     finally:
         if os.path.exists(work):
             os.remove(work)
+
+def _erofs_big_bytes():
+    return bytes((i * 7) % 251 for i in range(9000))
+
+
+def t_erofs():
+    """Read a real mkfs.erofs image: dirs, inline data, cross-block file, symlink."""
+    print("erofs")
+    img = os.path.join(IMG, "erofs.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs (no erofs.img)")
+        return
+    fs = q.open(img).filesystem()
+    check("erofs detected", fs.kind_name == "erofs", fs.kind_name)
+    names = sorted(e.name for e in fs.list("/"))
+    check("erofs root listing", names == ["big.bin", "dir", "empty", "hello.txt", "link", "many"], str(names))
+    check("erofs inline file", fs.read_file("/hello.txt") == b"hello erofs\n")
+    check("erofs cross-block file", fs.read_file("/big.bin") == _erofs_big_bytes())
+    check("erofs nested file", fs.read_file("/dir/nested.txt") == b"n" * 5000)
+    check("erofs empty file", fs.read_file("/empty") == b"")
+    st = fs.stat("/empty")
+    check("erofs stat empty", st.size == 0 and not st.is_dir)
+    check("erofs stat dir", fs.stat("/dir").is_dir)
+    check("erofs readlink", fs.readlink("/link") == "hello.txt")
+    many = fs.list("/many")
+    check("erofs multi-block dir", len(many) == 400 and sorted(e.name for e in many)[0] == "f000", len(many))
+    check("erofs read-only", fs.writable() is False)
+    try:
+        fs.create("/nope", b"x")
+        check("erofs create refused", False, "create succeeded")
+    except Exception as exc:
+        check("erofs create refused", "read-only" in str(exc), str(exc)[:80])
+
+    td = tempfile.mkdtemp(prefix="qfs_erofs_")
+    try:
+        fs.extract(td, allow_symlinks=True)
+        with open(os.path.join(td, "big.bin"), "rb") as f:
+            check("erofs extract big.bin", f.read() == _erofs_big_bytes())
+        link = os.path.join(td, "link")
+        check("erofs extract symlink", os.path.islink(link) and os.readlink(link) == "hello.txt")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_erofs_chunk():
+    """Chunk-based inodes map each chunk through the metadata index table."""
+    print("erofs chunk")
+    img = os.path.join(IMG, "erofs_chunk.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs chunk (no erofs_chunk.img)")
+        return
+    fs = q.open(img).filesystem()
+    check("erofs chunk kind", fs.kind_name == "erofs", fs.kind_name)
+    check("erofs chunk big.bin", fs.read_file("/big.bin") == _erofs_big_bytes())
+    check("erofs chunk nested", fs.read_file("/dir/nested.txt") == b"n" * 5000)
+    check("erofs chunk hello", fs.read_file("/hello.txt") == b"hello erofs\n")
+    check("erofs chunk many", len(fs.list("/many")) == 400)
+
+
+def t_erofs_compressed():
+    """A compressed erofs image is refused, not decoded as garbage."""
+    print("erofs compressed")
+    img = os.path.join(IMG, "erofs_lz4.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs compressed (no erofs_lz4.img)")
+        return
+    try:
+        fs = q.open(img).filesystem()
+        fs.list("/")
+        check("erofs compressed refused", False, "listing went through")
+    except Exception as exc:
+        check("erofs compressed refused", "compressed" in str(exc), str(exc)[:100])
+
+
+def t_erofs_extended():
+    """64-byte extended inodes carry a real mtime; compact ones do not."""
+    print("erofs extended inode")
+    img = os.path.join(IMG, "erofs_ext.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs extended (no erofs_ext.img)")
+        return
+    fs = q.open(img).filesystem()
+    check("erofs extended root", sorted(e.name for e in fs.list("/"))[:2] == ["big.bin", "dir"])
+    check("erofs extended big.bin", fs.read_file("/big.bin") == _erofs_big_bytes())
+    mt = fs.stat("/hello.txt").mtime
+    check("erofs extended mtime", bool(mt) and "1970" not in str(mt), str(mt))
+
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
     t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)
@@ -1499,6 +1586,10 @@ def main():
     t_partitions(os.path.join(IMG, "gpt_ext4.img"), "gpt", "gpt")
     t_probe()
     t_ntfs()
+    t_erofs()
+    t_erofs_chunk()
+    t_erofs_compressed()
+    t_erofs_extended()
     t_write_fat()
     t_write_ext4()
     t_write_ntfs()
