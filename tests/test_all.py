@@ -1732,8 +1732,91 @@ def t_erofs_chunk_paths():
         expect = b"A" * 4096 + b"\0" * 4096 + b"B" * 4096
         check("erofs chunk idx 8-byte entries", fs.read_file("/file") == expect)
         check("erofs chunk idx hole size", fs.stat("/file").size == 12288)
+
+        # a non-zero device_id must not silently read the primary device
+        try:
+            b = bytearray(open(indexed, "rb").read())
+            nid = _erofs_find(b, "/file")
+            off, _ver, _layout, isize, _size, xattr, _raw = _erofs_inode(b, nid)
+            table = ((off + isize + xattr + 7) // 8) * 8
+            struct.pack_into("<H", b, table + 2, 1)
+            td = tempfile.mkdtemp(prefix="qfs_erofs_dev_")
+            try:
+                p = os.path.join(td, "dev.img")
+                open(p, "wb").write(b)
+                q.open(p).filesystem().read_file("/file")
+                check("erofs chunk non-zero device refused", False, "read went through")
+            finally:
+                shutil.rmtree(td, ignore_errors=True)
+        except Exception as exc:
+            check("erofs chunk non-zero device refused",
+                  "multi-device" in str(exc), str(exc)[:110])
     else:
         print("  SKIP erofs chunk idx (no erofs_chunk_idx.img)")
+
+    sparse = os.path.join(IMG, "erofs_chunk_sparse.img")
+    if os.path.exists(sparse):
+        fs = q.open(sparse).filesystem()
+        check("erofs chunk sparse listing", [e.name for e in fs.list("/")] == ["h"])
+        check("erofs chunk sparse logical size", fs.stat("/h").size == 0x100000)
+        data = fs.read_file("/h")
+        check("erofs chunk sparse all-hole read",
+              len(data) == 0x100000 and data[:4096] == b"A" * 4096
+              and data[4096:] == bytes(0x100000 - 4096), len(data))
+    else:
+        print("  SKIP erofs chunk sparse (no erofs_chunk_sparse.img)")
+
+
+def t_erofs_alloc_limit():
+    """Huge/edge i_size must fail normally under a 96 MiB address-space limit."""
+    print("erofs allocation limits")
+    img = os.path.join(IMG, "erofs.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs alloc limit (no erofs.img)")
+        return
+    try:
+        import resource  # noqa: F401
+    except ImportError:
+        print("  SKIP erofs alloc limit (no resource module)")
+        return
+    base = bytearray(open(img, "rb").read())
+    hello = _erofs_find(base, "/hello.txt")
+    off = _erofs_inode(base, hello)[0]
+    td = tempfile.mkdtemp(prefix="qfs_erofs_lim_")
+    child = """
+import resource, sys
+try:
+    resource.setrlimit(resource.RLIMIT_AS, (96 << 20, 96 << 20))
+except (ValueError, OSError):
+    pass
+import qemu_fs
+try:
+    data = qemu_fs.open(sys.argv[1]).filesystem().read_file("/hello.txt")
+    print("READ", len(data))
+except BaseException as exc:
+    print("ERR", type(exc).__name__, str(exc)[:140])
+"""
+    try:
+        for fmt, name, needle in ((4, "inline.img", "cross block boundary"),
+                                  (0, "plain.img", "cannot allocate")):
+            b = bytearray(base)
+            struct.pack_into("<H", b, off, fmt)
+            struct.pack_into("<I", b, off + 8, 0x08000000)
+            struct.pack_into("<I", b, off + 16, 0)
+            _erofs_reseal(b)
+            p = os.path.join(td, name)
+            with open(p, "wb") as f:
+                f.write(b)
+                f.truncate(0x08000000)      # sparse: i_size == device size
+            r = subprocess.run([sys.executable, "-c", child, p],
+                               capture_output=True, text=True, timeout=120)
+            ok = (r.returncode == 0 and "ERR" in r.stdout and needle in r.stdout
+                  and "READ" not in r.stdout)
+            check("erofs alloc limit %s" % name.split(".")[0], ok,
+                  "rc=%s out=%r err=%r" % (r.returncode, r.stdout.strip()[:100],
+                                           r.stderr.strip()[-100:]))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
 
 
 
@@ -1824,6 +1907,7 @@ def main():
     t_erofs_hardening()
     t_erofs_chunk_paths()
     t_erofs_nid64()
+    t_erofs_alloc_limit()
     t_write_fat()
     t_write_ext4()
     t_write_ntfs()

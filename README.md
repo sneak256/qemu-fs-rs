@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.7.1-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.7.2-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -217,7 +217,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # 生成测试镜像（ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp，缺失则跳过）
-python3 tests/test_all.py        # 276 passed, 0 failed
+python3 tests/test_all.py        # 282 passed, 0 failed
 ```
 
 测试覆盖：所有格式的数据读取（含压缩簇、扩展 L2、backing 链）、元数据字段、MBR/GPT 分区识别、FAT32 / ext4 / NTFS 的文件读取（含 70 KB 跨 extent 文件、300 KB 跨多段 runlist 文件、超过 `$INDEX_ROOT` 容量的 80 项目录索引）、三种文件系统的写入往返（建文件/目录、长文件名、512 KB 非驻留文件、覆盖、删除）、ext4 `inline_data` 读取与转普通 extent、400 项大目录、htree 索引目录、强碎片文件（140 KB/200 段）与脏卷日志回放的写入、NTFS 压缩流（存储型与真实 LZNT1 块）读取与 ADS 读取、错误路径。
@@ -282,6 +282,13 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.7.2
+
+- Chunk-based files are allowed to be larger than the image: `i_size` is a logical length and `EROFS_NULL_ADDR` chunks read as zeroes, so `list` / `stat` / `read_file` now work on sparse files whose logical size exceeds the device size. Flat layouts keep the strict `size <= device size` bound.
+- Null and inline-tail validation now happens before the output buffer is allocated; all large allocations use `try_reserve_exact` and return `erofs: cannot allocate N bytes for nid X` instead of aborting the process on OOM. A 128 MiB `i_size` at the device-size boundary now reports `inline data cross block boundary` (or the allocation error for flat files) under a 96 MiB address-space limit.
+- Checked arithmetic for `meta_blkaddr * block + nid * 32`, the chunk index table length, and chunk data offsets; 8-byte chunk indexes with a non-zero `device_id` are refused instead of silently reading the primary device.
+- `fmt_ts()` computes days/seconds from the full `u64`, so mtimes above `i64::MAX` no longer wrap into negative years.
 
 ### 0.7.1
 

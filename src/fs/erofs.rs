@@ -53,6 +53,8 @@ pub struct ErofsEntry {
     pub is_symlink: bool,
     pub size: u64,
     pub mode: u16,
+    /// 32-bit view only; use the internal 64-bit nid for lookup.  Entries
+    /// whose nids differ by 2^32 can share this value.
     pub inode: u32,
     pub mtime: u64,
     pub link_target: Option<String>,
@@ -168,9 +170,15 @@ impl Erofs {
 
     fn read_inode(&self, nid: u64) -> Result<Inode> {
         // erofs_iloc(): meta_blkaddr block + nid * sizeof(compact inode)
-        let off = self.meta_blkaddr as u64 * self.block() + nid.checked_mul(32).ok_or_else(|| {
-            Error::new(format!("erofs: nid {nid} overflows the metadata area"))
-        })?;
+        let meta_off = (self.meta_blkaddr as u64)
+            .checked_mul(self.block())
+            .ok_or_else(|| Error::new(format!("erofs: nid {nid} overflows the metadata area")))?;
+        let off = meta_off
+            .checked_add(
+                nid.checked_mul(32)
+                    .ok_or_else(|| Error::new(format!("erofs: nid {nid} overflows the metadata area")))?,
+            )
+            .ok_or_else(|| Error::new(format!("erofs: nid {nid} overflows the metadata area")))?;
         let mut hdr = [0u8; 2];
         self.dev.read_at(&mut hdr, off)?;
         let format = u16::from_le_bytes(hdr);
@@ -208,7 +216,11 @@ impl Erofs {
             (rd_le64(&raw, 0x08), rd_le64(&raw, 0x20))
         };
         let dev_size = self.dev.size();
-        if size > dev_size {
+        // Chunk-based files may be sparse: their logical size can exceed the
+        // image, with EROFS_NULL_ADDR chunks reading as zeroes.  Flat layouts
+        // cannot address data outside the device, so keep the strict bound
+        // there.
+        if layout != INODE_CHUNK_BASED && size > dev_size {
             return Err(Error::new(format!(
                 "erofs: nid {nid} size {size} exceeds device size {dev_size}"
             )));
@@ -254,6 +266,17 @@ impl Erofs {
         ino.inode_off + ino.inode_isize as u64 + ino.xattr_isize as u64
     }
 
+    fn alloc_zeroed(&self, len: usize, nid: u64) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| {
+            Error::new(format!(
+                "erofs: cannot allocate {len} bytes for nid {nid}"
+            ))
+        })?;
+        out.resize(len, 0);
+        Ok(out)
+    }
+
     fn read_data(&self, ino: &Inode, pos: u64, len: usize) -> Result<Vec<u8>> {
         let end = pos.saturating_add(len as u64).min(ino.size);
         if ino.size == 0 || pos >= end {
@@ -273,7 +296,12 @@ impl Erofs {
                             ino.nid
                         )));
                     }
-                    let data_end = ino.raw_blkaddr as u64 * bs + disk_bytes;
+                    let data_end = (ino.raw_blkaddr as u64)
+                        .checked_mul(bs)
+                        .and_then(|v| v.checked_add(disk_bytes))
+                        .ok_or_else(|| {
+                            Error::new(format!("erofs: nid {} data blocks overflow", ino.nid))
+                        })?;
                     if data_end > self.dev.size() {
                         return Err(Error::new(format!(
                             "erofs: nid {} data blocks exceed the image",
@@ -281,7 +309,37 @@ impl Erofs {
                         )));
                     }
                 }
-                let mut out = vec![0u8; (end - pos) as usize];
+                // Validate the inline tail before allocating the output, so a
+                // bogus i_size cannot trigger a huge allocation first.
+                let inline_off = self.inline_off(ino);
+                let inline_len = if tail_disk && ino.size > disk_bytes {
+                    ino.size - disk_bytes
+                } else {
+                    0
+                };
+                if inline_len != 0 {
+                    // erofs_map_blocks_flatmode(): the tail must stay inside the
+                    // block that holds the inode; otherwise it would read the
+                    // next block's bytes as file data.
+                    if (inline_off % bs) + inline_len > bs {
+                        return Err(Error::new(format!(
+                            "erofs: inline data cross block boundary @ nid {}",
+                            ino.nid
+                        )));
+                    }
+                    if inline_off
+                        .checked_add(inline_len)
+                        .map_or(true, |e| e > self.dev.size())
+                    {
+                        return Err(Error::new(format!(
+                            "erofs: inline data outside the image @ nid {}",
+                            ino.nid
+                        )));
+                    }
+                }
+                let total = usize::try_from(end - pos)
+                    .map_err(|_| Error::new(format!("erofs: nid {} is too large", ino.nid)))?;
+                let mut out = self.alloc_zeroed(total, ino.nid)?;
                 if pos < disk_bytes {
                     let n = (end.min(disk_bytes) - pos) as usize;
                     self.dev
@@ -289,24 +347,9 @@ impl Erofs {
                 }
                 if end > disk_bytes {
                     let from = pos.max(disk_bytes);
-                    let inline_len = ino.size - disk_bytes;
-                    // erofs_map_blocks_flatmode(): the tail must stay inside the
-                    // block that holds the inode; otherwise it would read the
-                    // next block's bytes as file data.
-                    let inline_off = self.inline_off(ino);
-                    if (inline_off % bs) + inline_len > bs {
-                        return Err(Error::new(format!(
-                            "erofs: inline data cross block boundary @ nid {}",
-                            ino.nid
-                        )));
-                    }
-                    if inline_off.checked_add(inline_len).map_or(true, |e| e > self.dev.size()) {
-                        return Err(Error::new(format!(
-                            "erofs: inline data outside the image @ nid {}",
-                            ino.nid
-                        )));
-                    }
-                    let mut tail = vec![0u8; inline_len as usize];
+                    let tail_len = usize::try_from(inline_len)
+                        .map_err(|_| Error::new(format!("erofs: nid {} is too large", ino.nid)))?;
+                    let mut tail = self.alloc_zeroed(tail_len, ino.nid)?;
                     self.dev.read_at(&mut tail, inline_off)?;
                     let dst_off = (from - pos) as usize;
                     let src_off = (from - disk_bytes) as usize;
@@ -326,8 +369,11 @@ impl Erofs {
                 // indexes start at ALIGN(inode + xattr, unit) in the metadata area
                 let table_off = align_up(self.inline_off(ino), unit);
                 let nchunks = ino.size.div_ceil(chunk_size);
+                let table_len = unit.checked_mul(nchunks).ok_or_else(|| {
+                    Error::new(format!("erofs: nid {} chunk index table overflows", ino.nid))
+                })?;
                 if table_off
-                    .checked_add(unit * nchunks)
+                    .checked_add(table_len)
                     .map_or(true, |e| e > self.dev.size())
                 {
                     return Err(Error::new(format!(
@@ -335,28 +381,47 @@ impl Erofs {
                         ino.nid
                     )));
                 }
-                let mut out = Vec::with_capacity((end - pos) as usize);
+                let total = usize::try_from(end - pos)
+                    .map_err(|_| Error::new(format!("erofs: nid {} is too large", ino.nid)))?;
+                let mut out = self.alloc_zeroed(total, ino.nid)?;
                 let mut chunk = pos / chunk_size;
                 while chunk * chunk_size < end {
                     let ent = read_vec(&*self.dev, table_off + unit * chunk, unit as usize)?;
+                    if unit == 8 {
+                        let device_id = rd_le16(&ent, 2);
+                        if device_id != 0 {
+                            return Err(Error::new(format!(
+                                "erofs: nid {} chunk {chunk} uses device {device_id}; multi-device erofs is not supported",
+                                ino.nid
+                            )));
+                        }
+                    }
                     let blkaddr = if unit == 8 { rd_le32(&ent, 4) } else { rd_le32(&ent, 0) };
                     let chunk_start = chunk * chunk_size;
                     let from = pos.max(chunk_start);
                     let to = end.min(chunk_start + chunk_size);
                     let n = (to - from) as usize;
-                    if blkaddr == NULL_ADDR {
-                        out.resize(out.len() + n, 0);
-                    } else {
-                        let off = blkaddr as u64 * bs + (from - chunk_start);
-                        if off + n as u64 > self.dev.size() {
+                    if blkaddr != NULL_ADDR {
+                        let off = (blkaddr as u64)
+                            .checked_mul(bs)
+                            .and_then(|v| v.checked_add(from - chunk_start))
+                            .ok_or_else(|| {
+                                Error::new(format!(
+                                    "erofs: nid {} chunk {chunk} offset overflows",
+                                    ino.nid
+                                ))
+                            })?;
+                        if off
+                            .checked_add(n as u64)
+                            .map_or(true, |e| e > self.dev.size())
+                        {
                             return Err(Error::new(format!(
                                 "erofs: nid {} chunk {chunk} points outside the image",
                                 ino.nid
                             )));
                         }
-                        let start = out.len();
-                        out.resize(start + n, 0);
-                        self.dev.read_at(&mut out[start..], off)?;
+                        let dst = (from - pos) as usize;
+                        self.dev.read_at(&mut out[dst..dst + n], off)?;
                     }
                     chunk += 1;
                 }
@@ -370,7 +435,7 @@ impl Erofs {
     }
 
     fn read_all(&self, ino: &Inode) -> Result<Vec<u8>> {
-        if ino.size > self.dev.size() {
+        if ino.layout != INODE_CHUNK_BASED && ino.size > self.dev.size() {
             return Err(Error::new(format!(
                 "erofs: nid {} size {} exceeds device size {}",
                 ino.nid,

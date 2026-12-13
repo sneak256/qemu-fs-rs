@@ -35,8 +35,8 @@ fn fmt_ts(ts: u64) -> String {
     if ts == 0 {
         return String::new();
     }
-    let days = ts as i64 / 86_400;
-    let secs = ts as i64 % 86_400;
+    let days = (ts / 86_400) as i64;
+    let secs = ts % 86_400;
     let (y, m, d) = civil_from_days(days);
     format!(
         "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",

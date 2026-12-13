@@ -27,6 +27,8 @@ pub struct UnifiedEntry {
     pub is_symlink: bool,
     pub size: u64,
     pub mode: u16,
+    /// 32-bit view of the filesystem inode number; may collide for nids
+    /// above 2^32, so never use it as a unique key.
     pub inode: u32,
     pub mtime: u64,
     pub link_target: Option<String>,
