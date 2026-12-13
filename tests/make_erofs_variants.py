@@ -168,6 +168,31 @@ def walk(b, meta, root):
     return out
 
 
+def lz4_zeros(n):
+    """LZ4 block decoding to n zero bytes (one literal plus one long match)."""
+    assert n >= 20
+    out = bytearray([0x1F, 0x00, 0x01, 0x00])
+    rest = n - 1 - 4 - 15
+    while rest >= 255:
+        out.append(255)
+        rest -= 255
+    out.append(rest)
+    return bytes(out)
+
+
+def lz4_literals(byte, n):
+    """LZ4 block decoding to n copies of one byte (single literal run)."""
+    out = bytearray([0xF0 if n >= 15 else n << 4])
+    if n >= 15:
+        rest = n - 15
+        while rest >= 255:
+            out.append(255)
+            rest -= 255
+        out.append(rest)
+    out += bytes([byte]) * n
+    return bytes(out)
+
+
 def main():
     src = "tests/images/erofs_lz4.img"
     if len(sys.argv) > 1:
@@ -204,6 +229,28 @@ def main():
     fix_sb_checksum(bad)
     open("tests/images/erofs_compact_14bit.img", "wb").write(bad)
     print(f"wrote erofs_compact_14bit.img (nid {target['nid']} -> 16 KiB clusters)")
+
+    # 3) no-0padding streams that decode past the requested extent: legacy
+    #    producers compressed the whole input block into the pcluster, so a
+    #    4 KiB file can hide an 8 KiB stream.  safe-partial decoding in the
+    #    kernel truncates at the requested length instead of failing.
+    over = bytearray(no0)
+    big = next(i for i in inodes if i["size"] == 9000)
+    nested = next(i for i in inodes if i["size"] == 5000)
+    zb = compressed_pblks(over, big)[0]
+    ab = compressed_pblks(over, nested)[0]
+    struct.pack_into("<I", over, big["off"] + 8, 4096)
+    struct.pack_into("<I", over, nested["off"] + 8, 100)
+    zs = lz4_zeros(8192)
+    over[zb * BS : zb * BS + len(zs)] = zs
+    over[zb * BS + len(zs) : (zb + 1) * BS] = bytes(BS - len(zs))
+    als = lz4_literals(ord("A"), 200)
+    over[ab * BS : ab * BS + len(als)] = als
+    over[ab * BS + len(als) : (ab + 1) * BS] = bytes(BS - len(als))
+    fix_sb_checksum(over)
+    open("tests/images/erofs_lz4_no0pad_over.img", "wb").write(over)
+    print("wrote erofs_lz4_no0pad_over.img (nid %d 4 KiB file, nid %d 100-byte file)"
+          % (big["nid"], nested["nid"]))
 
 
 if __name__ == "__main__":

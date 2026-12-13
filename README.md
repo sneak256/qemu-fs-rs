@@ -8,7 +8,7 @@
 
 - **12 种镜像格式**：raw、qcow2(v2/v3，含压缩簇、扩展 L2、backing 链（`allow_backing=True` 显式开启）、快照元数据)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
 - **分区表**：MBR（含扩展分区链）、GPT（含类型名、分区名、GUID）
-- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）、EROFS（flat/inline/chunk-based，compact/extended inode，LZ4 压缩 full/compact 索引、0padding 与无 0padding 镜像，符号链接；LZMA/tail-packing/多设备镜像明确拒绝）
+- **文件系统读**：FAT12/16/32、ext2/ext3/ext4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树索引 + LZNT1 压缩流 + ADS + reparse point）、EROFS（flat/inline/chunk-based，compact/extended inode，LZ4 压缩 full/compact 索引、0padding 与无 0padding 镜像（含 legacy 超长 pcluster 截断），符号链接；LZMA/tail-packing/多设备镜像明确拒绝）
 - **文件系统写**：FAT、ext4、NTFS 都能建文件、建目录、覆盖写、删除（NTFS 删除除外），可整目录 `import_tree` / `extract`，不需要 root、不需要 FUSE
 - **自动探测**：与 QEMU `bdrv_probe` 相同的魔术字识别
 - **Python 原生 API**：`open / probe / read / partitions / filesystem / ls / cat / walk`
@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.8.1-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.8.2-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -282,6 +282,12 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.8.2
+
+- 无 `LZ4_0PADDING` 的镜像现在完整按内核 `LZ4_decompress_safe_partial()` 语义解码：legacy 生产者会把整个输入块压进一个 pcluster，压缩流可能解出比请求 extent 更多的字节。literal 或 match 越过 extent 尾部时不再报 `literals out of bounds` / `match exceeds output`，而是写到 extent 填满就停止；带 0padding 的镜像仍保持严格，超界继续报错。
+- 新增 `erofs_lz4_no0pad_over.img`：4 KiB 文件背后是解出 8192 字节的零流（match 超界），100 字节文件背后是 200 个 literal（literal 超界），两者都按 safe-partial 截断返回，与 liblz4 对照一致。
+- 已记录但本版不处理的边界：`PLAIN`（`SHIFTED` / `INTERLACED`）变换仍按 4 KiB 页语义处理，13/14-bit cluster 下 `clusterofs >= 4096` 的 plain extent 没有 fixture 也未验证；压缩目录、`COMPACTED_2B` 的多 HEAD / 尾部 4B 区同样缺真实镜像；`strict_end` 只看超级块 flag，将来做范围读取时需按请求携带 `partial_decoding`。
 
 ### 0.8.1
 

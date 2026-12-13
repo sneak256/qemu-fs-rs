@@ -1680,6 +1680,28 @@ def t_erofs_lz4_no0pad():
     check("erofs no0pad many", len(fs.list("/many")) == 400, len(fs.list("/many")))
 
 
+def t_erofs_lz4_no0pad_over():
+    """Legacy pclusters decoding past the extent are truncated, not refused."""
+    print("erofs compressed no-0padding overlong pclusters")
+    img = os.path.join(IMG, "erofs_lz4_no0pad_over.img")
+    if not os.path.exists(img):
+        print("  SKIP erofs no-0padding overlong (no erofs_lz4_no0pad_over.img)")
+        return
+    fs = q.open(img).filesystem()
+    check("erofs no0pad overlong list",
+          [e.name for e in fs.list("/")] ==
+          ["big.bin", "dir", "empty", "hello.txt", "link", "many"],
+          [e.name for e in fs.list("/")])
+    # an 8 KiB zero stream behind a 4 KiB file: safe-partial decoding stops
+    # when the requested extent is full.
+    big = fs.read_file("/big.bin")
+    check("erofs no0pad overlong match",
+          len(big) == 4096 and big == b"\0" * 4096, (len(big), big[:8]))
+    # a 200-literal stream behind a 100-byte file: the literal run is cut.
+    nested = fs.read_file("/dir/nested.txt")
+    check("erofs no0pad overlong literal", nested == b"A" * 100, nested[:16])
+
+
 def t_erofs_compact_14bit():
     """COMPACTED_2B is only valid with 4 KiB clusters; other sizes are refused."""
     print("erofs compact index cluster size")
@@ -1998,6 +2020,7 @@ def main():
     t_erofs_compressed()
     t_erofs_compressed_full()
     t_erofs_lz4_no0pad()
+    t_erofs_lz4_no0pad_over()
     t_erofs_compact_14bit()
     t_erofs_extended()
     t_erofs_hardening()

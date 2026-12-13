@@ -4,6 +4,7 @@
 !/tests/images/erofs_lz4_full.img
 !/tests/images/erofs_lz4_no0pad.img
 !/tests/images/erofs_compact_14bit.img
+!/tests/images/erofs_lz4_no0pad_over.img
 /tests/images/*.qcow2
 /tests/images/*.vmdk
 /tests/images/*.vdi

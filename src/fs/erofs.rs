@@ -666,10 +666,20 @@ impl Erofs {
                     }
                 }
             }
-            if ip.checked_add(lit).map_or(true, |e| e > src.len())
-                || op.checked_add(lit).map_or(true, |e| e > dst.len())
-            {
+            if ip.checked_add(lit).map_or(true, |e| e > src.len()) {
                 return Err(Error::new("erofs: lz4 literals out of bounds".to_string()));
+            }
+            if op.checked_add(lit).map_or(true, |e| e > dst.len()) {
+                if strict_end {
+                    return Err(Error::new("erofs: lz4 literals out of bounds".to_string()));
+                }
+                // Legacy producers could put compressed data for more than
+                // one extent into a single pcluster.  safe-partial decoding
+                // keeps writing until the output is full and drops the rest.
+                let n = dst.len() - op;
+                dst[op..].copy_from_slice(&src[ip..ip + n]);
+                op = dst.len();
+                break;
             }
             dst[op..op + lit].copy_from_slice(&src[ip..ip + lit]);
             ip += lit;
@@ -717,7 +727,15 @@ impl Erofs {
                 .checked_add(4)
                 .ok_or_else(|| Error::new("erofs: lz4 match length overflows".to_string()))?;
             if op.checked_add(mlen).map_or(true, |e| e > dst.len()) {
-                return Err(Error::new("erofs: lz4 match exceeds output".to_string()));
+                if strict_end {
+                    return Err(Error::new("erofs: lz4 match exceeds output".to_string()));
+                }
+                // Same legacy over-run as above, now with a match token.
+                while op < dst.len() {
+                    dst[op] = dst[op - offset];
+                    op += 1;
+                }
+                break;
             }
             for _ in 0..mlen {
                 dst[op] = dst[op - offset];
