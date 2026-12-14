@@ -4,6 +4,7 @@ import struct
 import subprocess
 #!/usr/bin/env python3
 """End-to-end tests for the qemu_fs Python module."""
+import gc
 import hashlib
 import os
 import sys
@@ -2445,23 +2446,53 @@ def t_api_contract():
         os.utime(script, (1700000000, 1700000000))
         sub = os.path.join(src, "sub")
         os.mkdir(sub)
+        with open(os.path.join(sub, "nested.txt"), "w") as f:
+            f.write("nested\n")
+        os.symlink("x.sh", os.path.join(src, "link"))
+        long_target = "d" * 70
+        os.symlink(long_target, os.path.join(src, "longlink"))
+        os.symlink("/usr/lib", os.path.join(src, "abslink"))
+        os.chmod(src, 0o700)
         os.utime(sub, (1700000100, 1700000100))
+        os.utime(src, (1700000200, 1700000200))
 
         img_path = os.path.join(td, "ext4.img")
         shutil.copyfile(os.path.join(IMG, "ext4_inline.img"), img_path)
         img = q.open(img_path, writable=True)
         fs = img.filesystem()
         n = fs.import_tree(src)
-        check("import_tree count", n == 1, str(n))
+        check("import_tree count", n == 5, str(n))
         st = fs.stat("/x.sh")
         check("import keeps exec bit", (st.mode & 0o777) == 0o755, str(st.mode))
         check("import keeps mtime", st.mtime == "2023-11-14 22:13:20 UTC", st.mtime)
         check("import dir mtime", fs.stat("/sub").mtime == "2023-11-14 22:15:00 UTC",
               fs.stat("/sub").mtime)
+        check("import root mode", (fs.stat("/").mode & 0o777) == 0o700,
+              oct(fs.stat("/").mode))
+        check("import root mtime", fs.stat("/").mtime == "2023-11-14 22:16:40 UTC",
+              fs.stat("/").mtime)
+        check("import nested file", fs.read_text("/sub/nested.txt") == "nested\n")
+        check("import symlink exists", fs.stat("/link", follow=False).is_symlink)
+        check("import symlink target", fs.read_link("/link") == "x.sh",
+              str(fs.read_link("/link")))
+        check("import long symlink target", fs.read_link("/longlink") == "d" * 70,
+              str(fs.read_link("/longlink")))
+        check("import absolute symlink target", fs.read_link("/abslink") == "/usr/lib",
+              str(fs.read_link("/abslink")))
 
         out = os.path.join(td, "out")
-        n = fs.extract(out)
-        check("extract count", n == 2, str(n))
+        n = fs.extract(out, allow_symlinks=True, allow_absolute_symlinks=True)
+        check("extract count", n == 6, str(n))
+        check("extract nested", open(os.path.join(out, "sub", "nested.txt")).read() == "nested\n")
+        check("extract symlink", os.path.islink(os.path.join(out, "link")))
+        check("extract absolute symlink", os.readlink(os.path.join(out, "abslink")) == "/usr/lib")
+        try:
+            fs.extract(os.path.join(td, "out2"), allow_symlinks=True)
+            check("extract rejects absolute by default", False, "extract went through")
+        except RuntimeError as e:
+            check("extract rejects absolute by default", "absolute symlink target" in str(e), str(e)[:90])
+        check("extract root mode", (os.stat(out).st_mode & 0o777) == 0o700, oct(os.stat(out).st_mode))
+        check("extract root mtime", int(os.stat(out).st_mtime) == 1700000200, str(os.stat(out).st_mtime))
         hst = os.stat(os.path.join(out, "x.sh"))
         check("extract restores mode", (hst.st_mode & 0o777) == 0o755, oct(hst.st_mode))
         check("extract restores mtime", int(hst.st_mtime) == 1700000000, str(hst.st_mtime))
@@ -2483,6 +2514,11 @@ def t_api_contract():
             check("read past eof raises", "past the image size" in str(e), str(e))
         padded = img.read(size, 16, allow_past_eof=True)
         check("read past eof explicit pad", padded == b"\0" * 16)
+        try:
+            img.read_sector(size // 512, 1)
+            check("read_sector past eof raises", False)
+        except RuntimeError as e:
+            check("read_sector past eof raises", "past the image size" in str(e))
 
         try:
             fs.walk("/", max_depth=0)
@@ -2536,6 +2572,20 @@ def t_api_contract():
         finally:
             holder.terminate()
             holder.wait(timeout=10)
+
+        life_img = os.path.join(td, "life.img")
+        shutil.copyfile(os.path.join(IMG, "ext4_inline.img"), life_img)
+        im1 = q.open(life_img, writable=True)
+        im2 = q.open(life_img, writable=True)
+        del im1
+        gc.collect()
+        code = "import qemu_fs as q; q.open(%r, writable=True)" % life_img
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        check("lock survives first handle drop", proc.returncode != 0, proc.stderr.strip())
+        del im2
+        gc.collect()
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        check("lock released with last handle", proc.returncode == 0, proc.stderr.strip())
 
         qc = os.path.join(IMG, "qcow2_ext4.img")
         before = hashlib.sha256(open(qc, "rb").read()).hexdigest()

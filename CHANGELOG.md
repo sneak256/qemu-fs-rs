@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.10.1
+
+修复 0.10.0 交叉复核指出的 rootfs 与写保护边界。
+
+### rootfs 导入
+
+- `import_tree` 现在保留符号链接：短目标（<60 字节）按 ext4 fast symlink 写入 `i_block`，长目标走普通数据块与 extent；FAT/NTFS 没有链接支持，会明确报错而不是静默跳过。
+- 目录先写子树、再 `set_meta` 恢复源目录 mode/mtime；导入结束后对镜像根目录 `/` 应用源根目录的 mode/mtime。此前空目录测试通过、但带子项的目录会被子项创建时间覆盖。
+- `import_tree` 返回值改为条目数（文件 + 符号链接）；`create` / `mkdir` / `write_file` 增加可选 `mtime` 参数，`import_tree` 内部使用同一路径。
+- `extract` 继续支持符号链接（`allow_symlinks=True`，仅相对且不逃逸的 target）；新增 `allow_absolute_symlinks=True` 保留绝对 target，供 chroot 式 rootfs 使用（在宿主上会指向 `dest` 之外，默认仍拒绝）。文件、目录和根目录的 mode/mtime 照常还原。
+
+### 写保护
+
+- 同进程多个可写句柄现在共享同一个 flock 文件描述：第一个 `Image` 释放后，锁由剩余句柄的 `dup` fd 持有；最后一个句柄释放时才解除。此前只做计数，第一个句柄一关锁就丢了。
+- QEMU 互斥仍是“打开时检测已有 `F_GETLK` 写锁”，不承诺阻止 QEMU 在之后启动；README 已改成“打开时检测，不能与 QEMU 同时写，请先关闭 QEMU”。
+- `read_sector` 不再内部传 `allow_past_eof=True`，越界扇区同样报错。
+
+### CLI 与文档
+
+- README 的 `qemu-fs info --allow-backing overlay.qcow2` 改为 `qemu-fs --allow-backing info overlay.qcow2`；`--backup` 的一次性语义写明。
+- `qemu-fs put` 增加 `--mode` / `--mtime`；`qemu-fs ls` 的人读输出只显示权限位（`644` 而不是 `100644`），JSON 仍保留完整 `Entry.mode`。
+- 测试新增嵌套目录/长短期符号链接/根目录元数据、`read_sector` 越界、同进程锁生命周期；全量 **403 passed / 0 failed**。
+
 ## 0.10.0
 
 面向“普通用户验收”的产品层修复。核心写路径不变，但默认行为有破坏性调整，升级前请读“迁移”一节。

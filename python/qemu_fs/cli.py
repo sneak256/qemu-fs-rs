@@ -93,7 +93,7 @@ def _cmd_ls(args):
     else:
         for e in entries:
             t = "d" if e["is_dir"] else ("l" if e["is_symlink"] else "-")
-            print(f"{t} {e['mode']:o} {e['size']:>12} {e['path']}")
+            print(f"{t} {(e['mode'] & 0o7777):04o} {e['size']:>12} {e['path']}")
 
 
 def _cmd_cat(args):
@@ -111,6 +111,7 @@ def _cmd_extract(args):
     fs = img.filesystem(partition=args.partition)
     n = fs.extract(args.dest, overwrite=args.overwrite,
                    allow_symlinks=args.allow_symlinks,
+                   allow_absolute_symlinks=args.allow_absolute_symlinks,
                    preserve=not args.no_preserve)
     print(f"extracted {n} entries to {args.dest}")
 
@@ -152,7 +153,7 @@ def _cmd_put(args):
                        allow_backing=args.allow_backing)
     fs = img.filesystem(partition=args.partition)
     with open(args.source, "rb") as f:
-        fs.write_file(_norm(args.dest), f.read())
+        fs.write_file(_norm(args.dest), f.read(), mode=args.mode, mtime=args.mtime)
     print(f"wrote {args.source} to {args.dest}")
 
 
@@ -199,6 +200,8 @@ def main(argv=None):
     q.add_argument("--partition", type=int, default=None)
     q.add_argument("--overwrite", action="store_true")
     q.add_argument("--allow-symlinks", action="store_true")
+    q.add_argument("--allow-absolute-symlinks", action="store_true",
+                   help="keep absolute symlink targets (chroot images only)")
     q.add_argument("--no-preserve", action="store_true", help="do not restore mode/mtime")
     q.set_defaults(func=_cmd_extract)
 
@@ -223,6 +226,8 @@ def main(argv=None):
     q.add_argument("source")
     q.add_argument("dest")
     q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--mode", type=lambda s: int(s, 8), default=None, help="permission bits, e.g. 755")
+    q.add_argument("--mtime", type=int, default=None, help="mtime in Unix seconds")
     q.add_argument("--backup", action="store_true", help="write image.bak before modifying")
     q.set_defaults(func=_cmd_put)
 

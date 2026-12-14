@@ -9,7 +9,7 @@
 - **12 种镜像格式**：raw、qcow2(v2/v3，压缩簇、扩展 L2、backing 链、快照元数据、簇分配 + 引用计数 + COW 写)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
 - **分区表**：MBR（含扩展分区链）、GPT（类型名、分区名、GUID）
 - **文件系统读**：FAT12/16/32、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）
-- **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除（NTFS 删除除外）；`import_tree` / `extract` 整目录搬运，ext4 透传权限与 mtime，不需要 root、不需要 FUSE
+- **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除（NTFS 删除除外）；`import_tree` / `extract` 整目录搬运，ext4 透传权限、mtime 与符号链接，不需要 root、不需要 FUSE
 - **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 写前生成 `.bak`；只读镜像回放日志自动在临时副本上做
 - **Python 原生 API + 随 wheel 安装的 CLI**
 - 纯 Rust 核心，无运行时依赖
@@ -21,7 +21,7 @@
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
-python3 -m pip install dist/qemu_fs-0.10.0-cp38-abi3-manylinux_2_34_x86_64.whl
+python3 -m pip install dist/qemu_fs-0.10.1-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式（先建 venv，maturin develop 需要虚拟环境）
 python3 -m venv .venv && . .venv/bin/activate
@@ -90,7 +90,7 @@ fs.create("/boot.sh", b"#!/bin/sh\nexec /sbin/init\n", mode=0o755)
 fs.write_file("/boot.sh", b"#!/bin/sh\nexec /bin/sh\n", mode=0o700)
 fs.remove("/boot.sh")
 
-fs.import_tree("./rootfs")            # 宿主 → 镜像，保留 mode/mtime，返回文件数
+fs.import_tree("./rootfs")            # 宿主 → 镜像，保留 mode/mtime 与符号链接，返回条目数
 fs.extract("./out")                   # 镜像 → 宿主，默认不覆盖、不跟随 symlink、还原 mode/mtime
 fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 ```
@@ -100,7 +100,7 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 写保护行为：
 
 - `writable=True` 会对镜像文件加 `flock(LOCK_EX|LOCK_NB)`，阻止另一个 qemu-fs 进程并发写。
-- 同时用 `fcntl(F_GETLK)` 查询 QEMU / qemu-img 的 `WRITE` 锁；检测到就直接报错，不会两个工具同时改同一份盘。
+- 同时用 `fcntl(F_GETLK)` 在打开时查询 QEMU / qemu-img 已有的 `WRITE` 锁；检测到就直接报错。这只是打开时检测，不阻止 QEMU 在之后启动，不支持与 QEMU 同时写，请先关闭 QEMU。
 - 同一进程内重复打开同一镜像会通过进程内计数放行，避免库自己锁死自己。
 - `backup=True` 在第一次写入前复制 `path.bak`；`.bak` 已存在时拒绝覆盖。
 - 只读镜像上 `filesystem(replay=True)` 会在系统临时目录复制一份、在副本上回放日志，打开后立即删除副本，原镜像不变；`replay_copy=False` 可退回“必须显式可写”的旧行为。
@@ -113,7 +113,7 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 | | `probe(path)` / `supported_formats()` / `version()` | 探测、格式列表、版本 |
 | `Image` | `.format` `.size` `.path` `.info()` | 基本信息与格式元数据 |
 | | `.read(offset, size, *, allow_past_eof=False)` | 读虚拟磁盘字节；越界默认报错，`allow_past_eof=True` 补零 |
-| | `.read_sector(n, count=1)` `.read_all()` | 按 512 字节扇区 / 整体读取（≤1 GiB） |
+| | `.read_sector(n, count=1)` `.read_all()` | 按 512 字节扇区 / 整体读取（≤1 GiB）；`read_sector` 同样严格越界 |
 | | `.write(offset, data)` | 镜像层原始写（qcow2 会做簇分配与 COW） |
 | | `.partitions()` `.slice(offset, length)` | 分区表 / 子视图 |
 | | `.filesystem(partition=None, replay=False, force=False, replay_copy=True)` | 打开文件系统；多分区候选时报错，需显式 `partition=N`；只读镜像回放自动用临时副本 |
@@ -122,9 +122,9 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 | `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_text()` `.walk(path, max_depth=2)` | 读取；`walk` 深度只接受 1..32 |
 | | `.streams()` `.read_stream()` `.read_link()` | NTFS ADS / 符号链接目标 |
 | | `.writable()` | 设备可写且卷状态允许 |
-| | `.create(path, data=None, mode=None)` `.mkdir(path, mode=None)` `.write_file(path, data, mode=None)` `.write_text(path, str)` | 创建/覆盖；mode 仅 ext4 持久化，FAT/NTFS 忽略 |
+| | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | 创建/覆盖；mode/mtime 仅 ext4 持久化，FAT/NTFS 忽略 |
 | | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4；NTFS 报不支持） |
-| | `.import_tree(src_dir)` `.extract(dest, *, overwrite=False, allow_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原 mode、mtime |
+| | `.import_tree(src_dir)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原文件、目录、根目录的 mode/mtime，并保留符号链接（FAT/NTFS 无符号链接） |
 | `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.mtime` `.link_target` `.to_dict()` | `mode` 是含类型位的整数；`mtime` 是 UTC 字符串 |
 
 ## 命令行
@@ -133,19 +133,20 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 qemu-fs --version
 qemu-fs probe disk.qcow2
 qemu-fs info disk.qcow2
-qemu-fs info --allow-backing overlay.qcow2
+qemu-fs --allow-backing info overlay.qcow2
 qemu-fs partitions disk.img
 qemu-fs ls disk.img /etc
 qemu-fs cat disk.img /etc/hostname
 qemu-fs walk disk.img / --depth 3
 qemu-fs fsinfo disk.img --partition 2
 qemu-fs extract disk.img ./rootfs
-qemu-fs put disk.img ./host.conf /etc/host.conf --backup
-qemu-fs mkdir disk.img /etc/conf.d --mode 755 --backup
+qemu-fs extract disk.img ./rootfs-chroot --allow-symlinks --allow-absolute-symlinks
+qemu-fs put disk.img ./host.conf /etc/host.conf --mode 600 --backup
+qemu-fs mkdir disk.img /etc/conf.d --mode 755
 qemu-fs --json ls disk.img /
 ```
 
-全局选项 `--json`、`--allow-backing`、`-f/--format` 放在子命令前；`put` / `mkdir` 会以可写方式打开镜像，`extract` 只读。
+全局选项 `--json`、`--allow-backing`、`-f/--format` 放在子命令前；`put` / `mkdir` 会以可写方式打开镜像，`extract` 只读。`--backup` 是“一次生成”的语义：`.bak` 已存在时会拒绝再次写入，第二次操作请换一个副本或先移走 `.bak`。`put` 支持 `--mode`（如 `755`）与 `--mtime`（Unix 秒）。
 
 ## 格式支持矩阵
 
@@ -200,7 +201,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 387 passed, 0 failed
+python3 tests/test_all.py        # 403 passed, 0 failed
 ```
 
 覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
@@ -211,7 +212,7 @@ python3 tests/test_all.py        # 387 passed, 0 failed
 
 - **写入没有崩溃一致性**：没有 dirty bit、写顺序屏障和 journal；断电可能留下泄漏簇或半写状态。写前请用 `backup=True` 或自行复制。
 - **qcow2 的 refcount 表不扩展**：表容量创建时固定，host 簇超出覆盖范围会报 `refcount table is too small`；refcount 块按需分配。快照删除/回滚不支持。
-- **不支持用 QEMU 同时写同一镜像**：本库用 `flock` + `F_GETLK` 检测占用并拒绝，但不会与 QEMU 协同写入；请先关闭 QEMU。
+- **不支持用 QEMU 同时写同一镜像**：本库在打开时用 `flock` + `F_GETLK` 检测已有占用并拒绝，但不会与 QEMU 协同写入；QEMU 在本库打开之后启动仍可能抢到锁，请先关闭 QEMU。
 - **`read_file()` 物化整文件**，没有可配置大小上限；读 3.9 GB `vmlinux` 会占 3.9 GB 内存。大文件请按已知偏移用 `Image.read(offset, size)` 分段读。
 - **FAT/NTFS 创建忽略 mode/mtime**：它们没有 POSIX 权限；`extract` 仍会按文件系统报告的 mtime 还原宿主文件时间。
 - **元数据是字符串**：`info()` 的数值字段与 `Entry.mtime` 以字符串返回；`Entry.mode` 是含 `S_IFREG/S_IFDIR` 类型位的整数，比较权限请 `& 0o7777`。

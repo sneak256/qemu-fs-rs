@@ -8,6 +8,8 @@ use crate::io::*;
 
 const S_IFDIR: u16 = 0x4000;
 const S_IFREG: u16 = 0x8000;
+const S_IFLNK: u16 = 0xa000;
+const S_IFMT: u16 = 0xf000;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const INCOMPAT_64BIT: u32 = 0x80;
 const RO_COMPAT_GDT_CSUM: u32 = 0x10;
@@ -1343,6 +1345,68 @@ impl Ext {
 
     /// Create/overwrite a file, optionally with an explicit mode (low 12
     /// permission bits, e.g. 0o755) and mtime (Unix seconds).
+    /// Set permission bits and/or timestamps on an existing inode (files,
+    /// directories and the root directory).
+    pub fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
+        self.check_writable()?;
+        let ino = self.resolve_ino(path)?;
+        let mut raw = self.inode_raw(ino)?;
+        if let Some(perm) = mode {
+            let old = rd_le16(&raw, 0);
+            raw[0..2].copy_from_slice(&((old & S_IFMT) | (perm & 0o7777)).to_le_bytes());
+        }
+        if let Some(t) = mtime {
+            raw[8..12].copy_from_slice(&t.to_le_bytes());
+            raw[12..16].copy_from_slice(&t.to_le_bytes());
+            raw[16..20].copy_from_slice(&t.to_le_bytes());
+        }
+        self.write_inode(ino, &mut raw)
+    }
+
+    /// Create a symbolic link. Targets shorter than 60 bytes are stored inline
+    /// in i_block (the fast-symlink layout); longer targets use a normal data
+    /// block and extent tree. Only ext supports this.
+    pub fn symlink_with(
+        &self,
+        path: &str,
+        target: &str,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> Result<()> {
+        self.check_writable()?;
+        let (parent, name) = Self::split(path);
+        Self::check_name(&name)?;
+        let pino = self.resolve_ino(&parent)?;
+        if self.lookup(pino, &name)?.is_some() {
+            return Err(Error::new(format!("ext: {path} already exists")));
+        }
+        if target.is_empty() {
+            return Err(Error::new("ext: refusing empty symlink target"));
+        }
+        let ino = self.alloc_inode(false)?;
+        let perm = mode.unwrap_or(0o777) & 0o7777;
+        let mut raw = self.new_inode(S_IFLNK | perm);
+        let t = mtime.unwrap_or_else(now);
+        raw[8..12].copy_from_slice(&t.to_le_bytes());
+        raw[12..16].copy_from_slice(&t.to_le_bytes());
+        raw[16..20].copy_from_slice(&t.to_le_bytes());
+        raw[4..8].copy_from_slice(&(target.len() as u32).to_le_bytes());
+        if target.len() < 60 {
+            raw[40..40 + target.len()].copy_from_slice(target.as_bytes());
+            self.write_inode(ino, &mut raw)?;
+        } else {
+            self.write_inode(ino, &mut raw)?;
+            self.write_data(ino, &mut raw, target.as_bytes())?;
+            let mut back = self.inode_raw(ino)?;
+            back[8..12].copy_from_slice(&t.to_le_bytes());
+            back[12..16].copy_from_slice(&t.to_le_bytes());
+            back[16..20].copy_from_slice(&t.to_le_bytes());
+            self.write_inode(ino, &mut back)?;
+        }
+        self.dir_insert(pino, &name, ino, 7)?;
+        Ok(())
+    }
+
     pub fn create_file_with(
         &self,
         path: &str,

@@ -274,17 +274,23 @@ impl Filesystem {
 
     /// Create (or overwrite) a regular file. `mode` is the POSIX permission
     /// bits to store (e.g. 0o755); only ext currently persists it.
-    #[pyo3(signature = (path, data=None, mode=None))]
-    fn create(&self, path: &str, data: Option<Vec<u8>>, mode: Option<u16>) -> PyResult<()> {
+    #[pyo3(signature = (path, data=None, mode=None, mtime=None))]
+    fn create(
+        &self,
+        path: &str,
+        data: Option<Vec<u8>>,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> PyResult<()> {
         self.fs
-            .create_with(path, &data.unwrap_or_default(), mode, None)
+            .create_with(path, &data.unwrap_or_default(), mode, mtime)
             .map_err(err)
     }
 
     /// Create a directory. `mode` is the POSIX permission bits to store.
-    #[pyo3(signature = (path, mode=None))]
-    fn mkdir(&self, path: &str, mode: Option<u16>) -> PyResult<()> {
-        self.fs.mkdir_with(path, mode, None).map_err(err)
+    #[pyo3(signature = (path, mode=None, mtime=None))]
+    fn mkdir(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> PyResult<()> {
+        self.fs.mkdir_with(path, mode, mtime).map_err(err)
     }
 
     /// Remove a file or an empty directory.
@@ -297,10 +303,16 @@ impl Filesystem {
     }
 
     /// Overwrite a file with new contents (and optionally its mode).
-    #[pyo3(signature = (path, data, mode=None))]
-    fn write_file(&self, path: &str, data: Vec<u8>, mode: Option<u16>) -> PyResult<()> {
+    #[pyo3(signature = (path, data, mode=None, mtime=None))]
+    fn write_file(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> PyResult<()> {
         self.fs
-            .create_with(path, &data, mode, None)
+            .create_with(path, &data, mode, mtime)
             .map_err(err)
     }
 
@@ -314,17 +326,27 @@ impl Filesystem {
     /// By default this never overwrites an existing path, never follows a
     /// symlink inside `dest`, and rejects symlinks from the image. Pass
     /// `overwrite=True` for regular files and `allow_symlinks=True` only for
-    /// safe relative symlink targets.
-    #[pyo3(signature = (dest, *, overwrite=false, allow_symlinks=false, preserve=true))]
+    /// safe relative symlink targets. `allow_absolute_symlinks=True` keeps
+    /// absolute targets verbatim for chroot-style images; on a host they point
+    /// outside `dest`.
+    #[pyo3(signature = (dest, *, overwrite=false, allow_symlinks=false,
+                       allow_absolute_symlinks=false, preserve=true))]
     fn extract(
         &self,
         dest: &str,
         overwrite: bool,
         allow_symlinks: bool,
+        allow_absolute_symlinks: bool,
         preserve: bool,
     ) -> PyResult<usize> {
         self.fs
-            .extract_with(std::path::Path::new(dest), overwrite, allow_symlinks, preserve)
+            .extract_with(
+                std::path::Path::new(dest),
+                overwrite,
+                allow_symlinks,
+                allow_absolute_symlinks,
+                preserve,
+            )
             .map_err(err)
     }
 
@@ -417,10 +439,12 @@ impl Image {
         Ok(())
     }
 
+    /// Read a 512-byte sector range. Sectors past EOF raise RuntimeError;
+    /// zero padding is never implicit.
     #[pyo3(signature = (sector, count=None))]
     fn read_sector(&self, sector: u64, count: Option<u64>) -> PyResult<Vec<u8>> {
         let n = count.unwrap_or(1);
-        self.read(sector * 512, (n * 512) as usize, true)
+        self.read(sector * 512, (n * 512) as usize, false)
     }
 
     fn partitions(&self) -> Vec<Partition> {

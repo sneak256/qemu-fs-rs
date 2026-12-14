@@ -109,7 +109,11 @@ fn extract_safe_name(name: &str) -> bool {
 /// Validate a symlink target without touching the host.  Symlink targets are
 /// interpreted relative to the directory containing the link, so `parent`
 /// carries that directory's components below the extraction root.
-fn extract_check_link_target(parent: &[String], link: &str) -> Result<()> {
+fn extract_check_link_target(
+    parent: &[String],
+    link: &str,
+    allow_absolute: bool,
+) -> Result<()> {
     if link.is_empty() {
         return Err(Error::new("extract: refusing empty symlink target"));
     }
@@ -120,10 +124,16 @@ fn extract_check_link_target(parent: &[String], link: &str) -> Result<()> {
         )));
     }
     if link.starts_with('/') {
-        return Err(Error::new(format!(
-            "extract: refusing absolute symlink target {:?}",
-            link
-        )));
+        if !allow_absolute {
+            return Err(Error::new(format!(
+                "extract: refusing absolute symlink target {:?} (pass allow_absolute_symlinks=True to keep it)",
+                link
+            )));
+        }
+        // Explicit opt-in: the link is created verbatim. On a host this points
+        // outside the extraction root, so it is only appropriate for chroot
+        // images where the caller understands the target namespace.
+        return Ok(());
     }
     let mut depth = parent.len();
     for part in link.split('/') {
@@ -492,6 +502,7 @@ fn extract_walk(
     n: &mut usize,
     overwrite: bool,
     allow_symlinks: bool,
+    allow_absolute: bool,
     preserve: bool,
 ) -> Result<()> {
     for e in fs.list(path)? {
@@ -510,7 +521,7 @@ fn extract_walk(
                 )));
             }
             let link = e.link_target.clone().unwrap_or_default();
-            extract_check_link_target(rel, &link)?;
+            extract_check_link_target(rel, &link, allow_absolute)?;
             dir.create_symlink(&e.name, &target, &link, overwrite)?;
             *n += 1;
         } else if e.is_dir {
@@ -534,6 +545,7 @@ fn extract_walk(
                 n,
                 overwrite,
                 allow_symlinks,
+                allow_absolute,
                 preserve,
             )?;
             // child creation bumps the directory mtime again; restore it last.
@@ -912,6 +924,32 @@ impl FsKind {
         }
     }
 
+    /// Set metadata on an existing path; only ext persists it.
+    pub fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
+        match self {
+            FsKind::Ext(e) => e.set_meta(path, mode, mtime),
+            FsKind::Fat(_) | FsKind::Ntfs(_) | FsKind::Erofs(_) => Ok(()),
+        }
+    }
+
+    /// Create a symbolic link. FAT/NTFS/EROFS have no link support.
+    pub fn symlink_with(
+        &self,
+        path: &str,
+        target: &str,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> Result<()> {
+        self.check_name_len(Self::leaf_name(path))?;
+        let real = self.resolve_parent(path)?;
+        match self {
+            FsKind::Ext(e) => e.symlink_with(&real, target, mode, mtime),
+            FsKind::Fat(_) => Err(Error::new("fat: symbolic links are not supported")),
+            FsKind::Ntfs(_) => Err(Error::new("ntfs: symbolic links are not supported")),
+            FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
+        }
+    }
+
     /// Remove a file or an empty directory.
     pub fn remove(&self, path: &str) -> Result<()> {
         let real = self.resolve_parent(path)?;
@@ -942,8 +980,25 @@ impl FsKind {
         }
     }
 
-    /// Copy a host directory tree into the filesystem.
+    /// Copy a host directory tree into the filesystem, including symbolic
+    /// links. Directory and root metadata are applied after their contents so
+    /// creating children cannot overwrite the source timestamps.
     pub fn import_tree(&self, src: &std::path::Path) -> Result<usize> {
+        fn meta(md: &std::fs::Metadata) -> (Option<u16>, Option<u32>) {
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                Some((md.permissions().mode() & 0o7777) as u16)
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as u32);
+            (mode, mtime)
+        }
         fn walk(
             fs: &FsKind,
             dir: &std::path::Path,
@@ -954,22 +1009,19 @@ impl FsKind {
                 let ent = ent?;
                 let name = ent.file_name().to_string_lossy().to_string();
                 let path = format!("{base}/{name}");
-                let md = ent.metadata()?;
-                #[cfg(unix)]
-                let mode = {
-                    use std::os::unix::fs::PermissionsExt;
-                    Some((md.permissions().mode() & 0o7777) as u16)
-                };
-                #[cfg(not(unix))]
-                let mode = None;
-                let mtime = md
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as u32);
-                if md.is_dir() {
+                // symlink_metadata: never follow a host symlink, its own mode
+                // and mtime are what belongs in the image.
+                let md = std::fs::symlink_metadata(ent.path())?;
+                let (mode, mtime) = meta(&md);
+                if md.file_type().is_symlink() {
+                    let target = std::fs::read_link(ent.path())?;
+                    fs.symlink_with(&path, &target.to_string_lossy(), mode, mtime)?;
+                    *n += 1;
+                } else if md.is_dir() {
                     fs.mkdir_with(&path, mode, mtime)?;
                     walk(fs, &ent.path(), &path, n)?;
+                    // children changed the directory times; restore the source
+                    fs.set_meta(&path, mode, mtime)?;
                 } else if md.is_file() {
                     let data = std::fs::read(ent.path())?;
                     fs.create_with(&path, &data, mode, mtime)?;
@@ -980,6 +1032,9 @@ impl FsKind {
         }
         let mut n = 0usize;
         walk(self, src, "", &mut n)?;
+        let root_md = std::fs::metadata(src)?;
+        let (mode, mtime) = meta(&root_md);
+        self.set_meta("/", mode, mtime)?;
         Ok(n)
     }
 
@@ -991,7 +1046,7 @@ impl FsKind {
     /// overwrite files unless the caller explicitly opts in, and rejects
     /// image symlinks by default.
     pub fn extract(&self, dest: &std::path::Path) -> Result<usize> {
-        self.extract_with(dest, false, false, true)
+        self.extract_with(dest, false, false, false, true)
     }
 
     /// Extract with explicit host-side policy.
@@ -999,19 +1054,21 @@ impl FsKind {
     /// `overwrite` permits replacing an existing regular file (never a
     /// symlink or directory).  `allow_symlinks` permits image symlinks whose
     /// target is relative and, after lexical normalization, stays inside the
-    /// extraction root.  Absolute targets and `..` escapes are always
-    /// rejected.
+    /// extraction root.  `allow_absolute_symlinks` additionally keeps
+    /// absolute targets verbatim (only for chroot images; on a host they point
+    /// outside the extraction root).  `..` escapes are always rejected.
     pub fn extract_with(
         &self,
         dest: &std::path::Path,
         overwrite: bool,
         allow_symlinks: bool,
+        allow_absolute_symlinks: bool,
         preserve: bool,
     ) -> Result<usize> {
         let root = ExtractDir::open_root(dest)?;
         let mut n = 0usize;
         extract_walk(self, "/", &root, dest, &[], &mut n, overwrite, allow_symlinks,
-                     preserve)?;
+                     allow_absolute_symlinks, preserve)?;
         if preserve {
             let st = self.stat("/")?;
             root.apply_meta(

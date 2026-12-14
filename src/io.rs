@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -88,14 +88,18 @@ pub struct FileDevice {
     size: AtomicU64,
     path: PathBuf,
     rw: bool,
-    lock_key: Option<PathBuf>,
+    /// Duplicate of the locked file description. `dup` shares the flock with
+    /// the original fd, so the lock survives as long as any writable Image
+    /// object is alive, even if the first one is dropped.
+    _lock_fd: Option<Arc<File>>,
 }
 
 /// Files this process holds a writable flock on. Re-opening the same image
 /// inside one process must not trip over its own lock, while another qemu-fs
 /// process still gets refused.
-fn held_locks() -> &'static Mutex<HashMap<PathBuf, usize>> {
-    static HELD: std::sync::OnceLock<Mutex<HashMap<PathBuf, usize>>> = std::sync::OnceLock::new();
+fn held_locks() -> &'static Mutex<HashMap<PathBuf, Weak<File>>> {
+    static HELD: std::sync::OnceLock<Mutex<HashMap<PathBuf, Weak<File>>>> =
+        std::sync::OnceLock::new();
     HELD.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -141,7 +145,7 @@ impl FileDevice {
             .open(&path)
             .map_err(|e| Error::new(format!("cannot open {}: {e}", path.display())))?;
         let size = file.metadata()?.len();
-        let mut lock_key = None;
+        let mut lock_fd = None;
         if writable {
             #[cfg(unix)]
             {
@@ -155,8 +159,9 @@ impl FileDevice {
                 }
                 let key = path.canonicalize().unwrap_or_else(|_| path.clone());
                 let mut held = held_locks().lock().unwrap();
-                if let Some(n) = held.get_mut(&key) {
-                    *n += 1;
+                let existing = held.get(&key).and_then(Weak::upgrade);
+                if let Some(lock) = existing {
+                    lock_fd = Some(lock);
                 } else {
                     let rc =
                         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -168,9 +173,13 @@ impl FileDevice {
                             path.display()
                         )));
                     }
-                    held.insert(key.clone(), 1);
+                    let clone = file.try_clone().map_err(|e| {
+                        Error::new(format!("cannot duplicate lock fd for {}: {e}", path.display()))
+                    })?;
+                    let lock = Arc::new(clone);
+                    held.insert(key.clone(), Arc::downgrade(&lock));
+                    lock_fd = Some(lock);
                 }
-                lock_key = Some(key);
             }
         }
         Ok(FileDevice {
@@ -178,7 +187,7 @@ impl FileDevice {
             size: AtomicU64::new(size),
             path,
             rw: writable,
-            lock_key,
+            _lock_fd: lock_fd,
         })
     }
 
@@ -188,20 +197,6 @@ impl FileDevice {
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-}
-
-impl Drop for FileDevice {
-    fn drop(&mut self) {
-        if let Some(key) = &self.lock_key {
-            let mut held = held_locks().lock().unwrap();
-            if let Some(n) = held.get_mut(key) {
-                *n -= 1;
-                if *n == 0 {
-                    held.remove(key);
-                }
-            }
-        }
     }
 }
 
