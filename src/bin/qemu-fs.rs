@@ -86,8 +86,8 @@ fn main() -> ExitCode {
                 replay = true;
                 i += 1;
             }
-            "--force-replay" => {
-                replay = true;
+            "--force" | "--force-replay" => {
+                replay = cmd != "mkfs";
                 force = true;
                 i += 1;
             }
