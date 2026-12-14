@@ -21,7 +21,7 @@
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
-python3 -m pip install dist/qemu_fs-0.10.2-cp38-abi3-manylinux_2_34_x86_64.whl
+python3 -m pip install dist/qemu_fs-0.10.3-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式（先建 venv，maturin develop 需要虚拟环境）
 python3 -m venv .venv && . .venv/bin/activate
@@ -101,7 +101,7 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 
 - `writable=True` 会对镜像文件加 `flock(LOCK_EX|LOCK_NB)`，阻止另一个 qemu-fs 进程并发写。
 - 同时用 `fcntl(F_GETLK)` 在打开时查询 QEMU / qemu-img 已有的 `WRITE` 锁；检测到就直接报错。这只是打开时检测，不阻止 QEMU 在之后启动，不支持与 QEMU 同时写，请先关闭 QEMU。
-- 同一进程内重复打开同一镜像会通过进程内计数放行，避免库自己锁死自己。
+- 同一进程内重复打开同一镜像会共享同一个 `flock` 文件描述（dup fd），不会自己锁死自己；第一个句柄释放后锁仍由剩余句柄持有，最后一个可写句柄释放时才解锁。
 - `backup=True` 在第一次写入前复制 `path.bak`；`.bak` 已存在时拒绝覆盖。
 - 只读镜像上 `filesystem(replay=True)` 会在系统临时目录复制一份、在副本上回放日志，打开后立即删除副本，原镜像不变；`replay_copy=False` 可退回“必须显式可写”的旧行为。
 
@@ -201,10 +201,10 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 411 passed, 0 failed
+python3 tests/test_all.py        # 416 passed, 0 failed
 ```
 
-覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 extract 全树预检、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
+覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
 
 写路径用外部工具交叉验证：`fsck.fat -n`、`e2fsck -fn`、`ntfsls` / `ntfscat` / `ntfsfix` 均无报错。
 
@@ -218,7 +218,8 @@ python3 tests/test_all.py        # 411 passed, 0 failed
 - **元数据是字符串**：`info()` 的数值字段与 `Entry.mtime` 以字符串返回；`Entry.mode` 是含 `S_IFREG/S_IFDIR` 类型位的整数，比较权限请 `& 0o7777`。
 - **异常统一为 `RuntimeError`**：Python 侧没有细分 `FileNotFoundError` / `PermissionError`，需要按消息判断；错误文案会给出真实原因与支持列表。
 - **extract 的元数据恢复仅 Unix**：Windows 构建时权限/时间恢复为空实现。
-- **extract 默认先做全树预检**：遇到已存在文件、宿主符号链接或禁用/逃逸的镜像链接时，会在写第一个字节前列出全部冲突并失败，不再留下半棵树。预检之后如果磁盘 I/O 或权限错误，仍可能留下部分目录树；没有回滚、continue 或逐项失败清单。
+- **宿主符号链接策略**：`overwrite=False` 时，宿主上已存在的文件或符号链接一律拒绝。`overwrite=True` 时，镜像中的普通文件不会覆盖宿主符号链接（`O_NOFOLLOW`）；镜像中的符号链接可以替换宿主链接本身，实现用 `unlinkat` 删除链接、再 `symlinkat` 创建，绝不跟随或写入链接目标。目录不能被文件或链接替换。
+- **extract 默认先做全树预检**：遇到已存在文件、宿主符号链接或禁用/逃逸的镜像链接时，会在写第一个字节前列出冲突并失败，最多列出 20 条，超出只显示剩余数量。预检不是原子操作：扫描通过后外部进程新建冲突路径，仍可能在写入中途失败；预检之后的磁盘 I/O 或权限错误也可能留下部分目录树。没有回滚、continue 或逐项失败清单。
 - **`read_text()` 解码是严格的**：`encoding=` 接受任意 Python 编解码器（如 `gbk`），默认 UTF-8；非法字节抛 `UnicodeDecodeError`，不再静默替换成 `�`。
 - **没有上下文管理器**：`with qemu_fs.open(...)` 目前不可用；文件句柄和写锁靠对象释放（CPython 引用计数/GC）。需要确定性释放时显式 `del img` 并 `gc.collect()`。
 - **`create()` / `write_file()` 只接受 bytes-like**：传 `str` 会得到明确 error，请先 `encode()` 或用 `write_text()`。

@@ -824,6 +824,51 @@ def t_extract_image_symlink():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def t_extract_replace_host_symlink():
+    """Image symlinks may replace host symlinks only with overwrite=True,
+    and must never follow or write through the host link."""
+    print("extract replace host symlink")
+    if not (_which("mkfs.ext4") and _which("debugfs")):
+        print("  SKIP extract replace host symlink (no e2fsprogs)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_extract_replace_", dir=tempfile.gettempdir())
+    work = os.path.join(td, "replace.img")
+    try:
+        if not _mkfs_ext4(work, 16 * 1024 * 1024):
+            print("  SKIP extract replace host symlink (mkfs failed)")
+            return
+        _run(["debugfs", "-w", "-R", "symlink /slink /usr/lib", work])
+        fs = q.open(work, writable=True).filesystem()
+        outside = os.path.join(td, "outside")
+        with open(outside, "wb") as f:
+            f.write(b"do not follow")
+        for overwrite in (False, True):
+            out = os.path.join(td, f"out-{overwrite}")
+            os.makedirs(out)
+            os.symlink(outside, os.path.join(out, "slink"))
+            try:
+                fs.extract(out, overwrite=overwrite, allow_symlinks=True,
+                           allow_absolute_symlinks=True)
+            except RuntimeError as exc:
+                if overwrite:
+                    raise
+                check("host symlink refused without overwrite",
+                      "preflight" in str(exc) and "existing path" in str(exc), str(exc)[:120])
+                check("host symlink intact without overwrite",
+                      os.readlink(os.path.join(out, "slink")) == outside)
+            if overwrite:
+                check("image symlink replaces host symlink",
+                      os.path.islink(os.path.join(out, "slink"))
+                      and os.readlink(os.path.join(out, "slink")) == "/usr/lib",
+                      str(os.readlink(os.path.join(out, "slink")))
+                      if os.path.islink(os.path.join(out, "slink")) else "not a link")
+            with open(outside, "rb") as f:
+                check(f"host link target untouched (overwrite={overwrite})",
+                      f.read() == b"do not follow")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def t_extract_traversal():
     src = os.path.join(IMG, "ext4.img")
     if not os.path.exists(src):
@@ -2696,6 +2741,7 @@ def main():
     t_extract_host_symlink()
     t_extract_no_overwrite()
     t_extract_image_symlink()
+    t_extract_replace_host_symlink()
     t_write_ext4_fragmented()
     t_ntfs_compressed_read()
     t_ntfs_lznt1()
