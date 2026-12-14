@@ -6,8 +6,10 @@
 !/tests/images/erofs_compact_14bit.img
 !/tests/images/erofs_lz4_no0pad_over.img
 !/tests/images/erofs_lz4_0pad_over.img
+!/tests/images/ext4_inline.img
 !/tests/images/qcow2_ext4.img
 !/tests/images/qcow2_ext4_snap.img
+!/tests/images/qcow2_ext4_snap_multi.img
 !/tests/images/qcow2_sparse_l1.img
 !/tests/images/qcow2_full_512.img
 /tests/images/*.qcow2

@@ -121,10 +121,79 @@ def full_512():
     return bytes(out)
 
 
+def multi_snapshot(img, specs):
+    """Three snapshots stored inline, all sharing the current L2 table."""
+    b = bytearray(img)
+    size = struct.unpack_from(">Q", b, 24)[0]
+    l1_size = struct.unpack_from(">I", b, 36)[0]
+    l1_off = struct.unpack_from(">Q", b, 40)[0]
+    rc_off = struct.unpack_from(">Q", b, 48)[0]
+    l1 = [struct.unpack_from(">Q", b, l1_off + 8 * i)[0] & MASK
+          for i in range(l1_size)]
+    l2_off = l1[0]
+    for i in range(l1_size):
+        struct.pack_into(">Q", b, l1_off + 8 * i, l1[i])
+    l2 = [struct.unpack_from(">Q", b, l2_off + 8 * i)[0] for i in range(CS // 8)]
+    data_clusters = [(l2[i] & MASK) // CS for i in range(CS // 8) if l2[i] & MASK]
+    for i in range(CS // 8):
+        e = struct.unpack_from(">Q", b, l2_off + 8 * i)[0]
+        if e & MASK:
+            struct.pack_into(">Q", b, l2_off + 8 * i, e & MASK)
+
+    snap_l1_offsets = []
+    for _ in specs:
+        off = len(b)
+        b += bytes(CS)
+        for i in range(l1_size):
+            struct.pack_into(">Q", b, off + 8 * i, l1[i])
+        snap_l1_offsets.append(off)
+
+    hdr_start = len(b)
+    b += bytes(CS)
+    pos = hdr_start
+    for (name, sid, vm, extra, header_vm), l1s in zip(specs, snap_l1_offsets):
+        pos = (pos + 7) & ~7
+        struct.pack_into(">Q", b, pos, l1s)
+        struct.pack_into(">I", b, pos + 8, l1_size)
+        struct.pack_into(">H", b, pos + 12, len(sid))
+        struct.pack_into(">H", b, pos + 14, len(name))
+        struct.pack_into(">I", b, pos + 16, 1700000000)
+        struct.pack_into(">I", b, pos + 32, header_vm)
+        struct.pack_into(">I", b, pos + 36, extra)
+        if extra >= 8:
+            struct.pack_into(">Q", b, pos + 40, vm)
+        if extra >= 16:
+            struct.pack_into(">Q", b, pos + 48, size)
+        if extra >= 24:
+            struct.pack_into(">Q", b, pos + 56, 0)
+        id_off = pos + 40 + extra
+        struct.pack_into(">%ds" % len(sid), b, id_off, sid)
+        struct.pack_into(">%ds" % len(name), b, id_off + len(sid), name)
+        pos = id_off + len(sid) + len(name)
+
+    rc_blk = struct.unpack_from(">Q", b, rc_off)[0] & MASK
+    pairs = {l2_off // CS: len(specs) + 1}
+    for ci in data_clusters:
+        pairs[ci] = len(specs) + 1
+    for off in snap_l1_offsets:
+        pairs[off // CS] = 1
+    pairs[hdr_start // CS] = 1
+    _set_rc_block(b, rc_blk, pairs)
+    struct.pack_into(">I", b, 60, len(specs))
+    struct.pack_into(">Q", b, 64, hdr_start)
+    return bytes(b)
+
+
 def main():
     root = __file__.rsplit("/", 1)[0]
     raw = open(f"{root}/images/ext4_inline.img", "rb").read()
     open(f"{root}/images/qcow2_ext4_snap.img", "wb").write(snapshot(wrap(raw)))
+    multi = multi_snapshot(wrap(raw), [
+        (b"before", b"snap", 4096, 24, 4096),
+        (b"legacy", b"old", 8192, 16, 0),
+        (b"ancient", b"old8", 2048, 8, 0),
+    ])
+    open(f"{root}/images/qcow2_ext4_snap_multi.img", "wb").write(multi)
     open(f"{root}/images/qcow2_sparse_l1.img", "wb").write(sparse_l1())
     open(f"{root}/images/qcow2_full_512.img", "wb").write(full_512())
     print("wrote qcow2_ext4_snap.img, qcow2_sparse_l1.img, qcow2_full_512.img")

@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.9.1-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.9.2-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -283,14 +283,22 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
 
+### 0.9.2
+
+- 快照 extra 阈值对齐 QEMU：`extra_data_size >= 8` 就开始采用 `VMStateSizeLarge`（此前写成 >= 24，`extra_data_size=8/16` 的合法旧快照会误读 header 里的 32 位值）；README 同步更正。
+- 新增 `qcow2_ext4_snap_multi.img`：同一镜像里三个快照连续存放（extra=24、16、8），共享同一个 L2 表，L2/数据簇 refcount=4；测试逐个按快照 L1 重建虚拟盘并与原始 ext4 逐字节比较，同时核对元数据、COW 后的新旧 L2 与引用平衡。
+- `_qcow2_refcheck()` 改为对 refcount 与引用计数的键取并集，补上“有引用但 refcount 为 0”的盲区；稀疏 L1 与跨 refcount 块用例也加入引用平衡断言，跨块用例改为连续写 10 个簇。
+- sdist 纳入 `tests/images/ext4_inline.img`：新快照用例和 `make_qcow2_variants.py` 都依赖这份 raw 镜像，此前解包 sdist 无法复现快照 fixture。
+- 全量 349 passed / 0 failed。
+
 ### 0.9.1
 
 - 修复带快照镜像的写入：L1 表项没有 `OFLAG_COPIED` 时说明 L2 表与快照共享，`ensure_l2()` 现在复制一份私有 L2 表、把 L1 指过去并释放旧表的引用（等价于 QEMU `get_cluster_table()` 的 `l2_allocate()`），不再原地改写快照正在使用的 L2。共享数据簇仍按引用计数 COW。
 - 修复合法稀疏 L1：L1 表项为 0 时按未分配处理（读零或 backing），不再报 `qcow2: L1 entry unallocated`；这样空 qcow2 或大 `l1_size` 镜像里的 4 KiB partial 写入也能先读旧内容再分配。
 - 修复跨 refcount block 的分配递归：分配器先记下“已选中、refcount 尚未写入”的簇（reserved 列表），refcount 块自身需要分配时不会再次选到同一个簇；块覆盖自身时直接在块内写入自己的计数，否则递归登记。
-- 修复 snapshot header 解析：按 `QCowSnapshotHeader` 的真实布局读取（`l1_table_offset`@0、`vm_state_size`@32、`extra_data_size`@36，数据顺序为 extra → id → name），`extra_data_size >= 24` 时采用 `vm_state_size_large`；快照表本身按 QEMU 的内联布局遍历，不再当成指针数组。
+- 修复 snapshot header 解析：按 `QCowSnapshotHeader` 的真实布局读取（`l1_table_offset`@0、`vm_state_size`@32、`extra_data_size`@36，数据顺序为 extra → id → name），`extra_data_size >= 8` 时采用 `vm_state_size_large`（QEMU 的 `endof(..., vm_state_size_large)` 语义）；快照表本身按 QEMU 的内联布局遍历，不再当成指针数组。
 - 新增 fixture：`qcow2_ext4_snap.img`（QEMU 布局快照，当前 L1 与快照 L1 共享同一 L2，L2/数据簇 refcount=2）、`qcow2_sparse_l1.img`（1 GiB 虚拟盘、第二个 L1 项为 0）、`qcow2_full_512.img`（512 B 簇、256 个 host 簇全分配，写 guest 簇 256 触发第二个 refcount 块）；生成脚本 `tests/make_qcow2_variants.py`。
-- 测试覆盖：快照写入后按快照 L1 重建的虚拟镜像与原始 ext4 逐字节一致、L2 已复制且新旧 L2 refcount 均为 1、独立引用计数核对 0 处不平衡；稀疏 L1 零读/partial 写/重开；跨 refcount 块写入、重开与引用平衡。全量 345 passed / 0 failed。
+- 测试覆盖：快照写入后按快照 L1 重建的虚拟镜像与原始 ext4 逐字节一致、L2 已复制且新旧 L2 refcount 均为 1、独立引用计数核对 0 处不平衡；稀疏 L1 零读/partial 写/重开；跨 refcount 块写入、重开与引用平衡。全量 341 passed / 0 failed。
 - 已知限制：refcount 表本身不扩展（`refcount_table_clusters` 在创建时固定，host 簇超出覆盖范围会明确报 `refcount table is too small`），只有 refcount 块按需分配；写入仍无崩溃一致性保证。
 
 ### 0.9.0

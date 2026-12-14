@@ -219,7 +219,10 @@ impl Qcow2 {
                 let vm_state_32 = rd_be32(&sh, 32);
                 let extra_sz = rd_be32(&sh, 36) as u64;
                 let mut vm_state = vm_state_32 as u64;
-                if extra_sz >= 24 {
+                // QEMU takes vm_state_size_large once extra data covers it
+                // (endof(QCowSnapshotExtraData, vm_state_size_large) == 8),
+                // not once the whole 24-byte struct is present.
+                if extra_sz >= 8 {
                     if let Ok(e) = read_vec(&*dev, pos + 40, 8) {
                         if e.len() == 8 {
                             vm_state = rd_be64(&e, 0);

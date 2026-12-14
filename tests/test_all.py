@@ -1805,6 +1805,35 @@ def _qcow2_hdr(path):
     }
 
 
+def _qcow2_snapshots(path):
+    """Walk the inline snapshot table: header, extra data, id, name."""
+    b, h = _qcow2_hdr(path)
+    out = []
+    pos = h["snap_off"]
+    for _ in range(h["nb"]):
+        pos = (pos + 7) & ~7
+        l1_off = struct.unpack_from(">Q", b, pos)[0]
+        l1_size = struct.unpack_from(">I", b, pos + 8)[0]
+        id_sz = struct.unpack_from(">H", b, pos + 12)[0]
+        name_sz = struct.unpack_from(">H", b, pos + 14)[0]
+        vm = struct.unpack_from(">I", b, pos + 32)[0]
+        extra = struct.unpack_from(">I", b, pos + 36)[0]
+        if extra >= 8:
+            vm = struct.unpack_from(">Q", b, pos + 40)[0]
+        id_off = pos + 40 + extra
+        name_off = id_off + id_sz
+        out.append({
+            "hdr_off": pos,
+            "l1_off": l1_off,
+            "l1_size": l1_size,
+            "id": b[id_off:id_off + id_sz].decode(),
+            "name": b[name_off:name_off + name_sz].decode(),
+            "vm_state": vm,
+        })
+        pos = name_off + name_sz
+    return out
+
+
 def _qcow2_rc(path):
     """Host cluster -> refcount, for every nonzero entry."""
     b, h = _qcow2_hdr(path)
@@ -1874,16 +1903,15 @@ def _qcow2_refcheck(path):
             refs[blk // cs] += 1
     for i in range(h["rc_clusters"]):
         refs[(h["rc_off"] // cs) + i] += 1
-    if h["nb"]:
-        snap_hdr = h["snap_off"]
-        refs[snap_hdr // cs] += 1
-        snap_l1 = struct.unpack_from(">Q", b, snap_hdr)[0]
-        snap_l1_size = struct.unpack_from(">I", b, snap_hdr + 8)[0]
-        chain(snap_l1, snap_l1_size)
+    snaps = _qcow2_snapshots(path)
+    for off in {s["hdr_off"] // cs for s in snaps}:
+        refs[off] += 1
+    for s in snaps:
+        chain(s["l1_off"], s["l1_size"])
     bad = []
-    for ci, n in rc.items():
-        if refs.get(ci, 0) != n:
-            bad.append((ci, refs.get(ci, 0), n))
+    for ci in sorted(set(rc) | set(refs)):
+        if refs.get(ci, 0) != rc.get(ci, 0):
+            bad.append((ci, refs.get(ci, 0), rc.get(ci, 0)))
     return bad
 
 
@@ -1955,6 +1983,8 @@ def t_qcow2_sparse_l1():
         check("qcow2 sparse L1 low offset", img2.read(0, 4096) == bytes(4096))
         check("qcow2 sparse L1 grew", os.path.getsize(work) > 4 * 65536,
               os.path.getsize(work))
+        check("qcow2 sparse refcounts", _qcow2_refcheck(work) == [],
+              _qcow2_refcheck(work)[:4])
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -1972,15 +2002,65 @@ def t_qcow2_cross_refblock():
         shutil.copy(src, work)
         before = os.path.getsize(work)
         img = q.open(work, writable=True)
-        img.write(256 * 512, b"Z" * 512)
-        check("qcow2 cross write read back", img.read(256 * 512, 512) == b"Z" * 512)
+        for i in range(10):
+            img.write((256 + i) * 512, bytes([0x41 + i]) * 512)
+        check("qcow2 cross write read back",
+              all(img.read((256 + i) * 512, 512) == bytes([0x41 + i]) * 512
+                  for i in range(10)))
         img2 = q.open(work)
-        check("qcow2 cross reopen", img2.read(256 * 512, 512) == b"Z" * 512)
+        check("qcow2 cross reopen",
+              all(img2.read((256 + i) * 512, 512) == bytes([0x41 + i]) * 512
+                  for i in range(10)))
         check("qcow2 cross grew", os.path.getsize(work) > before,
               (before, os.path.getsize(work)))
         rc = _qcow2_rc(work)
-        check("qcow2 cross refcount", rc.get(256) == 1, rc.get(256))
+        check("qcow2 cross refcount",
+              all(rc.get(256 + i) == 1 for i in range(10)),
+              [rc.get(256 + i) for i in range(10)])
         check("qcow2 cross balanced", _qcow2_refcheck(work) == [],
+              _qcow2_refcheck(work)[:4])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_qcow2_snapshot_multi():
+    """Three snapshots (extra=24/16/8) share one L2; writes must keep all."""
+    print("qcow2 multiple snapshots")
+    src = os.path.join(IMG, "qcow2_ext4_snap_multi.img")
+    raw_path = os.path.join(IMG, "ext4_inline.img")
+    if not os.path.exists(src):
+        print("  SKIP qcow2 multi snapshot (no qcow2_ext4_snap_multi.img)")
+        return
+    raw = open(raw_path, "rb").read()
+    td = tempfile.mkdtemp(prefix="qfs_qcow2_multisnap_")
+    try:
+        work = os.path.join(td, "disk.qcow2")
+        shutil.copy(src, work)
+        det = q.open(work).info()["details"]
+        check("qcow2 multi snapshot metadata",
+              [det.get("snapshot[0]"), det.get("snapshot[1]"),
+               det.get("snapshot[2]")] ==
+              ["before (snap, vm_state=4096 bytes)",
+               "legacy (old, vm_state=8192 bytes)",
+               "ancient (old8, vm_state=2048 bytes)"],
+              [det.get("snapshot[0]"), det.get("snapshot[1]"),
+               det.get("snapshot[2]")])
+        snaps = _qcow2_snapshots(work)
+        b, h = _qcow2_hdr(work)
+        old_l2 = struct.unpack_from(">Q", b, snaps[0]["l1_off"])[0] & 0x00fffffffffffe00
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/snapwrite.txt", "multi snapshot write\n")
+        fs.write_text("/small.txt", "overwritten\n")
+        fs2 = q.open(work).filesystem()
+        check("qcow2 multi write visible", fs2.read_file("/snapwrite.txt") ==
+              b"multi snapshot write\n")
+        for i, sn in enumerate(snaps):
+            check("qcow2 multi snapshot %d unchanged" % i,
+                  _qcow2_virtual(work, sn["l1_off"], sn["l1_size"]) == raw)
+        b, h = _qcow2_hdr(work)
+        cur_l2 = struct.unpack_from(">Q", b, h["l1_off"])[0] & 0x00fffffffffffe00
+        check("qcow2 multi L2 copied", cur_l2 != old_l2, (cur_l2, old_l2))
+        check("qcow2 multi refcounts", _qcow2_refcheck(work) == [],
               _qcow2_refcheck(work)[:4])
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -2303,6 +2383,7 @@ def main():
     t_writable_guard()
     t_qcow2_write()
     t_qcow2_snapshot_l2()
+    t_qcow2_snapshot_multi()
     t_qcow2_sparse_l1()
     t_qcow2_cross_refblock()
     t_erofs_compressed()
