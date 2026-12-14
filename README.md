@@ -21,7 +21,7 @@
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
-python3 -m pip install dist/qemu_fs-0.10.1-cp38-abi3-manylinux_2_34_x86_64.whl
+python3 -m pip install dist/qemu_fs-0.10.2-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式（先建 venv，maturin develop 需要虚拟环境）
 python3 -m venv .venv && . .venv/bin/activate
@@ -124,7 +124,7 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 | | `.writable()` | 设备可写且卷状态允许 |
 | | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | 创建/覆盖；mode/mtime 仅 ext4 持久化，FAT/NTFS 忽略 |
 | | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4；NTFS 报不支持） |
-| | `.import_tree(src_dir)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原文件、目录、根目录的 mode/mtime，并保留符号链接（FAT/NTFS 无符号链接） |
+| | `.import_tree(src_dir)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原文件、目录、根目录的 mode/mtime，并保留符号链接（FAT/NTFS 无符号链接）。返回值是文件与符号链接数，目录会创建但不计数 |
 | `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.mtime` `.link_target` `.to_dict()` | `mode` 是含类型位的整数；`mtime` 是 UTC 字符串 |
 
 ## 命令行
@@ -201,10 +201,10 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 403 passed, 0 failed
+python3 tests/test_all.py        # 411 passed, 0 failed
 ```
 
-覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
+覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 extract 全树预检、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
 
 写路径用外部工具交叉验证：`fsck.fat -n`、`e2fsck -fn`、`ntfsls` / `ntfscat` / `ntfsfix` 均无报错。
 
@@ -218,11 +218,18 @@ python3 tests/test_all.py        # 403 passed, 0 failed
 - **元数据是字符串**：`info()` 的数值字段与 `Entry.mtime` 以字符串返回；`Entry.mode` 是含 `S_IFREG/S_IFDIR` 类型位的整数，比较权限请 `& 0o7777`。
 - **异常统一为 `RuntimeError`**：Python 侧没有细分 `FileNotFoundError` / `PermissionError`，需要按消息判断；错误文案会给出真实原因与支持列表。
 - **extract 的元数据恢复仅 Unix**：Windows 构建时权限/时间恢复为空实现。
+- **extract 默认先做全树预检**：遇到已存在文件、宿主符号链接或禁用/逃逸的镜像链接时，会在写第一个字节前列出全部冲突并失败，不再留下半棵树。预检之后如果磁盘 I/O 或权限错误，仍可能留下部分目录树；没有回滚、continue 或逐项失败清单。
+- **`read_text()` 解码是严格的**：`encoding=` 接受任意 Python 编解码器（如 `gbk`），默认 UTF-8；非法字节抛 `UnicodeDecodeError`，不再静默替换成 `�`。
+- **没有上下文管理器**：`with qemu_fs.open(...)` 目前不可用；文件句柄和写锁靠对象释放（CPython 引用计数/GC）。需要确定性释放时显式 `del img` 并 `gc.collect()`。
+- **`create()` / `write_file()` 只接受 bytes-like**：传 `str` 会得到明确 error，请先 `encode()` 或用 `write_text()`。
+- **NTFS 能力不完整**：`writable()` / `mkdir()` 可用，但 `remove()` 仍报“需要 B+ 树再平衡”；没有 `capabilities()` 查询，脚本需自己按格式探测支持范围。
 - **replay 副本不含 backing 链**：只读镜像带外部 backing 时，自动副本可能找不到 backing 文件并报错；请先准备完整副本。
 - **加密/差异盘**：qcow2 AES/LUKS 只识别报错；vdi/vpc/vhdx/qed 的 child 盘明确报错；qcow2 backing 最多 8 层且默认关闭。
 - **vmdk** 只支持单文件（monolithicSparse、streamOptimized、flat）；`twoGbMaxExtent*` 不支持。
 - **NTFS 不支持删除**（需要 B+ 树再平衡），也不写压缩/EFS/reparse 属性；EFS 加密流明确报错。
 - **ext4** 要求 `metadata_csum`；加密/casefold 目录不支持；`meta_bg` 卷拒写。
+- **异常、字符串元数据与旧命名**：异常统一为 `RuntimeError`；`info()` 数值字段与 `Entry.mtime` 是字符串；`Entry.mode` 含类型位；`ls`/`list`、`remove`/`unlink`、`readlink`/`read_link` 三对名字并存；`Entry.inode` 只是 32 位视图。
+- **发布物范围**：wheel 只有 `manylinux_2_34 x86_64`；sdist 不含 `tests/images/disk.qcow2` 等旧 fixture，`dual.img` 用例会 skip；本库不提供 `qemu-img check` 级别的完整性校验。
 - 解析器对损坏镜像做边界检查（不 panic），但不提供 `qemu-img check` 级别的完整性校验；当前环境无 `qemu-img`，qcow2 写入靠独立解析器与 QEMU 源码语义对照验证。
 
 ## 许可

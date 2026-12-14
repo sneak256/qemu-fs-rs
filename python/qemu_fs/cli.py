@@ -201,7 +201,8 @@ def main(argv=None):
     q.add_argument("--overwrite", action="store_true")
     q.add_argument("--allow-symlinks", action="store_true")
     q.add_argument("--allow-absolute-symlinks", action="store_true",
-                   help="keep absolute symlink targets (chroot images only)")
+                   help="keep absolute symlink targets (chroot images only; "
+                        "requires --allow-symlinks)")
     q.add_argument("--no-preserve", action="store_true", help="do not restore mode/mtime")
     q.set_defaults(func=_cmd_extract)
 

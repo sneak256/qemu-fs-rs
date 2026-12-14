@@ -739,6 +739,7 @@ def t_extract_no_overwrite():
         shutil.copyfile(src, work)
         fs = q.open(work, writable=True).filesystem()
         fs.create("/qfs-overwrite.txt", b"image payload")
+        fs.create("/qfs-other.txt", b"must not be written before preflight passes")
         os.makedirs(out)
         with open(os.path.join(out, "qfs-overwrite.txt"), "wb") as f:
             f.write(b"host payload")
@@ -748,11 +749,18 @@ def t_extract_no_overwrite():
         except Exception as exc:
             check("extract refuses existing regular file",
                   "overwrite" in str(exc) or "existing" in str(exc), str(exc)[:100])
+            check("extract reports preflight and no partial tree",
+                  "preflight" in str(exc) and "nothing was written" in str(exc),
+                  str(exc)[:160])
+        check("extract preflight wrote no other file",
+              not os.path.exists(os.path.join(out, "qfs-other.txt")))
         with open(os.path.join(out, "qfs-overwrite.txt"), "rb") as f:
             check("extract left existing file intact", f.read() == b"host payload")
         fs.extract(out, overwrite=True)
         with open(os.path.join(out, "qfs-overwrite.txt"), "rb") as f:
             check("extract overwrite=True replaces file", f.read() == b"image payload")
+        check("extract overwrite=True writes the other file",
+              os.path.exists(os.path.join(out, "qfs-other.txt")))
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -2504,6 +2512,25 @@ def t_api_contract():
         check("mkdir mode", (fs.stat("/made_dir").mode & 0o777) == 0o700)
         fs.write_file("/made.sh", b"#!/bin/sh\necho bye\n", mode=0o700)
         check("write_file mode update", (fs.stat("/made.sh").mode & 0o777) == 0o700)
+
+        fs.create("/gbk.txt", "中文".encode("gbk"))
+        check("read_text gbk", fs.read_text("/gbk.txt", encoding="gbk") == "中文")
+        try:
+            fs.read_text("/gbk.txt")
+            check("read_text strict utf-8", False, "decoded gbk as utf-8")
+        except UnicodeDecodeError:
+            check("read_text strict utf-8", True)
+        try:
+            fs.create("/str.txt", "text")
+            check("create str friendly error", False, "str accepted")
+        except RuntimeError as exc:
+            check("create str friendly error", "data must be bytes" in str(exc), str(exc)[:90])
+        check("create str wrote nothing", not fs.exists("/str.txt"))
+        try:
+            fs.write_file("/str2.txt", "text")
+            check("write_file str friendly error", False, "str accepted")
+        except RuntimeError as exc:
+            check("write_file str friendly error", "data must be bytes" in str(exc), str(exc)[:90])
 
         size = img.info()["size"]
         size = int(size) if not isinstance(size, int) else size

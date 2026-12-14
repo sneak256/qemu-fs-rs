@@ -11,11 +11,24 @@ use crate::io::{self, BlockDevice, SubDevice};
 use crate::partition;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use std::sync::Arc;
 
 fn err(e: io::Error) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
+}
+
+/// Accept bytes-like objects and report `str` as a user error, not a PyO3
+/// extraction failure such as "Can't extract 'str' to 'Vec'".
+fn bytes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if obj.is_instance_of::<PyString>() {
+        return Err(PyRuntimeError::new_err(
+            "data must be bytes, not str; encode it first, e.g. text.encode('utf-8')",
+        ));
+    }
+    obj.extract::<Vec<u8>>().map_err(|_| {
+        PyRuntimeError::new_err("data must be bytes or bytearray")
+    })
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -239,17 +252,25 @@ impl Filesystem {
         self.fs.read_file_follow(path, follow).map_err(err)
     }
 
-    /// Read a text file (UTF-8 with replacement on invalid bytes).
+    /// Read a text file. `encoding` is any Python codec name (default UTF-8);
+    /// decoding is strict, so invalid bytes raise UnicodeDecodeError instead
+    /// of being silently replaced.
     #[pyo3(signature = (path, encoding=None, follow=true))]
-    fn read_text(&self, path: &str, encoding: Option<&str>, follow: bool) -> PyResult<String> {
+    fn read_text(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        encoding: Option<&str>,
+        follow: bool,
+    ) -> PyResult<String> {
         let data = self.fs.read_file_follow(path, follow).map_err(err)?;
-        let enc = encoding.unwrap_or("utf-8").to_lowercase();
-        if enc != "utf-8" && enc != "utf8" {
-            return Err(PyRuntimeError::new_err(
-                "only utf-8 is supported for read_text (use read_file for raw bytes)",
-            ));
-        }
-        Ok(String::from_utf8_lossy(&data).to_string())
+        let dec = py.import("codecs")?.getattr("decode")?;
+        dec.call1((
+            PyBytes::new(py, &data),
+            encoding.unwrap_or("utf-8"),
+            "strict",
+        ))?
+        .extract::<String>()
     }
 
     /// List the data streams of a file: `[("", 1234), ("Zone.Identifier", 26)]`.
@@ -278,13 +299,15 @@ impl Filesystem {
     fn create(
         &self,
         path: &str,
-        data: Option<Vec<u8>>,
+        data: Option<&Bound<'_, PyAny>>,
         mode: Option<u16>,
         mtime: Option<u32>,
     ) -> PyResult<()> {
-        self.fs
-            .create_with(path, &data.unwrap_or_default(), mode, mtime)
-            .map_err(err)
+        let bytes = match data {
+            Some(obj) => bytes_arg(obj)?,
+            None => Vec::new(),
+        };
+        self.fs.create_with(path, &bytes, mode, mtime).map_err(err)
     }
 
     /// Create a directory. `mode` is the POSIX permission bits to store.
@@ -307,13 +330,12 @@ impl Filesystem {
     fn write_file(
         &self,
         path: &str,
-        data: Vec<u8>,
+        data: &Bound<'_, PyAny>,
         mode: Option<u16>,
         mtime: Option<u32>,
     ) -> PyResult<()> {
-        self.fs
-            .create_with(path, &data, mode, mtime)
-            .map_err(err)
+        let bytes = bytes_arg(data)?;
+        self.fs.create_with(path, &bytes, mode, mtime).map_err(err)
     }
 
     /// Convenience: write a UTF-8 string.
@@ -321,7 +343,8 @@ impl Filesystem {
         self.fs.write_file(path, text.as_bytes()).map_err(err)
     }
 
-    /// Dump the whole tree into a host directory. Returns the file count.
+    /// Dump the whole tree into a host directory. Returns the file and
+    /// symlink count; directories are created but not counted.
     ///
     /// By default this never overwrites an existing path, never follows a
     /// symlink inside `dest`, and rejects symlinks from the image. Pass
@@ -350,7 +373,8 @@ impl Filesystem {
             .map_err(err)
     }
 
-    /// Copy a host directory tree into the filesystem. Returns the file count.
+    /// Copy a host directory tree into the filesystem. Returns the file and
+    /// symlink count; directories are created but not counted.
     fn import_tree(&self, src: &str) -> PyResult<usize> {
         self.fs.import_tree(std::path::Path::new(src)).map_err(err)
     }

@@ -493,6 +493,110 @@ impl ExtractDir {
     }
 }
 
+/// Check the whole tree before writing anything.  This keeps the default
+/// `extract()` from leaving a half-written tree when it hits an existing file,
+/// a host symlink, or a disallowed image symlink halfway through.
+fn extract_preflight(
+    fs: &FsKind,
+    path: &str,
+    dest: &std::path::Path,
+    rel: &[String],
+    overwrite: bool,
+    allow_symlinks: bool,
+    allow_absolute: bool,
+    issues: &mut Vec<String>,
+) -> Result<()> {
+    for e in fs.list(path)? {
+        if !extract_safe_name(&e.name) {
+            issues.push(format!("unsafe entry name {:?} under {}", e.name, path));
+            continue;
+        }
+        let target = dest.join(&e.name);
+        let existing = match std::fs::symlink_metadata(&target) {
+            Ok(md) => Some(md),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                issues.push(format!("{}: cannot inspect existing path: {err}", target.display()));
+                continue;
+            }
+        };
+        if e.is_symlink {
+            if !allow_symlinks {
+                issues.push(format!(
+                    "{}: image symlink is disabled (pass allow_symlinks=True)",
+                    target.display()
+                ));
+                continue;
+            }
+            let link = e.link_target.clone().unwrap_or_default();
+            if let Err(err) = extract_check_link_target(rel, &link, allow_absolute) {
+                issues.push(format!("{}: {}", target.display(), err));
+                continue;
+            }
+            if let Some(md) = existing {
+                if md.is_dir() && !md.file_type().is_symlink() {
+                    issues.push(format!(
+                        "{}: refusing to replace an existing directory with a symlink",
+                        target.display()
+                    ));
+                } else if !overwrite {
+                    issues.push(format!(
+                        "{}: existing path (pass overwrite=True to replace it)",
+                        target.display()
+                    ));
+                }
+            }
+        } else if e.is_dir {
+            if let Some(md) = existing {
+                if md.file_type().is_symlink() {
+                    issues.push(format!(
+                        "{}: refusing symlink at a directory path (symlinks are never followed)",
+                        target.display()
+                    ));
+                    continue;
+                }
+                if !md.is_dir() {
+                    issues.push(format!(
+                        "{}: exists and is not a real directory",
+                        target.display()
+                    ));
+                    continue;
+                }
+            }
+            let mut child_rel = rel.to_vec();
+            child_rel.push(e.name.clone());
+            extract_preflight(
+                fs,
+                &e.path,
+                &target,
+                &child_rel,
+                overwrite,
+                allow_symlinks,
+                allow_absolute,
+                issues,
+            )?;
+        } else if let Some(md) = existing {
+            if md.is_dir() && !md.file_type().is_symlink() {
+                issues.push(format!(
+                    "{}: refusing to replace an existing directory with a file",
+                    target.display()
+                ));
+            } else if md.file_type().is_symlink() {
+                issues.push(format!(
+                    "{}: existing path is a symlink; symlinks are never followed",
+                    target.display()
+                ));
+            } else if !overwrite {
+                issues.push(format!(
+                    "{}: refusing to overwrite an existing file (pass overwrite=True)",
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_walk(
     fs: &FsKind,
     path: &str,
@@ -1065,6 +1169,35 @@ impl FsKind {
         allow_absolute_symlinks: bool,
         preserve: bool,
     ) -> Result<usize> {
+        let mut issues = Vec::new();
+        extract_preflight(
+            self,
+            "/",
+            dest,
+            &[],
+            overwrite,
+            allow_symlinks,
+            allow_absolute_symlinks,
+            &mut issues,
+        )?;
+        if !issues.is_empty() {
+            let total = issues.len();
+            let mut msg = format!(
+                "extract: preflight found {total} issue(s); nothing was written:\n"
+            );
+            for issue in issues.iter().take(20) {
+                msg.push_str("  - ");
+                msg.push_str(issue);
+                msg.push('\n');
+            }
+            if total > 20 {
+                msg.push_str(&format!("  ... and {} more\n", total - 20));
+            }
+            msg.push_str(
+                "Resolve the paths above, or pass overwrite=True / allow_symlinks=True                  as appropriate.",
+            );
+            return Err(Error::new(msg));
+        }
         let root = ExtractDir::open_root(dest)?;
         let mut n = 0usize;
         extract_walk(self, "/", &root, dest, &[], &mut n, overwrite, allow_symlinks,

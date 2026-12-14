@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.10.2
+
+按 0.10.1 交叉复核意见做的产品层收口。
+
+### extract 不再留半棵树
+
+- 默认路径现在先对整棵镜像树做只读预检：检查非法条目名、镜像符号链接策略、绝对/逃逸 target，以及宿主上已存在的文件、符号链接和“目录路径被非目录占用”的冲突。
+- 预检发现问题时不写任何字节，一次性列出最多 20 条冲突（超出显示剩余数量），再失败；不再在写了几十个文件后碰到 `small.txt` 才中止。
+- `overwrite=True` 只放行“覆盖普通文件/用链接替换普通文件”；宿主符号链接、目录被文件或链接替换仍拒绝。预检后若发生磁盘 I/O/权限错误，仍可能留下部分目录树；回滚/continue/逐项失败清单未实现，README 已写明。
+- `import_tree` / `extract` 的返回值统一写明为“文件 + 符号链接数，目录创建但不计数”。
+
+### 文本与参数
+
+- `read_text(encoding=...)` 现在接受任意 Python 编解码器（实测 `gbk` 读回中文），解码严格；非法字节抛 `UnicodeDecodeError`，不再静默替换。
+- `create(path, "text")` / `write_file(path, "text")` 不再落成 PyO3 的 `Can't extract 'str' to 'Vec'`，改为 `data must be bytes, not str; encode it first...`；`write_text()` 仍直接收 `str`。
+
+### 文档与 CLI
+
+- README 的 API 表、已知限制补齐：extract 预检边界、`read_text` 编码、无上下文管理器、`create(str)`、NTFS capability、异常/字符串元数据/重复命名、wheel 与 sdist 范围。
+- CLI `extract --help` 的 `--allow-absolute-symlinks` 注明必须同时传 `--allow-symlinks`。
+- 全量 **411 passed / 0 failed**；新增 extract 预检不落盘、GBK 严格解码、`create/write_file(str)` 报错用例。
+
 ## 0.10.1
 
 修复 0.10.0 交叉复核指出的 rootfs 与写保护边界。
