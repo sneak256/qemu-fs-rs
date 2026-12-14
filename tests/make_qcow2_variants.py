@@ -63,6 +63,11 @@ def snapshot(img, name=b"before", sid=b"snap", vm_state=4096):
 
     rc_blk = struct.unpack_from(">Q", b, rc_off)[0] & MASK
     pairs = {}
+    # QEMU clears COPIED on shared L2 entries when the refcount goes above 1.
+    for i in range(CS // 8):
+        e = struct.unpack_from(">Q", b, l2_off + 8 * i)[0]
+        if e & MASK:
+            struct.pack_into(">Q", b, l2_off + 8 * i, e & MASK)
     pairs[l2_off // CS] = 2
     for ci in data_clusters:
         pairs[ci] = 2
