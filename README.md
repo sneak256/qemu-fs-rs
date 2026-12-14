@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.9.0-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.9.1-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -283,13 +283,23 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
 
+### 0.9.1
+
+- 修复带快照镜像的写入：L1 表项没有 `OFLAG_COPIED` 时说明 L2 表与快照共享，`ensure_l2()` 现在复制一份私有 L2 表、把 L1 指过去并释放旧表的引用（等价于 QEMU `get_cluster_table()` 的 `l2_allocate()`），不再原地改写快照正在使用的 L2。共享数据簇仍按引用计数 COW。
+- 修复合法稀疏 L1：L1 表项为 0 时按未分配处理（读零或 backing），不再报 `qcow2: L1 entry unallocated`；这样空 qcow2 或大 `l1_size` 镜像里的 4 KiB partial 写入也能先读旧内容再分配。
+- 修复跨 refcount block 的分配递归：分配器先记下“已选中、refcount 尚未写入”的簇（reserved 列表），refcount 块自身需要分配时不会再次选到同一个簇；块覆盖自身时直接在块内写入自己的计数，否则递归登记。
+- 修复 snapshot header 解析：按 `QCowSnapshotHeader` 的真实布局读取（`l1_table_offset`@0、`vm_state_size`@32、`extra_data_size`@36，数据顺序为 extra → id → name），`extra_data_size >= 24` 时采用 `vm_state_size_large`；快照表本身按 QEMU 的内联布局遍历，不再当成指针数组。
+- 新增 fixture：`qcow2_ext4_snap.img`（QEMU 布局快照，当前 L1 与快照 L1 共享同一 L2，L2/数据簇 refcount=2）、`qcow2_sparse_l1.img`（1 GiB 虚拟盘、第二个 L1 项为 0）、`qcow2_full_512.img`（512 B 簇、256 个 host 簇全分配，写 guest 簇 256 触发第二个 refcount 块）；生成脚本 `tests/make_qcow2_variants.py`。
+- 测试覆盖：快照写入后按快照 L1 重建的虚拟镜像与原始 ext4 逐字节一致、L2 已复制且新旧 L2 refcount 均为 1、独立引用计数核对 0 处不平衡；稀疏 L1 零读/partial 写/重开；跨 refcount 块写入、重开与引用平衡。全量 345 passed / 0 failed。
+- 已知限制：refcount 表本身不扩展（`refcount_table_clusters` 在创建时固定，host 簇超出覆盖范围会明确报 `refcount table is too small`），只有 refcount 块按需分配；写入仍无崩溃一致性保证。
+
 ### 0.9.0
 
-- qcow2 支持原地写入，`qemu_fs.open(path, writable=True)` 现在返回真正可写的盘：未分配簇按需分配（必要时扩展镜像文件），L2 表缺失时分配并回写 L1，引用计数表/块按需分配并维护；`refcount == 1` 的簇直接原地写，`refcount > 1`（快照或 backing 共享的簇）先复制到新簇再修改，旧簇计数减一，保证共享者看到的内容不变。
+- qcow2 支持原地写入，`qemu_fs.open(path, writable=True)` 现在返回真正可写的盘：未分配簇按需分配（必要时扩展镜像文件），L2 表缺失时分配并回写 L1，引用计数块按需分配并维护（表容量在创建时固定）；`refcount == 1` 的簇直接原地写，`refcount > 1`（快照或 backing 共享的簇）先复制到新簇再修改，旧簇计数减一，保证共享者看到的内容不变。
 - 为此新增 `BlockDevice::ensure_len()`（默认报错，`FileDevice` 与 `CachedDevice` 实现），并给 `FileDevice` 的尺寸加了原子更新，分配新簇时可以安全地增长镜像文件；`qcow2` 的 `read_at`/`write_at` 共用同一套 L1/L2 缓存，写入后同步失效。
 - 明确拒绝：压缩簇上写入、extended L2、外部 data file、加密镜像；有 backing 文件但没以 `allow_backing=True` 加载时，可写打开直接报错，避免把 backing 内容当成零覆盖。
 - 新增 `tests/images/qcow2_ext4.img`（`tests/make_qcow2.py` 生成：64 KiB 簇、完整引用计数表/块、只有 3 个非零数据簇但仍可分配），覆盖写文件、建目录、覆盖已有文件、跨簇大文件、重新只读打开校验，以及“共享簇 refcount=2 时 COW”用例（断言旧簇字节不变、旧簇计数回到 1、新簇计数为 1）。全量 327 passed / 0 failed。
-- 已知限制：写入不提供崩溃一致性（没有 dirty bit、写顺序屏障和 journal），断电可能留下泄漏簇或半写状态；qemu-img check 未做交叉验证（环境无 qemu-img）；快照存在时可写但只更新当前 L1，快照自身内容不动。
+- 已知限制：写入不提供崩溃一致性（没有 dirty bit、写顺序屏障和 journal），断电可能留下泄漏簇或半写状态；qemu-img check 未做交叉验证（环境无 qemu-img）；快照存在时可写，但当时只更新当前 L1（共享 L2 的 COW 缺失，已在 0.9.1 修复）。
 
 ### 0.8.4
 

@@ -1723,18 +1723,6 @@ def t_erofs_lz4_0pad_over():
             check("erofs 0pad overlong %s refused" % path, want in str(exc), str(exc)[:110])
 
 
-def _qcow2_l2(path):
-    """Return (l2_table_offset, first L2 entry, refcount list)."""
-    b = open(path, "rb").read()
-    cs = 1 << 16
-    l2_off = struct.unpack_from(">Q", b, 65536)[0] & 0x00fffffffffffe00
-    entry = struct.unpack_from(">Q", b, l2_off)[0]
-    rc_off = struct.unpack_from(">Q", b, 48)[0]
-    rc_blk = struct.unpack_from(">Q", b, rc_off)[0] & 0x00fffffffffffe00
-    rc = [struct.unpack_from(">H", b, rc_blk + 2 * i)[0] for i in range(len(b) // cs)]
-    return l2_off, entry, rc
-
-
 def t_writable_guard():
     """Formats without a write path refuse writable opens; qcow2 now writes."""
     print("writable open guard")
@@ -1799,39 +1787,203 @@ def t_qcow2_write():
         shutil.rmtree(td, ignore_errors=True)
 
 
-def t_qcow2_cow():
-    """A shared cluster (refcount 2) is copied before it is overwritten."""
-    print("qcow2 copy-on-write")
-    src = os.path.join(IMG, "qcow2_ext4.img")
+def _qcow2_hdr(path):
+    """Parse the qcow2 header fields the write tests need."""
+    b = open(path, "rb").read()
+    cs = 1 << struct.unpack_from(">I", b, 20)[0]
+    return b, {
+        "cs": cs,
+        "size": struct.unpack_from(">Q", b, 24)[0],
+        "l1_off": struct.unpack_from(">Q", b, 40)[0],
+        "l1_size": struct.unpack_from(">I", b, 36)[0],
+        "rc_off": struct.unpack_from(">Q", b, 48)[0],
+        "rc_clusters": struct.unpack_from(">I", b, 56)[0],
+        "nb": struct.unpack_from(">I", b, 60)[0],
+        "snap_off": struct.unpack_from(">Q", b, 64)[0],
+        "rc_width": 2 if struct.unpack_from(">I", b, 4)[0] < 3 else
+                    1 << (struct.unpack_from(">I", b, 96)[0] - 3),
+    }
+
+
+def _qcow2_rc(path):
+    """Host cluster -> refcount, for every nonzero entry."""
+    b, h = _qcow2_hdr(path)
+    cs = h["cs"]
+    entries = cs // h["rc_width"]
+    rc = {}
+    for i in range(h["rc_clusters"] * cs // 8):
+        blk = struct.unpack_from(">Q", b, h["rc_off"] + 8 * i)[0] & 0x00fffffffffffe00
+        if not blk:
+            continue
+        for j in range(entries):
+            v = struct.unpack_from(">H", b, blk + 2 * j)[0]
+            if v:
+                rc[i * entries + j] = v
+    return rc
+
+
+def _qcow2_virtual(path, l1_off, l1_size, cluster_bits=16):
+    """Rebuild a virtual image from an L1 table (no compression support)."""
+    b, h = _qcow2_hdr(path)
+    cs = 1 << cluster_bits
+    out = bytearray(h["size"])
+    slots = cs // 8
+    for li in range(l1_size):
+        e = struct.unpack_from(">Q", b, l1_off + 8 * li)[0] & 0x00fffffffffffe00
+        if not e:
+            continue
+        for slot in range(slots):
+            le = struct.unpack_from(">Q", b, e + 8 * slot)[0]
+            off = le & 0x00fffffffffffe00
+            if off and not le & (1 << 62):
+                guest = (li * slots + slot) * cs
+                if guest < len(out):
+                    out[guest:guest + cs] = b[off:off + cs]
+    return bytes(out)
+
+
+def _qcow2_refcheck(path):
+    """Count every reference reachable from the current and snapshot L1s and
+    compare against the stored refcounts. Returns a list of mismatches."""
+    from collections import Counter
+    b, h = _qcow2_hdr(path)
+    cs = h["cs"]
+    rc = _qcow2_rc(path)
+    refs = Counter()
+    rc_entries = cs // 8
+
+    def chain(l1_off, l1_size):
+        for i in range((l1_size * 8 + cs - 1) // cs):
+            refs[(l1_off // cs) + i] += 1
+        for li in range(l1_size):
+            e = struct.unpack_from(">Q", b, l1_off + 8 * li)[0] & 0x00fffffffffffe00
+            if not e:
+                continue
+            refs[e // cs] += 1
+            for slot in range(rc_entries):
+                le = struct.unpack_from(">Q", b, e + 8 * slot)[0]
+                off = le & 0x00fffffffffffe00
+                if off:
+                    refs[off // cs] += 1
+
+    refs[0] += 1  # header cluster
+    chain(h["l1_off"], h["l1_size"])
+    for i in range(h["rc_clusters"] * cs // 8):
+        blk = struct.unpack_from(">Q", b, h["rc_off"] + 8 * i)[0] & 0x00fffffffffffe00
+        if blk:
+            refs[blk // cs] += 1
+    for i in range(h["rc_clusters"]):
+        refs[(h["rc_off"] // cs) + i] += 1
+    if h["nb"]:
+        snap_hdr = h["snap_off"]
+        refs[snap_hdr // cs] += 1
+        snap_l1 = struct.unpack_from(">Q", b, snap_hdr)[0]
+        snap_l1_size = struct.unpack_from(">I", b, snap_hdr + 8)[0]
+        chain(snap_l1, snap_l1_size)
+    bad = []
+    for ci, n in rc.items():
+        if refs.get(ci, 0) != n:
+            bad.append((ci, refs.get(ci, 0), n))
+    return bad
+
+
+def t_qcow2_snapshot_l2():
+    """A snapshot sharing the L2 table must survive a write (L2 COW)."""
+    print("qcow2 snapshot L2 COW")
+    src = os.path.join(IMG, "qcow2_ext4_snap.img")
+    raw_path = os.path.join(IMG, "ext4_inline.img")
     if not os.path.exists(src):
-        print("  SKIP qcow2 COW (no qcow2_ext4.img)")
+        print("  SKIP qcow2 snapshot (no qcow2_ext4_snap.img)")
         return
-    td = tempfile.mkdtemp(prefix="qfs_qcow2_cow_")
+    raw = open(raw_path, "rb").read()
+    td = tempfile.mkdtemp(prefix="qfs_qcow2_snap_")
     try:
         work = os.path.join(td, "disk.qcow2")
         shutil.copy(src, work)
-        cs = 1 << 16
-        b = bytearray(open(work, "rb").read())
-        rc_off = struct.unpack_from(">Q", b, 48)[0]
-        rc_blk = struct.unpack_from(">Q", b, rc_off)[0] & 0x00fffffffffffe00
-        struct.pack_into(">H", b, rc_blk + 3 * 2, 2)
-        open(work, "wb").write(b)
-        old = bytes(b[3 * cs:4 * cs])
+        det = q.open(work).info()["details"]
+        check("qcow2 snapshot metadata",
+              det.get("snapshot[0]") == "before (snap, vm_state=4096 bytes)",
+              det.get("snapshot[0]"))
+        b, h = _qcow2_hdr(work)
+        snap_l1 = struct.unpack_from(">Q", b, h["snap_off"])[0]
+        old_snap_l2 = struct.unpack_from(">Q", b, snap_l1)[0] & 0x00fffffffffffe00
         fs = q.open(work, writable=True).filesystem()
-        fs.write_text("/new.txt", "hello cow\n")
-        _, entry, rc = _qcow2_l2(work)
-        host = (entry & 0x00fffffffffffe00) // cs
-        after = open(work, "rb").read()
-        check("qcow2 cow moved cluster", host != 3, host)
-        check("qcow2 cow kept old cluster", after[3 * cs:4 * cs] == old)
-        check("qcow2 cow old refcount", rc[3] == 1, rc[3])
-        check("qcow2 cow new refcount", rc[host] == 1, rc[host])
+        fs.write_text("/snapwrite.txt", "snapshot stays untouched\n")
+        fs.write_text("/small.txt", "changed by qcow2\n")
         fs2 = q.open(work).filesystem()
-        check("qcow2 cow readable", [e.name for e in fs2.list("/")] ==
-              ["lost+found", "small.txt", "new.txt"], [e.name for e in fs2.list("/")])
+        check("qcow2 snapshot write visible", fs2.read_file("/snapwrite.txt") ==
+              b"snapshot stays untouched\n", fs2.read_file("/snapwrite.txt"))
+        check("qcow2 snapshot overwrite visible", fs2.read_file("/small.txt") ==
+              b"changed by qcow2\n", fs2.read_file("/small.txt"))
+        b, h = _qcow2_hdr(work)
+        cur_l2 = struct.unpack_from(">Q", b, h["l1_off"])[0] & 0x00fffffffffffe00
+        new_snap_l2 = struct.unpack_from(">Q", b, h["snap_off"])[0]
+        check("qcow2 snapshot L1 intact",
+              struct.unpack_from(">Q", b, new_snap_l2)[0] & 0x00fffffffffffe00 == old_snap_l2)
+        check("qcow2 shared L2 copied", cur_l2 != old_snap_l2, (cur_l2, old_snap_l2))
+        check("qcow2 snapshot bytes unchanged",
+              _qcow2_virtual(work, new_snap_l2, h["l1_size"]) == raw)
+        rc = _qcow2_rc(work)
+        check("qcow2 old L2 refcount", rc.get(old_snap_l2 // h["cs"]) == 1,
+              rc.get(old_snap_l2 // h["cs"]))
+        check("qcow2 new L2 refcount", rc.get(cur_l2 // h["cs"]) == 1,
+              rc.get(cur_l2 // h["cs"]))
+        check("qcow2 refcounts balanced", _qcow2_refcheck(work) == [],
+              _qcow2_refcheck(work)[:4])
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
+
+def t_qcow2_sparse_l1():
+    """A zero L1 entry reads as zeros/backing and accepts partial writes."""
+    print("qcow2 sparse L1")
+    src = os.path.join(IMG, "qcow2_sparse_l1.img")
+    if not os.path.exists(src):
+        print("  SKIP qcow2 sparse L1 (no qcow2_sparse_l1.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_qcow2_sparse_")
+    try:
+        work = os.path.join(td, "disk.qcow2")
+        shutil.copy(src, work)
+        off = 512 << 20
+        img = q.open(work, writable=True)
+        check("qcow2 sparse L1 zero read", img.read(off, 4096) == bytes(4096))
+        img.write(off, b"W" * 4096)
+        check("qcow2 sparse L1 write", img.read(off, 4096) == b"W" * 4096)
+        img2 = q.open(work)
+        check("qcow2 sparse L1 reopen", img2.read(off, 4096) == b"W" * 4096)
+        check("qcow2 sparse L1 low offset", img2.read(0, 4096) == bytes(4096))
+        check("qcow2 sparse L1 grew", os.path.getsize(work) > 4 * 65536,
+              os.path.getsize(work))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_qcow2_cross_refblock():
+    """Allocating a cluster in a new refcount block must not recurse forever."""
+    print("qcow2 cross refcount block")
+    src = os.path.join(IMG, "qcow2_full_512.img")
+    if not os.path.exists(src):
+        print("  SKIP qcow2 cross refblock (no qcow2_full_512.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_qcow2_cross_")
+    try:
+        work = os.path.join(td, "disk.qcow2")
+        shutil.copy(src, work)
+        before = os.path.getsize(work)
+        img = q.open(work, writable=True)
+        img.write(256 * 512, b"Z" * 512)
+        check("qcow2 cross write read back", img.read(256 * 512, 512) == b"Z" * 512)
+        img2 = q.open(work)
+        check("qcow2 cross reopen", img2.read(256 * 512, 512) == b"Z" * 512)
+        check("qcow2 cross grew", os.path.getsize(work) > before,
+              (before, os.path.getsize(work)))
+        rc = _qcow2_rc(work)
+        check("qcow2 cross refcount", rc.get(256) == 1, rc.get(256))
+        check("qcow2 cross balanced", _qcow2_refcheck(work) == [],
+              _qcow2_refcheck(work)[:4])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
 
 def t_erofs_compact_14bit():
     """COMPACTED_2B is only valid with 4 KiB clusters; other sizes are refused."""
@@ -2150,7 +2302,9 @@ def main():
     t_erofs_chunk()
     t_writable_guard()
     t_qcow2_write()
-    t_qcow2_cow()
+    t_qcow2_snapshot_l2()
+    t_qcow2_sparse_l1()
+    t_qcow2_cross_refblock()
     t_erofs_compressed()
     t_erofs_compressed_full()
     t_erofs_lz4_no0pad()

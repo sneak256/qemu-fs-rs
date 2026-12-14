@@ -36,6 +36,8 @@ pub struct Snapshot {
     pub name: String,
     pub vm_state_size: u64,
     pub date_sec: u32,
+    pub l1_table_offset: u64,
+    pub l1_size: u32,
 }
 
 pub struct Qcow2 {
@@ -71,6 +73,10 @@ pub struct Qcow2 {
     rc_entries: u64,
     rc_cache: Mutex<HashMap<u64, Vec<u8>>>,
     alloc_hint: Mutex<u64>,
+    /// Clusters picked by `alloc_cluster_noref()` whose refcount has not been
+    /// written yet (the refcount block covering them may itself still be
+    /// under allocation, which would otherwise pick the same cluster again).
+    reserved: Mutex<Vec<u64>>,
 }
 
 fn rd_be16(b: &[u8], o: usize) -> u16 {
@@ -190,44 +196,53 @@ impl Qcow2 {
             }
         }
 
-        // snapshots
+        // snapshots: QEMU stores the table entries inline (header, extra
+        // data, id string, name), 8-byte aligned; `snapshots_offset` is not a
+        // pointer table. Field offsets follow QCowSnapshotHeader exactly:
+        // l1_table_offset@0, l1_size@8, id_str_size@12, name_size@14,
+        // date_sec@16, date_nsec@20, vm_clock_nsec@24, vm_state_size@32,
+        // extra_data_size@36, then extra data, id and name.
         let mut snapshots = Vec::new();
         if nb_snapshots > 0 && nb_snapshots < 1_000_000 {
-            let tbl = read_vec(&*dev, snapshots_offset, nb_snapshots as usize * 8)?;
-            for i in 0..nb_snapshots as usize {
-                let sh_off = rd_be64(&tbl, i * 8);
-                let sh = match read_vec(&*dev, sh_off, 40) {
+            let mut pos = snapshots_offset;
+            for _ in 0..nb_snapshots {
+                pos = (pos + 7) & !7u64;
+                let sh = match read_vec(&*dev, pos, 40) {
                     Ok(v) => v,
-                    Err(_) => continue,
+                    Err(_) => break,
                 };
+                let l1_off = rd_be64(&sh, 0);
                 let l1_sz = rd_be32(&sh, 8);
-                let id_sz = rd_be16(&sh, 12) as usize;
-                let name_sz = rd_be16(&sh, 14) as usize;
+                let id_sz = rd_be16(&sh, 12) as u64;
+                let name_sz = rd_be16(&sh, 14) as u64;
                 let date_sec = rd_be32(&sh, 16);
-                let vm_state_size = rd_be32(&sh, 28);
-                let mut extra = 0u64;
-                let extra_sz = rd_be32(&sh, 32);
-                if extra_sz >= 8 {
-                    let e = read_vec(&*dev, sh_off + 40, 8).unwrap_or_default();
-                    if e.len() == 8 {
-                        extra = rd_be64(&e, 0);
+                let vm_state_32 = rd_be32(&sh, 32);
+                let extra_sz = rd_be32(&sh, 36) as u64;
+                let mut vm_state = vm_state_32 as u64;
+                if extra_sz >= 24 {
+                    if let Ok(e) = read_vec(&*dev, pos + 40, 8) {
+                        if e.len() == 8 {
+                            vm_state = rd_be64(&e, 0);
+                        }
                     }
                 }
-                let names = read_vec(&*dev, sh_off + 40 + extra_sz as u64, id_sz + name_sz)
+                let id_off = pos + 40 + extra_sz;
+                let name_off = id_off + id_sz;
+                let id = read_vec(&*dev, id_off, id_sz as usize)
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
                     .unwrap_or_default();
-                let id = String::from_utf8_lossy(&names[..id_sz.min(names.len())]).to_string();
-                let name = if names.len() >= id_sz + name_sz {
-                    String::from_utf8_lossy(&names[id_sz..id_sz + name_sz]).to_string()
-                } else {
-                    String::new()
-                };
-                let _ = l1_sz;
+                let name = read_vec(&*dev, name_off, name_sz as usize)
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
+                    .unwrap_or_default();
                 snapshots.push(Snapshot {
                     id,
                     name,
-                    vm_state_size: if extra != 0 { extra } else { vm_state_size as u64 },
+                    vm_state_size: vm_state,
                     date_sec,
+                    l1_table_offset: l1_off,
+                    l1_size: l1_sz,
                 });
+                pos = name_off + name_sz;
             }
         }
 
@@ -385,6 +400,7 @@ impl Qcow2 {
             rc_entries,
             rc_cache: Mutex::new(HashMap::new()),
             alloc_hint: Mutex::new(0),
+            reserved: Mutex::new(Vec::new()),
         })
     }
 
@@ -458,6 +474,10 @@ impl Qcow2 {
         if l1_index >= self.l1.lock().unwrap().len() {
             return self.read_unallocated(cluster_index, out);
         }
+        if self.l1_get(l1_index) & L1E_OFFSET_MASK == 0 {
+            // A sparse L1 entry is legal: the range reads as zero/backing.
+            return self.read_unallocated(cluster_index, out);
+        }
         let slot_mask = (1u64 << lb) - 1;
         let slot = (cluster_index & slot_mask) as usize;
         let table = self.l2_table(l1_index)?;
@@ -511,7 +531,7 @@ impl Qcow2 {
     }
 
     fn rc_block(&self, idx: u64) -> Result<u64> {
-        let entries = self.refcount_table_clusters as u64 * self.cluster_size / 8;
+        let entries = self.refcount_table_entries();
         if idx >= entries {
             return Err(Error::new(
                 "qcow2: refcount table is too small for the image",
@@ -519,6 +539,19 @@ impl Qcow2 {
         }
         let raw = read_vec(&*self.dev, self.refcount_table_offset + idx * 8, 8)?;
         Ok(rd_be64(&raw, 0) & L1E_OFFSET_MASK)
+    }
+
+    fn refcount_table_entries(&self) -> u64 {
+        self.refcount_table_clusters as u64 * self.cluster_size / 8
+    }
+
+    /// Clusters addressable through the current refcount table.
+    fn max_refcounted_clusters(&self) -> u64 {
+        if self.rc_entries == 0 {
+            0
+        } else {
+            self.refcount_table_entries() * self.rc_entries
+        }
     }
 
     fn rc_load(&self, off: u64) -> Result<Vec<u8>> {
@@ -558,6 +591,52 @@ impl Qcow2 {
         ))
     }
 
+    /// Pick a free host cluster and mark it reserved, without writing its
+    /// refcount yet. Reserving first keeps recursive refcount-block
+    /// allocation from selecting the same cluster again.
+    fn alloc_cluster_noref(&self) -> Result<u64> {
+        let cs = self.cluster_size;
+        let max = self.max_refcounted_clusters();
+        if max == 0 {
+            return Err(Error::new("qcow2: image has no refcount table"));
+        }
+        let hint = *self.alloc_hint.lock().unwrap();
+        let reserved = self.reserved.lock().unwrap().clone();
+        let mut found = None;
+        for ci in hint..max {
+            if reserved.contains(&ci) {
+                continue;
+            }
+            if self.refcount(ci)? == 0 {
+                found = Some(ci);
+                break;
+            }
+        }
+        if found.is_none() {
+            for ci in 0..hint.min(max) {
+                if reserved.contains(&ci) {
+                    continue;
+                }
+                if self.refcount(ci)? == 0 {
+                    found = Some(ci);
+                    break;
+                }
+            }
+        }
+        let ci = match found {
+            Some(ci) => ci,
+            None => {
+                return Err(Error::new(
+                    "qcow2: no free host clusters inside the refcount table range",
+                ))
+            }
+        };
+        self.dev.ensure_len((ci + 1) * cs)?;
+        *self.alloc_hint.lock().unwrap() = ci + 1;
+        self.reserved.lock().unwrap().push(ci);
+        Ok(ci)
+    }
+
     fn set_refcount(&self, cluster: u64, val: u64, depth: u32) -> Result<()> {
         if depth > 8 {
             return Err(Error::new("qcow2: refcount allocation recursed too deep"));
@@ -568,7 +647,7 @@ impl Qcow2 {
             if val == 0 {
                 return Ok(());
             }
-            let nb = self.alloc_cluster(depth + 1)?;
+            let nb = self.alloc_cluster_noref()?;
             let mut blk = vec![0u8; self.cluster_size as usize];
             let inside = nb / self.rc_entries == idx;
             if inside {
@@ -576,9 +655,13 @@ impl Qcow2 {
             }
             self.rc_store(nb * self.cluster_size, &blk)?;
             self.write_be64_at(self.refcount_table_offset + idx * 8, nb * self.cluster_size)?;
-            if !inside {
-                self.set_refcount(nb, 1, depth + 1)?;
-            }
+            let res = if inside {
+                Ok(())
+            } else {
+                self.set_refcount(nb, 1, depth + 1)
+            };
+            self.reserved.lock().unwrap().retain(|&c| c != nb);
+            res?;
             off = nb * self.cluster_size;
         }
         let mut blk = self.rc_load(off)?;
@@ -595,34 +678,10 @@ impl Qcow2 {
         if depth > 8 {
             return Err(Error::new("qcow2: cluster allocation recursed too deep"));
         }
-        let cs = self.cluster_size;
-        let total = self.dev.size() / cs;
-        let hint = *self.alloc_hint.lock().unwrap();
-        let mut found = None;
-        for ci in hint..total {
-            if self.refcount(ci)? == 0 {
-                found = Some(ci);
-                break;
-            }
-        }
-        if found.is_none() {
-            for ci in 0..hint.min(total) {
-                if self.refcount(ci)? == 0 {
-                    found = Some(ci);
-                    break;
-                }
-            }
-        }
-        let ci = match found {
-            Some(ci) => ci,
-            None => {
-                let ci = total;
-                self.dev.ensure_len((ci + 1) * cs)?;
-                ci
-            }
-        };
-        self.set_refcount(ci, 1, depth + 1)?;
-        *self.alloc_hint.lock().unwrap() = ci + 1;
+        let ci = self.alloc_cluster_noref()?;
+        let res = self.set_refcount(ci, 1, depth + 1);
+        self.reserved.lock().unwrap().retain(|&c| c != ci);
+        res?;
         Ok(ci)
     }
 
@@ -653,8 +712,28 @@ impl Qcow2 {
             ));
         }
         let cur = self.l1_get(li);
-        if cur & L1E_OFFSET_MASK != 0 {
-            return Ok(cur & L1E_OFFSET_MASK);
+        let cur_off = cur & L1E_OFFSET_MASK;
+        if cur_off != 0 {
+            if cur & OFLAG_COPIED != 0 {
+                return Ok(cur_off);
+            }
+            // The L1 entry has no COPIED flag: the L2 table is shared, most
+            // likely with a snapshot. Modify a private copy instead of
+            // rewriting the shared table, then release the old reference.
+            let table = (*self.l2_table(li)?).clone();
+            let cluster = self.alloc_cluster(0)?;
+            let off = cluster * self.cluster_size;
+            self.write_cluster_at(off, &table)?;
+            let entry = off | OFLAG_COPIED;
+            self.write_be64_at(self.l1_table_offset + li as u64 * 8, entry)?;
+            self.l1.lock().unwrap()[li] = entry;
+            self.l2_cache.lock().unwrap().insert(off, Arc::new(table));
+            let old = cur_off / self.cluster_size;
+            let rc = self.refcount(old)?;
+            if rc > 0 {
+                self.set_refcount(old, rc - 1, 0)?;
+            }
+            return Ok(off);
         }
         let cluster = self.alloc_cluster(0)?;
         let off = cluster * self.cluster_size;

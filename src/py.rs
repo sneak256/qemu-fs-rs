@@ -386,6 +386,12 @@ impl Image {
         Ok(v)
     }
 
+    /// Write `data` at `offset` (the image must be opened writable).
+    fn write(&self, offset: u64, data: Vec<u8>) -> PyResult<()> {
+        self.dev.write_at(&data, offset).map_err(err)?;
+        Ok(())
+    }
+
     #[pyo3(signature = (sector, count=None))]
     fn read_sector(&self, sector: u64, count: Option<u64>) -> PyResult<Vec<u8>> {
         let n = count.unwrap_or(1);
