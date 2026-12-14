@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.4
+
+修复备份、空间失败和能力查询三个“用户被悄悄误导”的问题。
+
+### backup
+
+- `backup=True` 不再在 `open()` 时复制镜像：打开一个 4 GiB 稀疏盘不会立刻变成 4 GiB 实盘，也不会出现九秒空白。第一次真正写入前才创建备份。
+- 备份用 `SEEK_DATA/SEEK_HOLE` 保留空洞，写到唯一的 `.bak.tmp.<pid>.<stamp>`，成功后 `rename` 为 `.bak`；复制失败、Ctrl-C 或 SIGKILL 都只会留下临时文件，不会出现名字像完整备份的半截 `.bak`。`.bak` 已存在时第一次写入明确拒绝。
+- `backup=True` 而未开 `writable=True` 现在直接报 `backup=True requires writable=True`，不再静默不备份。
+
+### extract 空间与失败文件
+
+- 预检同时按文件逻辑大小检查目的地剩余空间（`statvfs` 的 `f_bavail`）；空间不足时在写第一个字节前失败，并给出需要字节数与可用字节数。
+- 单个文件写入/`flush` 失败（`ENOSPC`、`EFBIG` 等）时，删除该半截文件，错误消息给出完整路径、已写字节/总字节和“partial file removed”，不再留下大小正常、名字正常的假完整文件。
+- 已完成的其他文件仍不回滚；没有 continue 或逐项失败清单，README 已写明。
+
+### 能力查询
+
+- 新增 `Filesystem.capabilities()` 和 `supports(op)`：逐项返回格式级的 `read/write/create/mkdir/remove/symlink/chmod/mtime/rename`，另加 `open_writable` 表示当前 Image 是否以可写方式打开。NTFS 的 `create`/`mkdir` 为 True、`remove` 为 False，`remove()` 错误直接指向 `capabilities`。
+- `writable()` 文档明确为“卷可写且 create/overwrite 可用”，不再暗示所有修改都支持；CLI `fsinfo` 文本和 `--json` 都输出 capability 表。
+- README 的 `mkdir("/etc")` 示例改为先 `exists` 再建；CLI `mkdir` 示例改成不存在的 `/etc/qemu-fs-demo`，并注明 `mkdir` 非幂等。
+
+全量 **434 passed / 0 failed**；新增延迟稀疏备份、备份参数校验、extract 写失败清理、NTFS capability 用例。
+
 ## 0.10.3
 
 文档精度小修；运行时行为不变，只新增一条策略回归测试。

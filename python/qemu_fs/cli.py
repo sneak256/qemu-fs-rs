@@ -140,12 +140,17 @@ def _cmd_fsinfo(args):
     img = _open_read(args.image, args.allow_backing, args.format)
     fs = img.filesystem(partition=args.partition)
     info = fs.info()
+    caps = fs.capabilities()
     if args.json:
+        info["capabilities"] = caps
         _print_json(info)
     else:
         print(f"kind: {fs.kind_name}")
         for k, v in info.items():
             print(f"{k}: {v}")
+        print("capabilities:")
+        for k, v in caps.items():
+            print(f"  {k}: {v}")
 
 
 def _cmd_put(args):

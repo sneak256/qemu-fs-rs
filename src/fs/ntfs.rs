@@ -1823,7 +1823,7 @@ impl Ntfs {
         let (parent, _name) = Self::split(path);
         let _ = parent;
         Err(Error::new(
-            "ntfs: deleting entries requires B+tree rebalancing and is not supported",
+            "ntfs: remove is not supported (deleting entries requires B+tree rebalancing; capabilities().remove == False)",
         ))
     }
 }

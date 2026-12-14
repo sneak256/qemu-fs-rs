@@ -10,7 +10,7 @@
 - **分区表**：MBR（含扩展分区链）、GPT（类型名、分区名、GUID）
 - **文件系统读**：FAT12/16/32、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）
 - **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除（NTFS 删除除外）；`import_tree` / `extract` 整目录搬运，ext4 透传权限、mtime 与符号链接，不需要 root、不需要 FUSE
-- **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 写前生成 `.bak`；只读镜像回放日志自动在临时副本上做
+- **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 在首次写入时生成稀疏、原子的 `.bak`；只读镜像回放日志自动在临时副本上做
 - **Python 原生 API + 随 wheel 安装的 CLI**
 - 纯 Rust 核心，无运行时依赖
 
@@ -21,7 +21,7 @@
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
-python3 -m pip install dist/qemu_fs-0.10.3-cp38-abi3-manylinux_2_34_x86_64.whl
+python3 -m pip install dist/qemu_fs-0.10.4-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式（先建 venv，maturin develop 需要虚拟环境）
 python3 -m venv .venv && . .venv/bin/activate
@@ -80,11 +80,12 @@ print(fs.stat("/var/log/syslog").mtime)
 ```python
 import qemu_fs
 
-img = qemu_fs.open("disk.qcow2", writable=True, backup=True)  # 生成 disk.qcow2.bak
+img = qemu_fs.open("disk.qcow2", writable=True, backup=True)  # 首次写入时生成 disk.qcow2.bak
 fs = img.filesystem()
 print(fs.writable())                  # True
 
-fs.mkdir("/etc", mode=0o755)
+if not fs.exists("/etc"):
+    fs.mkdir("/etc", mode=0o755)
 fs.write_text("/etc/hostname", "box\n")
 fs.create("/boot.sh", b"#!/bin/sh\nexec /sbin/init\n", mode=0o755)
 fs.write_file("/boot.sh", b"#!/bin/sh\nexec /bin/sh\n", mode=0o700)
@@ -102,14 +103,14 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 - `writable=True` 会对镜像文件加 `flock(LOCK_EX|LOCK_NB)`，阻止另一个 qemu-fs 进程并发写。
 - 同时用 `fcntl(F_GETLK)` 在打开时查询 QEMU / qemu-img 已有的 `WRITE` 锁；检测到就直接报错。这只是打开时检测，不阻止 QEMU 在之后启动，不支持与 QEMU 同时写，请先关闭 QEMU。
 - 同一进程内重复打开同一镜像会共享同一个 `flock` 文件描述（dup fd），不会自己锁死自己；第一个句柄释放后锁仍由剩余句柄持有，最后一个可写句柄释放时才解锁。
-- `backup=True` 在第一次写入前复制 `path.bak`；`.bak` 已存在时拒绝覆盖。
+- `backup=True` 必须同时 `writable=True`，否则直接报错；不会在 `open` 时复制任何东西。第一次写入前用 `SEEK_DATA/SEEK_HOLE` 复制到唯一的临时文件，成功后原子改名为 `path.bak`；失败或中断不会留下可被误认成完整备份的 `.bak`（可能留下 `.bak.tmp.*`，需要手动清理）。`.bak` 已存在时，第一次写入会拒绝并提示先移走。
 - 只读镜像上 `filesystem(replay=True)` 会在系统临时目录复制一份、在副本上回放日志，打开后立即删除副本，原镜像不变；`replay_copy=False` 可退回“必须显式可写”的旧行为。
 
 ## API
 
 | 对象 | 成员 | 说明 |
 |---|---|---|
-| 模块 | `open(path, format=None, *, writable=False, allow_backing=False, backup=False)` | 返回 `Image`；`format="auto"` 自动探测；qcow2 backing 需 `allow_backing=True`；`backup=True` 写前生成 `.bak` |
+| 模块 | `open(path, format=None, *, writable=False, allow_backing=False, backup=False)` | 返回 `Image`；`format="auto"` 自动探测；qcow2 backing 需 `allow_backing=True`；`backup=True` 要求 `writable=True`，首次写入时生成稀疏、原子的 `.bak` |
 | | `probe(path)` / `supported_formats()` / `version()` | 探测、格式列表、版本 |
 | `Image` | `.format` `.size` `.path` `.info()` | 基本信息与格式元数据 |
 | | `.read(offset, size, *, allow_past_eof=False)` | 读虚拟磁盘字节；越界默认报错，`allow_past_eof=True` 补零 |
@@ -121,7 +122,7 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 | | `.open()` / `.filesystem()` | 作为独立设备打开 |
 | `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_text()` `.walk(path, max_depth=2)` | 读取；`walk` 深度只接受 1..32 |
 | | `.streams()` `.read_stream()` `.read_link()` | NTFS ADS / 符号链接目标 |
-| | `.writable()` | 设备可写且卷状态允许 |
+| | `.writable()` `.capabilities()` `.supports(op)` | `writable()` 表示当前打开方式可写；`capabilities()` 是格式级逐项支持（`read/write/create/mkdir/remove/symlink/chmod/mtime/rename`）外加 `open_writable`，`supports(op)` 返回单项布尔值 |
 | | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | 创建/覆盖；mode/mtime 仅 ext4 持久化，FAT/NTFS 忽略 |
 | | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4；NTFS 报不支持） |
 | | `.import_tree(src_dir)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原文件、目录、根目录的 mode/mtime，并保留符号链接（FAT/NTFS 无符号链接）。返回值是文件与符号链接数，目录会创建但不计数 |
@@ -142,11 +143,11 @@ qemu-fs fsinfo disk.img --partition 2
 qemu-fs extract disk.img ./rootfs
 qemu-fs extract disk.img ./rootfs-chroot --allow-symlinks --allow-absolute-symlinks
 qemu-fs put disk.img ./host.conf /etc/host.conf --mode 600 --backup
-qemu-fs mkdir disk.img /etc/conf.d --mode 755
+qemu-fs mkdir disk.img /etc/qemu-fs-demo --mode 755
 qemu-fs --json ls disk.img /
 ```
 
-全局选项 `--json`、`--allow-backing`、`-f/--format` 放在子命令前；`put` / `mkdir` 会以可写方式打开镜像，`extract` 只读。`--backup` 是“一次生成”的语义：`.bak` 已存在时会拒绝再次写入，第二次操作请换一个副本或先移走 `.bak`。`put` 支持 `--mode`（如 `755`）与 `--mtime`（Unix 秒）。
+`mkdir` 不是幂等的：目标已存在会报 `ext already exists`；示例路径请换成镜像里不存在的目录。全局选项 `--json`、`--allow-backing`、`-f/--format` 放在子命令前；`put` / `mkdir` 会以可写方式打开镜像，`extract` 只读。`--backup` 是“一次生成”的语义：`.bak` 已存在时会拒绝再次写入，第二次操作请换一个副本或先移走 `.bak`。`put` 支持 `--mode`（如 `755`）与 `--mtime`（Unix 秒）。
 
 ## 格式支持矩阵
 
@@ -201,7 +202,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 416 passed, 0 failed
+python3 tests/test_all.py        # 434 passed, 0 failed
 ```
 
 覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
@@ -219,11 +220,11 @@ python3 tests/test_all.py        # 416 passed, 0 failed
 - **异常统一为 `RuntimeError`**：Python 侧没有细分 `FileNotFoundError` / `PermissionError`，需要按消息判断；错误文案会给出真实原因与支持列表。
 - **extract 的元数据恢复仅 Unix**：Windows 构建时权限/时间恢复为空实现。
 - **宿主符号链接策略**：`overwrite=False` 时，宿主上已存在的文件或符号链接一律拒绝。`overwrite=True` 时，镜像中的普通文件不会覆盖宿主符号链接（`O_NOFOLLOW`）；镜像中的符号链接可以替换宿主链接本身，实现用 `unlinkat` 删除链接、再 `symlinkat` 创建，绝不跟随或写入链接目标。目录不能被文件或链接替换。
-- **extract 默认先做全树预检**：遇到已存在文件、宿主符号链接或禁用/逃逸的镜像链接时，会在写第一个字节前列出冲突并失败，最多列出 20 条，超出只显示剩余数量。预检不是原子操作：扫描通过后外部进程新建冲突路径，仍可能在写入中途失败；预检之后的磁盘 I/O 或权限错误也可能留下部分目录树。没有回滚、continue 或逐项失败清单。
+- **extract 默认先做全树预检**：遇到已存在文件、宿主符号链接或禁用/逃逸的镜像链接时，会在写第一个字节前列出冲突并失败，最多列出 20 条，超出只显示剩余数量；同时按文件逻辑大小做一次保守的剩余空间检查，空间不足会在写前失败。预检不是原子操作：扫描通过后外部进程新建冲突路径，仍可能在写入中途失败；预检之后的磁盘 I/O 或权限错误也可能留下部分目录树。单个文件写失败时，会删除该半截文件并在错误里给出路径、已写字节/总字节；已完成的其他文件不会回滚，也没有 continue 或逐项失败清单。
 - **`read_text()` 解码是严格的**：`encoding=` 接受任意 Python 编解码器（如 `gbk`），默认 UTF-8；非法字节抛 `UnicodeDecodeError`，不再静默替换成 `�`。
 - **没有上下文管理器**：`with qemu_fs.open(...)` 目前不可用；文件句柄和写锁靠对象释放（CPython 引用计数/GC）。需要确定性释放时显式 `del img` 并 `gc.collect()`。
 - **`create()` / `write_file()` 只接受 bytes-like**：传 `str` 会得到明确 error，请先 `encode()` 或用 `write_text()`。
-- **NTFS 能力不完整**：`writable()` / `mkdir()` 可用，但 `remove()` 仍报“需要 B+ 树再平衡”；没有 `capabilities()` 查询，脚本需自己按格式探测支持范围。
+- **NTFS 能力不完整**：格式级 `capabilities().remove == False`、`supports("remove")` 返回 False，`remove()` 会明确报“not supported”；但 `capabilities().create/mkdir/write` 为 True，`open_writable` 取决于是否以 `writable=True` 打开。脚本在依赖删除/链接/chmod 前先查 `capabilities()`。
 - **replay 副本不含 backing 链**：只读镜像带外部 backing 时，自动副本可能找不到 backing 文件并报错；请先准备完整副本。
 - **加密/差异盘**：qcow2 AES/LUKS 只识别报错；vdi/vpc/vhdx/qed 的 child 盘明确报错；qcow2 backing 最多 8 层且默认关闭。
 - **vmdk** 只支持单文件（monolithicSparse、streamOptimized、flat）；`twoGbMaxExtent*` 不支持。

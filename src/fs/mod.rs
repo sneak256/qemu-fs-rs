@@ -337,8 +337,43 @@ impl ExtractDir {
         }
         let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         use std::io::Write;
-        f.write_all(data)?;
-        f.flush()?;
+        let mut written = 0usize;
+        while written < data.len() {
+            match f.write(&data[written..]) {
+                Ok(0) => {
+                    let e = std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "write returned zero bytes",
+                    );
+                    drop(f);
+                    let _ = unsafe { libc::unlinkat(self.fd, c.as_ptr(), 0) };
+                    return Err(Error::new(format!(
+                        "extract: write failed for {} after {written} of {} bytes: {e}; partial file removed",
+                        path.display(),
+                        data.len()
+                    )));
+                }
+                Ok(n) => written += n,
+                Err(e) => {
+                    drop(f);
+                    let _ = unsafe { libc::unlinkat(self.fd, c.as_ptr(), 0) };
+                    return Err(Error::new(format!(
+                        "extract: write failed for {} after {written} of {} bytes: {e}; partial file removed",
+                        path.display(),
+                        data.len()
+                    )));
+                }
+            }
+        }
+        if let Err(e) = f.flush() {
+            drop(f);
+            let _ = unsafe { libc::unlinkat(self.fd, c.as_ptr(), 0) };
+            return Err(Error::new(format!(
+                "extract: flush failed for {} after {written} of {} bytes: {e}; partial file removed",
+                path.display(),
+                data.len()
+            )));
+        }
         let rc = unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) };
         if rc != 0 {
             let e = std::io::Error::last_os_error();
@@ -472,7 +507,14 @@ impl ExtractDir {
             Error::new(format!("extract: cannot create {}: {e}", path.display()))
         })?;
         use std::io::Write;
-        f.write_all(data)?;
+        if let Err(e) = f.write_all(data) {
+            drop(f);
+            let _ = std::fs::remove_file(&p);
+            return Err(Error::new(format!(
+                "extract: write failed for {}: {e}; partial file removed",
+                path.display()
+            )));
+        }
         Ok(())
     }
 
@@ -505,6 +547,7 @@ fn extract_preflight(
     allow_symlinks: bool,
     allow_absolute: bool,
     issues: &mut Vec<String>,
+    total_bytes: &mut u64,
 ) -> Result<()> {
     for e in fs.list(path)? {
         if !extract_safe_name(&e.name) {
@@ -574,27 +617,51 @@ fn extract_preflight(
                 allow_symlinks,
                 allow_absolute,
                 issues,
+                total_bytes,
             )?;
-        } else if let Some(md) = existing {
-            if md.is_dir() && !md.file_type().is_symlink() {
-                issues.push(format!(
-                    "{}: refusing to replace an existing directory with a file",
-                    target.display()
-                ));
-            } else if md.file_type().is_symlink() {
-                issues.push(format!(
-                    "{}: existing path is a symlink; symlinks are never followed",
-                    target.display()
-                ));
-            } else if !overwrite {
-                issues.push(format!(
-                    "{}: refusing to overwrite an existing file (pass overwrite=True)",
-                    target.display()
-                ));
+        } else {
+            *total_bytes = total_bytes
+                .checked_add(e.size)
+                .ok_or_else(|| Error::new("extract: tree size overflows u64"))?;
+            if let Some(md) = existing {
+                if md.is_dir() && !md.file_type().is_symlink() {
+                    issues.push(format!(
+                        "{}: refusing to replace an existing directory with a file",
+                        target.display()
+                    ));
+                } else if md.file_type().is_symlink() {
+                    issues.push(format!(
+                        "{}: existing path is a symlink; symlinks are never followed",
+                        target.display()
+                    ));
+                } else if !overwrite {
+                    issues.push(format!(
+                        "{}: refusing to overwrite an existing file (pass overwrite=True)",
+                        target.display()
+                    ));
+                }
             }
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn extract_free_bytes(dest: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut probe = dest;
+    loop {
+        if probe.exists() {
+            break;
+        }
+        probe = probe.parent()?;
+    }
+    let c = std::ffi::CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
 }
 
 fn extract_walk(
@@ -966,6 +1033,44 @@ impl FsKind {
         }
     }
 
+    /// Per-operation write support. `writable()` means "the volume is opened
+    /// read-write and supports create/overwrite"; this table is the
+    /// authoritative answer for scripts that need delete/symlink/chmod.
+    pub fn capabilities(&self) -> Vec<(&'static str, bool)> {
+        // Format-level support, independent of whether this particular Image
+        // was opened writable; `open_writable` reports that separately.
+        match self {
+            FsKind::Fat(_) => vec![
+                ("read", true), ("write", true), ("create", true), ("mkdir", true),
+                ("remove", true), ("symlink", false), ("chmod", false),
+                ("mtime", false), ("rename", false),
+            ],
+            FsKind::Ext(_) => vec![
+                ("read", true), ("write", true), ("create", true), ("mkdir", true),
+                ("remove", true), ("symlink", true), ("chmod", true),
+                ("mtime", true), ("rename", false),
+            ],
+            FsKind::Ntfs(_) => vec![
+                ("read", true), ("write", true), ("create", true), ("mkdir", true),
+                ("remove", false), ("symlink", false), ("chmod", false),
+                ("mtime", false), ("rename", false),
+            ],
+            FsKind::Erofs(_) => vec![
+                ("read", true), ("write", false), ("create", false), ("mkdir", false),
+                ("remove", false), ("symlink", false), ("chmod", false),
+                ("mtime", false), ("rename", false),
+            ],
+        }
+    }
+
+    pub fn supports(&self, op: &str) -> bool {
+        self.capabilities()
+            .into_iter()
+            .find(|(name, _)| *name == op)
+            .map(|(_, ok)| ok)
+            .unwrap_or(false)
+    }
+
     /// ext counts bytes, FAT/NTFS count UTF-16 code units; both cap at 255.
     fn check_name_len(&self, name: &str) -> Result<()> {
         let (len, unit) = match self {
@@ -1170,6 +1275,7 @@ impl FsKind {
         preserve: bool,
     ) -> Result<usize> {
         let mut issues = Vec::new();
+        let mut total_bytes = 0u64;
         extract_preflight(
             self,
             "/",
@@ -1179,6 +1285,7 @@ impl FsKind {
             allow_symlinks,
             allow_absolute_symlinks,
             &mut issues,
+            &mut total_bytes,
         )?;
         if !issues.is_empty() {
             let total = issues.len();
@@ -1197,6 +1304,17 @@ impl FsKind {
                 "Resolve the paths above, or pass overwrite=True / allow_symlinks=True                  as appropriate.",
             );
             return Err(Error::new(msg));
+        }
+        #[cfg(unix)]
+        if total_bytes > 0 {
+            if let Some(free) = extract_free_bytes(dest) {
+                if total_bytes > free {
+                    return Err(Error::new(format!(
+                        "extract: destination has {free} bytes free but the tree needs {total_bytes}; \
+                         nothing was written. Free space or choose another destination.",
+                    )));
+                }
+            }
         }
         let root = ExtractDir::open_root(dest)?;
         let mut n = 0usize;

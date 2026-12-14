@@ -82,6 +82,144 @@ pub fn read_vec(dev: &dyn BlockDevice, offset: u64, len: usize) -> Result<Vec<u8
     Ok(v)
 }
 
+/// Lazily creates `<path>.bak` on the first write.  Opening an image with
+/// `backup=True` must not copy anything by itself: a sparse 4 GiB disk would
+/// otherwise turn into a dense 4 GiB file before the user asks to modify it.
+/// The copy keeps holes with SEEK_DATA/SEEK_HOLE and is written to a unique
+/// temporary name, then renamed: an interrupted copy can never be mistaken
+/// for a complete `.bak`.
+pub struct BackupDevice {
+    inner: Arc<dyn BlockDevice>,
+    source: PathBuf,
+    state: Mutex<bool>,
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+
+fn copy_sparse(src: &Path, dst: &Path) -> Result<()> {
+    let mut srcf = File::open(src)?;
+    let size = srcf.metadata()?.len();
+    let mut dstf = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    dstf.set_len(size)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut off = 0u64;
+        while off < size {
+            let data = unsafe {
+                libc::lseek(srcf.as_raw_fd(), off as libc::off_t, libc::SEEK_DATA)
+            };
+            if data < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENXIO) {
+                    break;
+                }
+                // The filesystem does not implement SEEK_DATA. Fall back to a
+                // normal copy instead of failing the write.
+                drop(dstf);
+                let _ = std::fs::remove_file(dst);
+                std::fs::copy(src, dst)?;
+                return Ok(());
+            }
+            let hole = unsafe {
+                libc::lseek(srcf.as_raw_fd(), data, libc::SEEK_HOLE)
+            };
+            if hole < 0 {
+                drop(dstf);
+                let _ = std::fs::remove_file(dst);
+                std::fs::copy(src, dst)?;
+                return Ok(());
+            }
+            off = hole as u64;
+            let len = off - data as u64;
+            srcf.seek(SeekFrom::Start(data as u64))?;
+            dstf.seek(SeekFrom::Start(data as u64))?;
+            let mut left = len;
+            let mut buf = [0u8; 1 << 20];
+            while left > 0 {
+                let n = (left.min(buf.len() as u64)) as usize;
+                srcf.read_exact(&mut buf[..n])?;
+                dstf.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        drop(dstf);
+        std::fs::copy(src, dst)?;
+        return Ok(());
+    }
+    dstf.sync_all()?;
+    Ok(())
+}
+
+impl BackupDevice {
+    pub fn new(inner: Arc<dyn BlockDevice>, source: PathBuf) -> Self {
+        BackupDevice { inner, source, state: Mutex::new(false) }
+    }
+
+    fn ensure_backup(&self) -> Result<()> {
+        let mut done = self.state.lock().unwrap();
+        if *done {
+            return Ok(());
+        }
+        let bak = with_suffix(&self.source, ".bak");
+        if bak.exists() {
+            return Err(Error::new(format!(
+                "refusing to overwrite existing backup {}; move it away first",
+                bak.display()
+            )));
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = with_suffix(
+            &self.source,
+            &format!(".bak.tmp.{}.{}", std::process::id(), stamp),
+        );
+        if let Err(e) = copy_sparse(&self.source, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::new(format!(
+                "cannot create backup {}: {e}",
+                bak.display()
+            )));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &bak) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::new(format!(
+                "cannot install backup {}: {e}",
+                bak.display()
+            )));
+        }
+        *done = true;
+        Ok(())
+    }
+}
+
+impl BlockDevice for BackupDevice {
+    fn size(&self) -> u64 { self.inner.size() }
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        self.inner.read_at(buf, offset)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.ensure_backup()?;
+        self.inner.write_at(buf, offset)
+    }
+    fn writable(&self) -> bool { self.inner.writable() }
+    fn ensure_len(&self, len: u64) -> Result<()> {
+        self.ensure_backup()?;
+        self.inner.ensure_len(len)
+    }
+    fn describe(&self) -> Vec<(String, String)> { self.inner.describe() }
+    fn format_name(&self) -> &'static str { self.inner.format_name() }
+}
+
 /// A plain file (the "raw" driver and the bottom of every stack).
 pub struct FileDevice {
     file: Mutex<File>,

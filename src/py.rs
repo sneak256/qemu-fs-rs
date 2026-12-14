@@ -7,7 +7,7 @@ use crate::fs::{self, ext::OpenOptions as ExtOpenOptions, FsKind};
 fn qemu_fs_ext_opts(replay: bool, force: bool) -> ExtOpenOptions {
     ExtOpenOptions { replay_journal: replay, force }
 }
-use crate::io::{self, BlockDevice, SubDevice};
+use crate::io::{self, BackupDevice, BlockDevice, SubDevice};
 use crate::partition;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -288,9 +288,28 @@ impl Filesystem {
         self.fs.read_link(path).map_err(err)
     }
 
-    /// True when this filesystem can be modified in place.
+    /// True when the volume is opened read-write and supports create/overwrite.
+    /// It is not a promise that every mutation works: NTFS supports create and
+    /// mkdir but not remove. Use `.capabilities()` / `.supports(op)` before a
+    /// script depends on delete, symlink, chmod or mtime.
     fn writable(&self) -> bool {
         self.fs.writable()
+    }
+
+    /// Per-operation support map, e.g. `{"read": True, "create": True,
+    /// "remove": False, ...}`.
+    fn capabilities(&self, py: Python) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        for (name, ok) in self.fs.capabilities() {
+            d.set_item(name, ok)?;
+        }
+        d.set_item("open_writable", self.fs.writable())?;
+        Ok(d.unbind())
+    }
+
+    /// True when the named operation is supported by this filesystem.
+    fn supports(&self, op: &str) -> bool {
+        self.fs.supports(op)
     }
 
     /// Create (or overwrite) a regular file. `mode` is the POSIX permission
@@ -643,18 +662,18 @@ fn open(
                 .ok_or_else(|| PyRuntimeError::new_err("cannot detect image format"))?
         }
     };
-    let dev = format::open_ext_opts(path, Some(&fmt_name), writable, allow_backing).map_err(err)?;
-    if writable && backup {
-        let bak = format!("{path}.bak");
-        if std::path::Path::new(&bak).exists() {
-            return Err(PyRuntimeError::new_err(format!(
-                "refusing to overwrite existing backup {bak}; move it away first"
-            )));
-        }
-        std::fs::copy(path, &bak).map_err(|e| {
-            PyRuntimeError::new_err(format!("cannot create backup {bak}: {e}"))
-        })?;
+    if backup && !writable {
+        return Err(PyRuntimeError::new_err(
+            "backup=True requires writable=True; otherwise no backup would be created",
+        ));
     }
+    let dev: Arc<dyn BlockDevice> =
+        format::open_ext_opts(path, Some(&fmt_name), writable, allow_backing).map_err(err)?;
+    let dev: Arc<dyn BlockDevice> = if backup {
+        Arc::new(BackupDevice::new(dev, std::path::PathBuf::from(path)))
+    } else {
+        dev
+    };
     Ok(Image {
         dev,
         path: path.to_string(),

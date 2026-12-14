@@ -5,6 +5,7 @@ import subprocess
 #!/usr/bin/env python3
 """End-to-end tests for the qemu_fs Python module."""
 import gc
+import glob
 import hashlib
 import os
 import sys
@@ -399,6 +400,16 @@ def t_write_ntfs():
     try:
         fs = q.open(work, writable=True).filesystem()
         check("ntfs writable", fs.writable())
+        caps = fs.capabilities()
+        check("ntfs capability create", caps.get("create") is True, str(caps))
+        check("ntfs capability remove", caps.get("remove") is False, str(caps))
+        check("ntfs supports remove", fs.supports("remove") is False)
+        try:
+            fs.remove("/hello.txt")
+            check("ntfs remove reports capability", False, "remove succeeded")
+        except RuntimeError as exc:
+            check("ntfs remove reports capability",
+                  "capabilities" in str(exc) and "not supported" in str(exc), str(exc)[:100])
         fs.mkdir("/wdir")
         for i in range(10):
             fs.create(f"/wdir/f{i}.txt", f"ntfs file {i}\n".encode())
@@ -865,6 +876,86 @@ def t_extract_replace_host_symlink():
             with open(outside, "rb") as f:
                 check(f"host link target untouched (overwrite={overwrite})",
                       f.read() == b"do not follow")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_backup_lazy_sparse():
+    """backup=True must not copy at open, must keep holes, and must not
+    mistake a partial temp copy for a complete .bak."""
+    print("backup lazy sparse")
+    td = tempfile.mkdtemp(prefix="qfs_backup_", dir=tempfile.gettempdir())
+    path = os.path.join(td, "sparse.raw")
+    try:
+        with open(path, "wb") as f:
+            f.truncate(4 * 1024 * 1024 * 1024)
+            f.seek(0)
+            f.write(b"head")
+        try:
+            q.open(path, format="raw", backup=True)
+            check("backup requires writable", False, "no error")
+        except RuntimeError as exc:
+            check("backup requires writable", "requires writable=True" in str(exc), str(exc))
+        img = q.open(path, format="raw", writable=True, backup=True)
+        check("backup not created at open", not os.path.exists(path + ".bak"))
+        img.write(0, b"PATCH")
+        check("backup created on write", os.path.exists(path + ".bak"))
+        check("backup size matches sparse source", os.path.getsize(path + ".bak") == 4 * 1024 * 1024 * 1024)
+        blocks = os.stat(path + ".bak").st_blocks * 512
+        check("backup preserves holes", blocks < 64 * 1024 * 1024, str(blocks))
+        with open(path + ".bak", "rb") as f:
+            head = f.read(4)
+            check("backup content is pre-write", head == b"head", repr(head))
+        with open(path, "rb") as f:
+            check("original has new bytes", f.read(5) == b"PATCH")
+        check("no partial backup temp left", not glob.glob(path + ".bak.tmp.*"))
+        img2 = q.open(path, format="raw", writable=True, backup=True)
+        try:
+            img2.write(0, b"X")
+            check("existing backup refuses at write", False, "write succeeded")
+        except RuntimeError as exc:
+            check("existing backup refuses at write", "existing backup" in str(exc), str(exc))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_extract_write_error_cleanup():
+    """A failed file write must remove the partial file and name the path and
+    byte counts instead of leaving a short file that looks complete."""
+    print("extract write error cleanup")
+    if not (_which("mkfs.ext4") and _which("debugfs")):
+        print("  SKIP extract write error cleanup (no e2fsprogs)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_extract_full_", dir=tempfile.gettempdir())
+    work = os.path.join(td, "full.img")
+    try:
+        if not _mkfs_ext4(work, 16 * 1024 * 1024):
+            print("  SKIP extract write error cleanup (mkfs failed)")
+            return
+        payload = os.path.join(td, "payload")
+        with open(payload, "wb") as f:
+            f.write(b"x" * 70000)
+        _run(["debugfs", "-w", "-R", f"write {payload} /big.bin", work])
+        fs = q.open(work).filesystem()
+        out = os.path.join(td, "out")
+        os.makedirs(out)
+        import resource
+        old = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (40000, old[1]))
+        try:
+            try:
+                fs.extract(out)
+                check("extract reports file write failure", False, "extract succeeded")
+            except RuntimeError as exc:
+                msg = str(exc)
+                check("extract reports file write failure", "/big.bin" in msg, msg[:140])
+                check("extract reports written bytes",
+                      "after 40000 of 70000 bytes" in msg, msg[:140])
+                check("extract reports partial cleanup",
+                      "partial file removed" in msg, msg[:140])
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, old)
+        check("extract removed the partial file", not os.path.exists(os.path.join(out, "big.bin")))
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -2673,12 +2764,13 @@ def t_api_contract():
 
         bimg = os.path.join(td, "backup.img")
         shutil.copyfile(os.path.join(IMG, "ext4_inline.img"), bimg)
+        pre_hash = hashlib.sha256(open(bimg, "rb").read()).hexdigest()
         bi = q.open(bimg, writable=True, backup=True)
-        bhash = hashlib.sha256(open(bimg + ".bak", "rb").read()).hexdigest()
-        check("backup created", os.path.exists(bimg + ".bak"))
+        check("backup is deferred until first write", not os.path.exists(bimg + ".bak"))
         bi.filesystem().create("/under_backup.txt", b"data")
+        check("backup created on first write", os.path.exists(bimg + ".bak"))
         check("backup keeps pre-write bytes",
-              hashlib.sha256(open(bimg + ".bak", "rb").read()).hexdigest() == bhash)
+              hashlib.sha256(open(bimg + ".bak", "rb").read()).hexdigest() == pre_hash)
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -2742,6 +2834,8 @@ def main():
     t_extract_no_overwrite()
     t_extract_image_symlink()
     t_extract_replace_host_symlink()
+    t_extract_write_error_cleanup()
+    t_backup_lazy_sparse()
     t_write_ext4_fragmented()
     t_ntfs_compressed_read()
     t_ntfs_lznt1()
