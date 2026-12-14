@@ -10,7 +10,8 @@
 - 写 xattr 时补齐 superblock 的 `ext_attr`（compat `0x8`）与 `extra_isize`（ro `0x40`）：缺这两位时 e2fsprogs 会完全忽略 inode body 中的属性。`mkfs` 侧同步置位，早期镜像在首次写入时自动升级。
 - 修复 ext4 inline_data 转 extent 时 xattr 未按 4 字节对齐（`e2fsck` 报 `extended attribute is corrupt (allocation collision)` 并清空 inode xattr）；inline 转换遇到外置块内还有其它属性时改为明确拒绝，不再整块释放。
 - 新增用例：xattr 内联/外置块/收缩回内联、`debugfs ea_list` 与 `ea_get` 交叉核对、旧镜像特性位升级、`link()` 同 inode 与三类拒绝、FAT 拒绝，全部带 `e2fsck -fn`。
-- 全量 **584 passed / 0 failed**，PATH 含 `fsck.fat` 时 **596/0**。
+- `capabilities()` 新增 `xattr` / `link` 两项（ext4 为 True，FAT/NTFS/EROFS 为 False），`supports()` 与真实行为一致。
+- 全量 **586 passed / 0 failed**，PATH 含 `fsck.fat` 时 **598/0**。
 
 ## 1.1.0
 

@@ -1506,6 +1506,7 @@ def t_ext4_xattr_api():
         label = "system_u:object_r:etc_t:s0"
         fs = q.open(work, writable=True).filesystem()
         fs.write_text("/f.txt", "hi\n")
+        check("xattr capability advertised", fs.supports("xattr") and fs.supports("link"))
         check("xattr api starts empty", fs.listxattr("/f.txt") == [])
         fs.setxattr("/f.txt", "security.selinux", label.encode())
         check("xattr api set", fs.listxattr("/f.txt") == ["security.selinux"])
@@ -1620,6 +1621,7 @@ def t_ext4_link_api():
         q.mkfs(fat, "fat32", size=64 << 20, label="FATLINK")
         fs = q.open(fat, writable=True).filesystem()
         fs.write_text("/x.txt", "1")
+        check("fat capability honest", not fs.supports("xattr") and not fs.supports("link"))
         for op, fn, want in (("link", lambda: fs.link("/x.txt", "/y.txt"), "not supported"),
                              ("xattr", lambda: fs.setxattr("/x.txt", "user.a", b"1"), "no extended attributes")):
             try:

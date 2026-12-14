@@ -1152,16 +1152,18 @@ impl FsKind {
                 ("read", true), ("write", true), ("create", true), ("mkdir", true),
                 ("remove", true), ("symlink", false), ("chmod", false),
                 ("mtime", false), ("rename", false),
+                ("xattr", false), ("link", false),
             ],
             FsKind::Ext(_) => vec![
                 ("read", true), ("write", true), ("create", true), ("mkdir", true),
                 ("remove", true), ("symlink", true), ("chmod", true),
                 ("mtime", true), ("rename", false),
+                ("xattr", true), ("link", true),
             ],
             FsKind::Ntfs(_) => vec![
                 ("read", true), ("write", true), ("create", true), ("mkdir", true),
                 ("remove", false), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", false),
+                ("mtime", false), ("rename", false), ("xattr", false), ("link", false), ("xattr", false), ("link", false),
             ],
             FsKind::Erofs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
