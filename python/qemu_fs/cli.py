@@ -12,6 +12,12 @@ import qemu_fs
 
 
 def _version():
+    # Prefer the compiled extension version: a stale dist-info from an older
+    # install may still be on disk when the .so is replaced in place.
+    try:
+        return qemu_fs.version()
+    except Exception:
+        pass
     try:
         from importlib.metadata import version
 
