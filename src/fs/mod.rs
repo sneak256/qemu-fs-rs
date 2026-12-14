@@ -10,6 +10,7 @@ pub mod ntfs;
 use crate::io::*;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub enum FsKind {
@@ -296,6 +297,29 @@ impl ExtractDir {
         Ok(())
     }
 
+    fn cleanup_error(
+        &self,
+        name: &std::ffi::CStr,
+        path: &std::path::Path,
+        action: &str,
+        written: usize,
+        total: usize,
+        err: &dyn std::fmt::Display,
+        suffix: &str,
+    ) -> Error {
+        let rc = unsafe { libc::unlinkat(self.fd, name.as_ptr(), 0) };
+        let status = if rc == 0 {
+            "partial file removed".to_string()
+        } else {
+            let e = std::io::Error::last_os_error();
+            format!("partial file could not be removed: {e}")
+        };
+        Error::new(format!(
+            "extract: {action} failed for {} after {written} of {total} bytes: {err}; {status}{suffix}",
+            path.display()
+        ))
+    }
+
     fn create_file(
         &self,
         name: &str,
@@ -306,78 +330,148 @@ impl ExtractDir {
         mtime: Option<u64>,
     ) -> Result<()> {
         let c = extract_cstring(name)?;
-        let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        if overwrite {
-            flags |= libc::O_TRUNC;
-        } else {
-            flags |= libc::O_EXCL;
-        }
-        let fd = unsafe {
-            libc::openat(
-                self.fd,
-                c.as_ptr(),
-                flags,
-                (mode & 0o777) as libc::mode_t,
-            )
-        };
-        if fd < 0 {
-            let e = std::io::Error::last_os_error();
-            let msg = match e.raw_os_error() {
-                Some(libc::ELOOP) => format!(
-                    "extract: refusing symlink at {}; symlinks are never followed",
-                    path.display()
-                ),
-                Some(libc::EEXIST) => format!(
-                    "extract: refusing to overwrite existing path {} (a symlink is never followed; pass overwrite=True for regular files)",
-                    path.display()
-                ),
-                _ => format!("extract: cannot create {}: {e}", path.display()),
-            };
-            return Err(Error::new(msg));
-        }
-        let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         use std::io::Write;
+        if !overwrite {
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+                | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // The temporary creation mode is private; fchmod below sets the
+            // final mode before the caller can observe a complete file.
+            let fd = unsafe {
+                libc::openat(self.fd, c.as_ptr(), flags, 0o600 as libc::mode_t)
+            };
+            if fd < 0 {
+                let e = std::io::Error::last_os_error();
+                let msg = match e.raw_os_error() {
+                    Some(libc::ELOOP) => format!(
+                        "extract: refusing symlink at {}; symlinks are never followed",
+                        path.display()
+                    ),
+                    Some(libc::EEXIST) => format!(
+                        "extract: refusing to overwrite existing path {} (a symlink is never followed; pass overwrite=True for regular files)",
+                        path.display()
+                    ),
+                    _ => format!("extract: cannot create {}: {e}", path.display()),
+                };
+                return Err(Error::new(msg));
+            }
+            let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            let mut written = 0usize;
+            while written < data.len() {
+                match f.write(&data[written..]) {
+                    Ok(0) => {
+                        let e = std::io::Error::from(std::io::ErrorKind::WriteZero);
+                        drop(f);
+                        return Err(self.cleanup_error(
+                            c.as_c_str(), path, "write", written, data.len(), &e, "",
+                        ));
+                    }
+                    Ok(n) => written += n,
+                    Err(e) => {
+                        drop(f);
+                        return Err(self.cleanup_error(
+                            c.as_c_str(), path, "write", written, data.len(), &e, "",
+                        ));
+                    }
+                }
+            }
+            if let Err(e) = f.flush() {
+                drop(f);
+                return Err(self.cleanup_error(
+                    c.as_c_str(), path, "flush", written, data.len(), &e, "",
+                ));
+            }
+            if unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) } != 0 {
+                let e = std::io::Error::last_os_error();
+                drop(f);
+                return Err(self.cleanup_error(
+                    c.as_c_str(), path, "fchmod", written, data.len(), &e, "",
+                ));
+            }
+            if let Some(t) = mtime {
+                let times = [
+                    libc::timespec { tv_sec: t as libc::time_t, tv_nsec: 0 },
+                    libc::timespec { tv_sec: t as libc::time_t, tv_nsec: 0 },
+                ];
+                if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
+                    let e = std::io::Error::last_os_error();
+                    drop(f);
+                    return Err(self.cleanup_error(
+                        c.as_c_str(), path, "futimens", written, data.len(), &e, "",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
+        // overwrite=True: write a private temporary name in the same
+        // directory, then rename it over the target only after every byte and
+        // metadata write succeeded. A failed overwrite must leave the old
+        // target intact, not delete it.
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut tmp_c = None;
+        let mut fd = -1;
+        for _ in 0..8 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".qfs-tmp-{}-{}", std::process::id(), seq);
+            let tc = extract_cstring(&tmp_name)?;
+            fd = unsafe {
+                libc::openat(
+                    self.fd, tc.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+                        | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::mode_t,
+                )
+            };
+            if fd >= 0 {
+                tmp_c = Some(tc);
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EEXIST) {
+                return Err(Error::new(format!(
+                    "extract: cannot create temporary file for {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+        if fd < 0 {
+            return Err(Error::new(format!(
+                "extract: cannot create a unique temporary file for {}",
+                path.display()
+            )));
+        }
+        let tmp_c = tmp_c.unwrap();
+        let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         let mut written = 0usize;
+        let fail = |written: usize, e: &dyn std::fmt::Display, action: &str| {
+            let err = self.cleanup_error(
+                tmp_c.as_c_str(), path, action, written, data.len(), e,
+                "; original target left untouched",
+            );
+            Error::new(err.msg)
+        };
         while written < data.len() {
             match f.write(&data[written..]) {
                 Ok(0) => {
-                    let e = std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "write returned zero bytes",
-                    );
+                    let e = std::io::Error::from(std::io::ErrorKind::WriteZero);
                     drop(f);
-                    let _ = unsafe { libc::unlinkat(self.fd, c.as_ptr(), 0) };
-                    return Err(Error::new(format!(
-                        "extract: write failed for {} after {written} of {} bytes: {e}; partial file removed",
-                        path.display(),
-                        data.len()
-                    )));
+                    return Err(fail(written, &e, "write"));
                 }
                 Ok(n) => written += n,
                 Err(e) => {
                     drop(f);
-                    let _ = unsafe { libc::unlinkat(self.fd, c.as_ptr(), 0) };
-                    return Err(Error::new(format!(
-                        "extract: write failed for {} after {written} of {} bytes: {e}; partial file removed",
-                        path.display(),
-                        data.len()
-                    )));
+                    return Err(fail(written, &e, "write"));
                 }
             }
         }
         if let Err(e) = f.flush() {
             drop(f);
-            let _ = unsafe { libc::unlinkat(self.fd, c.as_ptr(), 0) };
-            return Err(Error::new(format!(
-                "extract: flush failed for {} after {written} of {} bytes: {e}; partial file removed",
-                path.display(),
-                data.len()
-            )));
+            return Err(fail(written, &e, "flush"));
         }
-        let rc = unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) };
-        if rc != 0 {
+        if unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) } != 0 {
             let e = std::io::Error::last_os_error();
-            return Err(Error::new(format!("extract: fchmod failed: {e}")));
+            drop(f);
+            return Err(fail(written, &e, "fchmod"));
         }
         if let Some(t) = mtime {
             let times = [
@@ -386,8 +480,22 @@ impl ExtractDir {
             ];
             if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
                 let e = std::io::Error::last_os_error();
-                return Err(Error::new(format!("extract: futimens failed: {e}")));
+                drop(f);
+                return Err(fail(written, &e, "futimens"));
             }
+        }
+        if let Err(e) = f.sync_all() {
+            drop(f);
+            return Err(fail(written, &e, "sync"));
+        }
+        drop(f);
+        if unsafe { libc::renameat(self.fd, tmp_c.as_ptr(), self.fd, c.as_ptr()) } != 0 {
+            let e = std::io::Error::last_os_error();
+            let _ = unsafe { libc::unlinkat(self.fd, tmp_c.as_ptr(), 0) };
+            return Err(Error::new(format!(
+                "extract: cannot replace {}: {e}; original target left untouched",
+                path.display()
+            )));
         }
         Ok(())
     }

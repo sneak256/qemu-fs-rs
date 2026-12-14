@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.10.5
+
+修复 0.10.4 复核发现的备份权限回归、覆盖写失败误删原目标，并补齐对应自动测试。
+
+### 备份权限与安装
+
+- `.bak.tmp` 创建时先按 `0600`，复制完成后 `fchmod` 成源文件权限；`SEEK_DATA/SEEK_HOLE` 为主路径和 `std::fs::copy` fallback 都保留权限。源镜像 `0600` 的 `.bak` 不再变成 `0644`。
+- `.bak` 安装从 `rename` 改为 `renameat2(RENAME_NOREPLACE)`（同目录、原子 no-replace；内核不支持时退回 `hard_link`）；复制期间外部创建 `.bak` 不会再被覆盖，而是报 existing backup。
+- 新增源 `0600` 权限、qcow2 backup、ext/EROFS capability 自动用例。
+
+### extract 覆盖写失败
+
+- `overwrite=True` 改为同目录临时文件写入：`fchmod/futimens/sync_all` 全部成功后才 `renameat` 覆盖目标。写失败、权限失败或 `EFBIG/ENOSPC` 时临时文件删除，原目标内容和路径保持不变；不再先 `O_TRUNC` 再 `unlink` 把旧文件删掉。
+- 新建文件失败仍只删除这个新建的半截文件；错误中的清理状态按 `unlinkat` 实际返回值写 `partial file removed` 或 `partial file could not be removed`，不再固定宣称已删除。
+- 新增 `overwrite=True` + `RLIMIT_FSIZE` 保留旧目标、无临时残留的用例。
+
+### 测试
+
+- 新增 `/dev/shm` 小空间预检用例：镜像内逻辑大文件超过可用空间时，`extract` 在创建 `dest` 前失败。
+- 全量 **450 passed / 0 failed**。
+
 ## 0.10.4
 
 修复备份、空间失败和能力查询三个“用户被悄悄误导”的问题。

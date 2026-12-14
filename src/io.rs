@@ -86,8 +86,8 @@ pub fn read_vec(dev: &dyn BlockDevice, offset: u64, len: usize) -> Result<Vec<u8
 /// `backup=True` must not copy anything by itself: a sparse 4 GiB disk would
 /// otherwise turn into a dense 4 GiB file before the user asks to modify it.
 /// The copy keeps holes with SEEK_DATA/SEEK_HOLE and is written to a unique
-/// temporary name, then renamed: an interrupted copy can never be mistaken
-/// for a complete `.bak`.
+/// temporary name; it is installed with RENAME_NOREPLACE (hard_link fallback)
+/// so an interrupted copy can never be mistaken for a complete `.bak`.
 pub struct BackupDevice {
     inner: Arc<dyn BlockDevice>,
     source: PathBuf,
@@ -102,8 +102,18 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn copy_sparse(src: &Path, dst: &Path) -> Result<()> {
     let mut srcf = File::open(src)?;
-    let size = srcf.metadata()?.len();
-    let mut dstf = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let src_md = srcf.metadata()?;
+    let size = src_md.len();
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Private while the copy is in progress; fchmod below applies the
+        // source mode (e.g. 0600) before the completed backup is installed.
+        opts.mode(0o600);
+    }
+    let mut dstf = opts.open(dst)?;
     dstf.set_len(size)?;
     #[cfg(unix)]
     {
@@ -123,6 +133,7 @@ fn copy_sparse(src: &Path, dst: &Path) -> Result<()> {
                 drop(dstf);
                 let _ = std::fs::remove_file(dst);
                 std::fs::copy(src, dst)?;
+                std::fs::set_permissions(dst, src_md.permissions())?;
                 return Ok(());
             }
             let hole = unsafe {
@@ -132,6 +143,7 @@ fn copy_sparse(src: &Path, dst: &Path) -> Result<()> {
                 drop(dstf);
                 let _ = std::fs::remove_file(dst);
                 std::fs::copy(src, dst)?;
+                std::fs::set_permissions(dst, src_md.permissions())?;
                 return Ok(());
             }
             off = hole as u64;
@@ -154,7 +166,55 @@ fn copy_sparse(src: &Path, dst: &Path) -> Result<()> {
         std::fs::copy(src, dst)?;
         return Ok(());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::fchmod(dstf.as_raw_fd(), src_md.permissions().mode() as libc::mode_t) } != 0 {
+            return Err(Error::from(std::io::Error::last_os_error()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        dstf.set_permissions(src_md.permissions())?;
+    }
     dstf.sync_all()?;
+    Ok(())
+}
+
+fn install_backup(tmp: &Path, bak: &Path) -> std::io::Result<()> {
+    #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let ct = std::ffi::CString::new(tmp.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in temp path"))?;
+        let cb = std::ffi::CString::new(bak.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in backup path"))?;
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                ct.as_ptr(),
+                libc::AT_FDCWD,
+                cb.as_ptr(),
+                libc::RENAME_NOREPLACE as libc::c_uint,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        let fallback = matches!(
+            e.raw_os_error(),
+            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP)
+        );
+        if !fallback {
+            return Err(e);
+        }
+    }
+    // Filesystems/filesystems without renameat2: hard_link is also an
+    // atomic no-replace install when both names are on the same filesystem.
+    std::fs::hard_link(tmp, bak)?;
+    let _ = std::fs::remove_file(tmp);
     Ok(())
 }
 
@@ -190,12 +250,25 @@ impl BackupDevice {
                 bak.display()
             )));
         }
-        if let Err(e) = std::fs::rename(&tmp, &bak) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Error::new(format!(
-                "cannot install backup {}: {e}",
-                bak.display()
-            )));
+        // renameat2(RENAME_NOREPLACE) is an atomic install that fails with
+        // EEXIST if another process created .bak during the copy. On kernels
+        // without it, hard_link provides the same no-replace property.
+        match install_backup(&tmp, &bak) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::new(format!(
+                    "refusing to overwrite existing backup {}; move it away first",
+                    bak.display()
+                )));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::new(format!(
+                    "cannot install backup {}: {e}",
+                    bak.display()
+                )));
+            }
         }
         *done = true;
         Ok(())

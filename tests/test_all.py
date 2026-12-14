@@ -891,6 +891,7 @@ def t_backup_lazy_sparse():
             f.truncate(4 * 1024 * 1024 * 1024)
             f.seek(0)
             f.write(b"head")
+        os.chmod(path, 0o600)
         try:
             q.open(path, format="raw", backup=True)
             check("backup requires writable", False, "no error")
@@ -903,6 +904,8 @@ def t_backup_lazy_sparse():
         check("backup size matches sparse source", os.path.getsize(path + ".bak") == 4 * 1024 * 1024 * 1024)
         blocks = os.stat(path + ".bak").st_blocks * 512
         check("backup preserves holes", blocks < 64 * 1024 * 1024, str(blocks))
+        bak_mode = os.stat(path + ".bak").st_mode & 0o777
+        check("backup preserves permission mode", bak_mode == 0o600, oct(bak_mode))
         with open(path + ".bak", "rb") as f:
             head = f.read(4)
             check("backup content is pre-write", head == b"head", repr(head))
@@ -937,26 +940,91 @@ def t_extract_write_error_cleanup():
             f.write(b"x" * 70000)
         _run(["debugfs", "-w", "-R", f"write {payload} /big.bin", work])
         fs = q.open(work).filesystem()
-        out = os.path.join(td, "out")
-        os.makedirs(out)
         import resource
         old = resource.getrlimit(resource.RLIMIT_FSIZE)
-        resource.setrlimit(resource.RLIMIT_FSIZE, (40000, old[1]))
-        try:
+        for overwrite in (False, True):
+            out = os.path.join(td, f"out-{overwrite}")
+            os.makedirs(out)
+            if overwrite:
+                with open(os.path.join(out, "big.bin"), "wb") as f:
+                    f.write(b"OLD")
+            resource.setrlimit(resource.RLIMIT_FSIZE, (40000, old[1]))
             try:
-                fs.extract(out)
-                check("extract reports file write failure", False, "extract succeeded")
-            except RuntimeError as exc:
-                msg = str(exc)
-                check("extract reports file write failure", "/big.bin" in msg, msg[:140])
-                check("extract reports written bytes",
-                      "after 40000 of 70000 bytes" in msg, msg[:140])
-                check("extract reports partial cleanup",
-                      "partial file removed" in msg, msg[:140])
-        finally:
-            resource.setrlimit(resource.RLIMIT_FSIZE, old)
-        check("extract removed the partial file", not os.path.exists(os.path.join(out, "big.bin")))
+                try:
+                    fs.extract(out, overwrite=overwrite)
+                    check(f"extract reports file write failure (overwrite={overwrite})",
+                          False, "extract succeeded")
+                except RuntimeError as exc:
+                    msg = str(exc)
+                    check(f"extract reports file write failure (overwrite={overwrite})",
+                          "/big.bin" in msg, msg[:160])
+                    check(f"extract reports written bytes (overwrite={overwrite})",
+                          "after 40000 of 70000 bytes" in msg, msg[:160])
+                    if overwrite:
+                        check(f"extract reports original untouched (overwrite={overwrite})",
+                              "original target left untouched" in msg, msg[:160])
+                    else:
+                        check(f"extract reports partial cleanup (overwrite={overwrite})",
+                              "partial file removed" in msg, msg[:160])
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, old)
+            target = os.path.join(out, "big.bin")
+            if overwrite:
+                check("extract kept old target on failed overwrite",
+                      os.path.exists(target) and open(target, "rb").read() == b"OLD")
+            else:
+                check("extract removed the partial new file", not os.path.exists(target))
+            check(f"extract left no overwrite temp (overwrite={overwrite})",
+                  not glob.glob(os.path.join(out, ".qfs-tmp-*")))
     finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_extract_space_preflight():
+    """statvfs preflight must refuse a tree larger than destination free space
+    before creating the destination."""
+    print("extract space preflight")
+    if not (_which("mkfs.ext4") and _which("debugfs")):
+        print("  SKIP extract space preflight (no e2fsprogs)")
+        return
+    shm = "/dev/shm"
+    if not os.path.isdir(shm):
+        print("  SKIP extract space preflight (no /dev/shm)")
+        return
+    free = shutil.disk_usage(shm).free
+    if free < 16 * 1024 * 1024:
+        print("  SKIP extract space preflight (shm too small)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_extract_space_", dir=tempfile.gettempdir())
+    work = os.path.join(td, "space.img")
+    dest = os.path.join(shm, f"qfs-space-{os.getpid()}")
+    try:
+        if not _mkfs_ext4(work, 16 * 1024 * 1024):
+            print("  SKIP extract space preflight (mkfs failed)")
+            return
+        payload = os.path.join(td, "one")
+        with open(payload, "wb") as f:
+            f.write(b"x")
+        _run(["debugfs", "-w", "-R", f"write {payload} /big", work])
+        needed = free + 8 * 1024 * 1024
+        _run(["debugfs", "-w", "-R", f"set_inode_field /big size {needed}", work])
+        fs = q.open(work).filesystem()
+        check("space test image logical size", fs.stat("/big").size == needed,
+              str(fs.stat("/big").size))
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        try:
+            fs.extract(dest)
+            check("extract space preflight refuses", False, "extract succeeded")
+        except RuntimeError as exc:
+            msg = str(exc)
+            check("extract space preflight refuses",
+                  "bytes free but the tree needs" in msg and "nothing was written" in msg,
+                  msg[:180])
+        check("extract space preflight leaves dest absent", not os.path.exists(dest))
+    finally:
+        if os.path.exists(dest):
+            shutil.rmtree(dest, ignore_errors=True)
         shutil.rmtree(td, ignore_errors=True)
 
 
@@ -1728,6 +1796,9 @@ def t_erofs():
     many = fs.list("/many")
     check("erofs multi-block dir", len(many) == 400 and sorted(e.name for e in many)[0] == "f000", len(many))
     check("erofs read-only", fs.writable() is False)
+    ecaps = fs.capabilities()
+    check("erofs capability write", ecaps.get("write") is False and
+          ecaps.get("create") is False and ecaps.get("open_writable") is False, str(ecaps))
     try:
         fs.create("/nope", b"x")
         check("erofs create refused", False, "create succeeded")
@@ -2604,6 +2675,11 @@ def t_api_contract():
         shutil.copyfile(os.path.join(IMG, "ext4_inline.img"), img_path)
         img = q.open(img_path, writable=True)
         fs = img.filesystem()
+        ecaps = fs.capabilities()
+        check("ext4 capabilities create/remove",
+              ecaps.get("create") is True and ecaps.get("remove") is True and
+              ecaps.get("open_writable") is True, str(ecaps))
+        check("ext4 supports remove", fs.supports("remove") is True)
         n = fs.import_tree(src)
         check("import_tree count", n == 5, str(n))
         st = fs.stat("/x.sh")
@@ -2771,6 +2847,16 @@ def t_api_contract():
         check("backup created on first write", os.path.exists(bimg + ".bak"))
         check("backup keeps pre-write bytes",
               hashlib.sha256(open(bimg + ".bak", "rb").read()).hexdigest() == pre_hash)
+
+        qbimg = os.path.join(td, "backup_qcow2.img")
+        shutil.copyfile(os.path.join(IMG, "qcow2_ext4.img"), qbimg)
+        qpre = hashlib.sha256(open(qbimg, "rb").read()).hexdigest()
+        qi = q.open(qbimg, writable=True, backup=True)
+        check("qcow2 backup deferred", not os.path.exists(qbimg + ".bak"))
+        qi.filesystem().create("/qcow2_backup.txt", b"data")
+        check("qcow2 backup created", os.path.exists(qbimg + ".bak"))
+        check("qcow2 backup keeps pre-write bytes",
+              hashlib.sha256(open(qbimg + ".bak", "rb").read()).hexdigest() == qpre)
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -2835,6 +2921,7 @@ def main():
     t_extract_image_symlink()
     t_extract_replace_host_symlink()
     t_extract_write_error_cleanup()
+    t_extract_space_preflight()
     t_backup_lazy_sparse()
     t_write_ext4_fragmented()
     t_ntfs_compressed_read()
