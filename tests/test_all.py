@@ -857,14 +857,18 @@ def t_extract_replace_host_symlink():
             out = os.path.join(td, f"out-{overwrite}")
             os.makedirs(out)
             os.symlink(outside, os.path.join(out, "slink"))
+            refused = False
             try:
                 fs.extract(out, overwrite=overwrite, allow_symlinks=True,
                            allow_absolute_symlinks=True)
             except RuntimeError as exc:
                 if overwrite:
                     raise
+                refused = True
                 check("host symlink refused without overwrite",
                       "preflight" in str(exc) and "existing path" in str(exc), str(exc)[:120])
+            if not overwrite:
+                check("overwrite=False must reject host symlink", refused)
                 check("host symlink intact without overwrite",
                       os.readlink(os.path.join(out, "slink")) == outside)
             if overwrite:

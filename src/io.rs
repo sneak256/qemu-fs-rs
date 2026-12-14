@@ -100,6 +100,27 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+#[cfg(unix)]
+fn precreate_private(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    Ok(opts.open(path)?)
+}
+
+#[cfg(unix)]
+fn copy_sparse_fallback(src: &Path, dst: &Path, src_md: &std::fs::Metadata) -> Result<()> {
+    let _ = std::fs::remove_file(dst);
+    // Pre-create private so there is never a window where the fallback copy
+    // is group/world-readable. std::fs::copy preserves the source mode when it
+    // finishes; set_permissions is a belt-and-braces for implementations that
+    // do not.
+    drop(precreate_private(dst)?);
+    std::fs::copy(src, dst)?;
+    std::fs::set_permissions(dst, src_md.permissions())?;
+    Ok(())
+}
+
 fn copy_sparse(src: &Path, dst: &Path) -> Result<()> {
     let mut srcf = File::open(src)?;
     let src_md = srcf.metadata()?;
@@ -131,20 +152,14 @@ fn copy_sparse(src: &Path, dst: &Path) -> Result<()> {
                 // The filesystem does not implement SEEK_DATA. Fall back to a
                 // normal copy instead of failing the write.
                 drop(dstf);
-                let _ = std::fs::remove_file(dst);
-                std::fs::copy(src, dst)?;
-                std::fs::set_permissions(dst, src_md.permissions())?;
-                return Ok(());
+                return copy_sparse_fallback(src, dst, &src_md);
             }
             let hole = unsafe {
                 libc::lseek(srcf.as_raw_fd(), data, libc::SEEK_HOLE)
             };
             if hole < 0 {
                 drop(dstf);
-                let _ = std::fs::remove_file(dst);
-                std::fs::copy(src, dst)?;
-                std::fs::set_permissions(dst, src_md.permissions())?;
-                return Ok(());
+                return copy_sparse_fallback(src, dst, &src_md);
             }
             off = hole as u64;
             let len = off - data as u64;
@@ -744,4 +759,31 @@ impl BlockDevice for CachedDevice {
 /// Write helper that also works on read-only devices (returns the error).
 pub fn write_all(dev: &dyn BlockDevice, offset: u64, data: &[u8]) -> Result<()> {
     dev.write_at(data, offset)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn fallback_precreates_private_file_and_keeps_source_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "qfs_fallback_{}_{}", std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::write(&src, b"fallback").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let src_md = std::fs::metadata(&src).unwrap();
+
+        let f = precreate_private(&dst).unwrap();
+        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
+        drop(f);
+        copy_sparse_fallback(&src, &dst, &src_md).unwrap();
+        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -491,11 +491,10 @@ impl ExtractDir {
         drop(f);
         if unsafe { libc::renameat(self.fd, tmp_c.as_ptr(), self.fd, c.as_ptr()) } != 0 {
             let e = std::io::Error::last_os_error();
-            let _ = unsafe { libc::unlinkat(self.fd, tmp_c.as_ptr(), 0) };
-            return Err(Error::new(format!(
-                "extract: cannot replace {}: {e}; original target left untouched",
-                path.display()
-            )));
+            return Err(self.cleanup_error(
+                tmp_c.as_c_str(), path, "rename", written, data.len(), &e,
+                "; original target left untouched",
+            ));
         }
         Ok(())
     }

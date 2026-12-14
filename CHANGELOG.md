@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.6
+
+只收口 0.10.5 复核的 P3 小尾巴，不扩大范围。
+
+- `create_file` 的 `renameat` 失败路径改用 `cleanup_error`：错误包含路径、已写字节/总字节，并按 `unlinkat` 实际结果写 `partial file removed` 或 `partial file could not be removed`；不再忽略临时文件删除失败。
+- `std::fs::copy` fallback 改为先以 `0600` 预创建临时文件再复制，复制期间不会出现默认 `0644` 的权限窗口；完成后仍 `set_permissions` 为源文件权限。
+- 旧测试 `t_extract_replace_host_symlink` 的 `overwrite=False` 分支改为显式要求拒绝；如果未来成功而不碰目标，会失败而不是静默少一条 PASS。
+- README 补充 `extract` 的 `.qfs-tmp-*` SIGKILL 硬杀残留说明，测试覆盖段落更新为 0.10.6 的 qcow2 backup、空间预检、覆盖失败和 capability 用例。
+- 新增 `copy_sparse_fallback` 的 Rust 单元测试：预创建文件必须是 `0600`，复制完成后仍是源文件 `0600`；`t_extract_replace_host_symlink` 增加一条显式拒绝断言。全量 **451 passed / 0 failed**。
+
 ## 0.10.5
 
 修复 0.10.4 复核发现的备份权限回归、覆盖写失败误删原目标，并补齐对应自动测试。
