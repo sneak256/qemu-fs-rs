@@ -9,9 +9,12 @@
 - 外置 xattr 块按 e2fsprogs 规则写 `e_hash`（名字 rotate-left 5、值按 32 位小端 rotate-left 16）与块头 `magic/refcount/blocks`，`h_hash` 保持 0（不共享）；值偏移按块起始计算、内联按首条目计算，两条路径分别验证。
 - 写 xattr 时补齐 superblock 的 `ext_attr`（compat `0x8`）与 `extra_isize`（ro `0x40`）：缺这两位时 e2fsprogs 会完全忽略 inode body 中的属性。`mkfs` 侧同步置位，早期镜像在首次写入时自动升级。
 - 修复 ext4 inline_data 转 extent 时 xattr 未按 4 字节对齐（`e2fsck` 报 `extended attribute is corrupt (allocation collision)` 并清空 inode xattr）；inline 转换遇到外置块内还有其它属性时改为明确拒绝，不再整块释放。
-- 新增用例：xattr 内联/外置块/收缩回内联、`debugfs ea_list` 与 `ea_get` 交叉核对、旧镜像特性位升级、`link()` 同 inode 与三类拒绝、FAT 拒绝，全部带 `e2fsck -fn`。
+- 新增用例：xattr 内联/外置块/收缩回内联、`debugfs ea_list` 与 `ea_get` 交叉核对、旧镜像特性位升级、备份 superblock 同步、外置块生命周期（覆盖写/截断/收缩/双名删一条/删最后一条的 `Blockcount` 与 `e2fsck`）、`link()` 同 inode 与三类拒绝、FAT 拒绝，全部带 `e2fsck -fn`。
+- 修复：内容覆盖写/截断重算 `i_blocks` 时没算 `i_file_acl`，带外置 xattr 块的文件写一次内容就少 8 个扇区，`e2fsck` 报 `i_blocks is 8, should be 16`；改为 `recompute_i_blocks()`（数据块 + extent 索引块 + 外置块）在内容写、截断、属性存储/收缩处统一重算，`drop_inline_xattr` 释放块后也重算。
+- 修复：删除带外置 xattr 块的文件时没释放该块，`e2fsck` 报 `Block bitmap differences` 并持续累积泄漏；最后一条链接消失时按 refcount 递减/释放，共享中的块仍保留。
+- `ensure_xattr_features` 现在同时刷新已存在的备份 superblock（按块组起点探测同 UUID 的 `0xEF53` 副本），避免用备份 sb 恢复时看不到 `ext_attr`；备份 GDT 计数仍是格式化快照，`e2fsck -b` 报计数差属预期。
 - `capabilities()` 新增 `xattr` / `link` 两项（ext4 为 True，FAT/NTFS/EROFS 为 False），`supports()` 与真实行为一致。
-- 全量 **586 passed / 0 failed**，PATH 含 `fsck.fat` 时 **598/0**。
+- 全量 **599 passed / 0 failed**，PATH 含 `fsck.fat` 时 **611/0**。
 
 ## 1.1.0
 

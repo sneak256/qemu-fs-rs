@@ -1637,6 +1637,123 @@ def t_ext4_link_api():
                 os.remove(f)
 
 
+def _ext_blockcount(path, name):
+    _, out = _run(["debugfs", "-R", "stat %s" % name, path])
+    for line in out.splitlines():
+        if "Blockcount:" in line:
+            return int(line.split("Blockcount:")[1].split()[0])
+    return -1
+
+
+def t_ext4_xattr_lifecycle():
+    """An external xattr block must survive content writes, truncation, shrink
+    and deletion without drifting i_blocks or leaking blocks."""
+    print("ext4 xattr block lifecycle")
+    work = os.path.join(IMG, "_xattr_life.img")
+    try:
+        if not _which("debugfs") or not _which("e2fsck"):
+            print("  SKIP ext4 xattr lifecycle (no debugfs/e2fsck)")
+            return
+        q.mkfs(work, "ext4", size=32 << 20, label="LIFE")
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/f.txt", "hello\n")
+        fs.setxattr("/f.txt", "user.big", b"Z" * 300)
+        fs = None
+        gc.collect()
+        check("xattr life block allocated", _ext_blockcount(work, "/f.txt") == 16,
+              str(_ext_blockcount(work, "/f.txt")))
+
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/f.txt", "second\n")
+        fs = None
+        gc.collect()
+        check("xattr life overwrite keeps sectors", _ext_blockcount(work, "/f.txt") == 16,
+              str(_ext_blockcount(work, "/f.txt")))
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr life overwrite fsck clean", rc == 0, out[-200:])
+
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/f.txt", "")
+        fs = None
+        gc.collect()
+        check("xattr life truncate keeps acl sectors", _ext_blockcount(work, "/f.txt") == 8,
+              str(_ext_blockcount(work, "/f.txt")))
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr life truncate fsck clean", rc == 0, out[-200:])
+
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/f.txt", "x" * 5000)
+        fs.write_text("/f.txt", "y" * 5000)
+        fs.removexattr("/f.txt", "user.big")
+        fs = None
+        gc.collect()
+        _, out = _run(["debugfs", "-R", "stat /f.txt", work])
+        check("xattr life shrink drops block", "File ACL: 0" in out, out[-160:])
+        check("xattr life shrink keeps data sectors", _ext_blockcount(work, "/f.txt") == 16,
+              str(_ext_blockcount(work, "/f.txt")))
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr life shrink fsck clean", rc == 0, out[-200:])
+
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/h.txt", "h" * 5000)
+        fs.setxattr("/h.txt", "user.big", b"Z" * 300)
+        fs.link("/h.txt", "/h2.txt")
+        fs.remove("/h.txt")
+        fs = None
+        gc.collect()
+        # 5000 bytes = 2 data blocks (16 sectors) + the xattr block (8)
+        check("xattr life shared link keeps block", _ext_blockcount(work, "/h2.txt") == 24,
+              str(_ext_blockcount(work, "/h2.txt")))
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr life shared link fsck clean", rc == 0, out[-200:])
+        fs = q.open(work, writable=True).filesystem()
+        fs.remove("/h2.txt")
+        fs = None
+        gc.collect()
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr life delete frees block", rc == 0 and "bitmap differences" not in out, out[-200:])
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
+def t_ext4_xattr_backup_sb():
+    """Feature bits added on demand must also reach the backup superblocks."""
+    print("ext4 xattr backup superblock")
+    work = os.path.join(IMG, "_xattr_baksb.img")
+    try:
+        if not _which("debugfs") or not _which("e2fsck"):
+            print("  SKIP ext4 xattr backup sb (no debugfs/e2fsck)")
+            return
+        q.mkfs(work, "ext4", size=256 << 20, label="BAKSB")
+        blob = bytearray(open(work, "rb").read())
+        bpg = struct.unpack_from("<I", blob, 1024 + 0x20)[0]
+        first = struct.unpack_from("<I", blob, 1024 + 0x14)[0]
+        for off in (1024, (first + bpg) * 4096):
+            struct.pack_into("<I", blob, off + 0x5C, 0)
+            struct.pack_into("<I", blob, off + 0x64, 0x2)
+        open(work, "wb").write(bytes(blob))
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/a.txt", "1")
+        fs.setxattr("/a.txt", "user.x", b"v")
+        fs = None
+        gc.collect()
+        blob = open(work, "rb").read()
+        bpg = struct.unpack_from("<I", blob, 1024 + 0x20)[0]
+        first = struct.unpack_from("<I", blob, 1024 + 0x14)[0]
+        ok = True
+        for off in (1024, (first + bpg) * 4096):
+            compat = struct.unpack_from("<I", blob, off + 0x5C)[0]
+            ro = struct.unpack_from("<I", blob, off + 0x64)[0]
+            ok = ok and (compat & 0x8) and (ro & 0x40)
+        check("xattr backup sb upgraded", ok, str(compat) + "/" + str(ro))
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr backup sb fsck clean", rc == 0, out[-200:])
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
+
 def t_qcow2_zero_cluster():
     """A zero cluster must read as zeros, never fall through to the backing file."""
     print("qcow2 zero cluster")
@@ -3444,6 +3561,8 @@ def main():
     t_ext4_xattr()
     t_ext4_xattr_api()
     t_ext4_link_api()
+    t_ext4_xattr_lifecycle()
+    t_ext4_xattr_backup_sb()
     t_qcow2_zero_cluster()
     t_fat12_subdir()
     t_fat_overwrite()

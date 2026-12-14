@@ -828,6 +828,24 @@ impl Ext {
         Ok(out)
     }
 
+    /// `i_blocks` is not an incremental counter: it is the total of data
+    /// blocks, extent-tree index blocks and the external xattr block. Paths
+    /// that rewrite it must recompute instead of adding/subtracting, or an
+    /// inode with `i_file_acl != 0` drifts away from what e2fsck expects.
+    fn recompute_i_blocks(&self, inode: &mut [u8]) -> Result<()> {
+        let sectors = self.block_size as u64 / 512;
+        let mut total = 0u64;
+        if rd_le32(inode, 32) & 0x1000_0000 == 0 {
+            total += self.inode_blocks(inode)?.len() as u64 * sectors;
+            total += self.extent_meta_blocks(inode)?.len() as u64 * sectors;
+        }
+        if rd_le32(inode, 104) != 0 {
+            total += sectors;
+        }
+        inode[28..32].copy_from_slice(&(total as u32).to_le_bytes());
+        Ok(())
+    }
+
     fn set_extents(&self, ino: u32, inode: &mut [u8], runs: &[(u64, u64)], size: u64, blocks512: u64) -> Result<()> {
         let bs = self.block_size as usize;
         let per = (bs - 12) / 12;
@@ -923,7 +941,8 @@ impl Ext {
         inode[32..36].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
         inode[4..8].copy_from_slice(&(size as u32).to_le_bytes());
         inode[108..112].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
-        let total = blocks512 + meta * (bs as u64 / 512);
+        let acl_sectors = if rd_le32(inode, 104) != 0 { bs as u64 / 512 } else { 0 };
+        let total = blocks512 + meta * (bs as u64 / 512) + acl_sectors;
         inode[28..32].copy_from_slice(&(total as u32).to_le_bytes());
         Ok(())
     }
@@ -1013,6 +1032,7 @@ impl Ext {
                 self.drop_inline_xattr(inode)?;
                 let flags = (rd_le32(inode, 32) & !0x1000_0000) | EXT4_EXTENTS_FL;
                 inode[32..36].copy_from_slice(&flags.to_le_bytes());
+                self.recompute_i_blocks(inode)?;
             }
             Ok(())
         })();
@@ -1644,6 +1664,10 @@ impl Ext {
             if !meta.is_empty() {
                 self.free_blocks(&meta)?;
             }
+            let acl = rd_le32(&raw, 104) as u64;
+            if acl != 0 {
+                self.release_xattr_block(acl)?;
+            }
             // clear the inode body before releasing it, otherwise stale extent
             // pointers keep the freed blocks "in use" for fsck
             self.free_inode(ino)?;
@@ -1867,7 +1891,50 @@ impl Ext {
         }
         wr32(&mut sb, 0x5c, compat | 0x8);
         wr32(&mut sb, 0x64, ro | 0x40);
-        self.save_sb(&mut sb)
+        self.save_sb(&mut sb)?;
+        self.sync_backup_superblocks(&sb)
+    }
+
+    fn rd32_from_sb(&self, off: usize) -> u32 {
+        let sb = self.read_sb().unwrap_or_default();
+        if sb.len() < off + 4 {
+            return 0;
+        }
+        rd_le32(&sb, off)
+    }
+
+    /// `save_sb` only touches the primary copy; a backup superblock that a
+    /// recovery tool may later pick up would still advertise the old feature
+    /// set. Rewrite every location that already holds a copy of this sb.
+    fn sync_backup_superblocks(&self, sb: &[u8]) -> Result<()> {
+        let bs = self.block_size as u64;
+        let bpg = self.blocks_per_group as u64;
+        let first = self.first_data_block as u64;
+        let mut blocks = self.blocks_count;
+        if blocks == 0 {
+            blocks = self.rd32_from_sb(0x04) as u64;
+        }
+        if bpg == 0 || blocks == 0 {
+            return Ok(());
+        }
+        let groups = ((blocks - first + bpg - 1) / bpg).min(4096);
+        let uuid = &sb[104..120];
+        for g in 1..groups {
+            let start = first + g * bpg;
+            if start >= blocks {
+                break;
+            }
+            let mut blk = match self.read_block(start) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if blk.len() < 1024 || rd_le16(&blk, 56) != 0xEF53 || &blk[104..120] != uuid {
+                continue;
+            }
+            blk[..1024].copy_from_slice(&sb[..1024]);
+            self.write_block(start, &blk)?;
+        }
+        Ok(())
     }
 
     fn store_xattrs(&self, ino: u32, inode: &mut [u8], entries: Vec<(u8, String, Vec<u8>)>) -> Result<()> {
@@ -1888,8 +1955,6 @@ impl Ext {
             if acl != 0 {
                 self.release_xattr_block(acl)?;
                 inode[104..108].fill(0);
-                let blocks = rd_le32(inode, 28).saturating_sub((bs / 512) as u32);
-                inode[28..32].copy_from_slice(&blocks.to_le_bytes());
             }
         } else {
             let area = Self::pack_xattr(&entries, bs - 32, 32).ok_or_else(|| {
@@ -1912,9 +1977,6 @@ impl Ext {
                 let fresh = self.alloc_blocks(1)?[0];
                 if acl != 0 {
                     self.release_xattr_block(acl)?;
-                } else {
-                    let blocks = rd_le32(inode, 28) + (bs / 512) as u32;
-                    inode[28..32].copy_from_slice(&blocks.to_le_bytes());
                 }
                 fresh
             };
@@ -1928,6 +1990,7 @@ impl Ext {
                 }
             }
         }
+        self.recompute_i_blocks(inode)?;
         let t = now();
         inode[12..16].copy_from_slice(&t.to_le_bytes());
         self.write_inode(ino, inode)
