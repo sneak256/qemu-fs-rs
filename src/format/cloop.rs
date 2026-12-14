@@ -40,6 +40,15 @@ impl Cloop {
         for i in 0..n {
             offsets.push(rd_be64(&raw, i * 8));
         }
+        // Corrupted offsets can point anywhere; a non-monotonic or
+        // out-of-range table turns read_at into a terabyte allocation.
+        let mut prev = 0u64;
+        for &o in &offsets {
+            if o < prev || o > dev.size() {
+                return Err(Error::new("cloop: bad offset table"));
+            }
+            prev = o;
+        }
         let size = n_blocks as u64 * block_size as u64;
         Ok(Cloop {
             dev,

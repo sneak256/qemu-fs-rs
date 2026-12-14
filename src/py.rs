@@ -1050,6 +1050,19 @@ fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// Wrap a bytes-like object as a read-only raw image (no format probing).
+/// Used by the Atheris harness and by tests; corrupt input must raise, not
+/// abort the interpreter.
+#[pyfunction]
+fn open_memory(data: &Bound<'_, PyAny>) -> PyResult<Image> {
+    let bytes = bytes_arg(data)?;
+    Ok(Image {
+        dev: Arc::new(crate::io::MemDevice::new(bytes)),
+        path: "<memory>".into(),
+        format: "raw".into(),
+    })
+}
+
 #[pymodule]
 fn qemu_fs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Image>()?;
@@ -1059,6 +1072,7 @@ fn qemu_fs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<File>()?;
     m.add_class::<FileChunks>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
+    m.add_function(wrap_pyfunction!(open_memory, m)?)?;
     m.add_function(wrap_pyfunction!(mkfs, m)?)?;
     m.add_function(wrap_pyfunction!(probe, m)?)?;
     m.add_function(wrap_pyfunction!(supported_formats, m)?)?;

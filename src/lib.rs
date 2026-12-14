@@ -8,6 +8,8 @@
 //! ```
 
 pub mod format;
+#[doc(hidden)]
+pub mod fuzz;
 pub mod fs;
 pub mod io;
 pub mod partition;

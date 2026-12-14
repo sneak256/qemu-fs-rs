@@ -96,6 +96,12 @@ impl Ext {
         if rev_level == 0 {
             inode_size = 128;
         }
+        // A crafted superblock can claim 0 (or a value larger than the block):
+        // reading an inode then yields an empty slice and later field access
+        // would panic instead of failing cleanly.
+        if inode_size < 128 || inode_size > block_size || !inode_size.is_power_of_two() {
+            return Err(Error::new(format!("ext: bad inode size {inode_size}")));
+        }
         let feature_compat = rd_le32(&sb, 0x5c);
         let feature_incompat = rd_le32(&sb, 0x60);
         let feature_ro_compat = rd_le32(&sb, 0x64);

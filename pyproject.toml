@@ -21,3 +21,9 @@ qemu-fs = "qemu_fs.cli:main"
 features = ["pyo3"]
 module-name = "qemu_fs"
 python-source = "python"
+include = [
+  { path = "fuzz/Cargo.toml", format = "sdist" },
+  { path = "fuzz/fuzz_targets/*.rs", format = "sdist" },
+  { path = "fuzz/atheris_qemu_fs.py", format = "sdist" },
+  { path = "tests/fuzz_malformed.rs", format = "sdist" },
+]

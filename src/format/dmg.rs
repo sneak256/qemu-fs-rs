@@ -154,6 +154,12 @@ impl Dmg {
         }
         let c = &self.list[idx];
         let want = (c.count * 512) as usize;
+        // UDIF chunks are normally 1-2 MiB; a crafted descriptor can claim
+        // terabytes. A compressed chunk is allowed to be larger than the file
+        // itself, so cap at 64 MiB instead of comparing with the image size.
+        if want > 64 << 20 {
+            return Err(Error::new("dmg: chunk exceeds 64 MiB limit"));
+        }
         #[allow(unused_assignments)]
         let mut out = Vec::new();
         match c.kind {
@@ -197,7 +203,8 @@ impl BlockDevice for Dmg {
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        if offset >= self.size {
+        if offset >= self.size || self.list.is_empty() {
+            // a corrupted data fork can describe a size but no chunks at all
             buf.fill(0);
             return Ok(());
         }
@@ -213,6 +220,13 @@ impl BlockDevice for Dmg {
                 Err(i) => i - 1,
             };
             let c = &self.list[idx];
+            if sector < c.sector {
+                // before the first described chunk: hole, not an offset into it
+                let n = 512u64.min((avail - done) as u64) as usize;
+                buf[done..done + n].fill(0);
+                done += n;
+                continue;
+            }
             if sector >= c.sector + c.count {
                 // hole
                 let n = 512u64.min((avail - done) as u64) as usize;
@@ -221,7 +235,14 @@ impl BlockDevice for Dmg {
                 continue;
             }
             let in_chunk = (pos - c.sector * 512) as usize;
-            let n = ((c.count * 512) as usize - in_chunk).min(avail - done);
+            let chunk_bytes = (c.count * 512) as usize;
+            if in_chunk >= chunk_bytes {
+                let n = 512u64.min((avail - done) as u64) as usize;
+                buf[done..done + n].fill(0);
+                done += n;
+                continue;
+            }
+            let n = (chunk_bytes - in_chunk).min(avail - done);
             match self.chunk_data(idx)? {
                 Some(d) => {
                     let take = n.min(d.len().saturating_sub(in_chunk));

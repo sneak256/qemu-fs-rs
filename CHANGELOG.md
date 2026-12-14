@@ -11,7 +11,15 @@
 - 内存实测：256 MiB ext4 文件以 4 MiB 块流式求和，进程峰值 RSS 37 MB；`File.read(1 MiB)` 循环结果与 `read_file()` 一致。
 - `extract()` 与 `read_file()` 行为未变，仍需整文件内存；README 已注明。
 - 新增 `t_stream_read`：8 MiB ext4 文件的范围读、尾部、越界、`seek`/`chunks`/`stream` 逐字节比对，以及 1 MiB FAT32 文件的 `read_range` 与流式读。
-- 全量 **612 passed / 0 failed**，PATH 含 `fsck.fat` 时 **624/0**。
+- 新增 `qemu_fs.open_memory(bytes)`：把一段 bytes 当只读 raw 镜像打开，不探测容器格式；配合 Atheris 做进程内模糊测试，损坏输入只抛异常。
+- 新增三层模糊测试：`tests/fuzz_malformed.rs`（稳定工具链、确定性变异、`catch_unwind` 断言不 panic，支持 `FUZZ_ITERS`/`FUZZ_ONLY`/`DUMP_FAIL`）、`fuzz/` cargo-fuzz 骨架、`fuzz/atheris_qemu_fs.py`；三者共用 `qemu_fs::fuzz::exercise_bytes`。
+- 加固恶意/损坏镜像路径（均先复现为 panic 或 OOM，再修）：
+  - dmg：空 chunk 列表时 `binary_search` 越界；chunk 起始扇区之前的读取下溢；`in_chunk` 超出解压长度越界；chunk 扇区数可伪造出 TB 级分配，现限制单块 64 MiB。
+  - ext4：`s_inode_size` 为 0（或非 2 的幂/超块大小）导致空切片 panic，打开时直接拒绝。
+  - qed：头部虚拟容量可推出 TB 级 L1 表，现要求 L1 表能放进镜像且 ≤ 1 GiB。
+  - cloop：偏移表非单调或越界会把读取放大成 TB 级分配，打开时校验单调且不超文件。
+  - zlib：统一拒绝解压目标 > 1 GiB 的请求（解压炸弹）。
+- 全量 **615 passed / 0 failed**，PATH 含 `fsck.fat` 时 **627/0**。
 
 ## 1.2.0
 

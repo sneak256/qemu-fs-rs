@@ -1800,6 +1800,35 @@ def t_stream_read():
                 os.remove(f)
 
 
+def t_open_memory():
+    """open_memory wraps bytes in a read-only device; corrupt input must raise,
+    and the valid path must read exactly what open() reads."""
+    print("open memory")
+    work = os.path.join(IMG, "_mem.img")
+    try:
+        q.mkfs(work, "ext4", size=8 << 20, label="MEM")
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_file("/a.txt", b"memory-backed")
+        fs = None
+        gc.collect()
+        data = open(work, "rb").read()
+        img = q.open_memory(data)
+        check("open_memory size", img.size == len(data), str(img.size))
+        fs = img.filesystem()
+        check("open_memory read", fs.read_file("/a.txt") == b"memory-backed")
+        fs = None
+        check("open_memory empty", q.open_memory(b"").read_all() == b"")
+        junk = b"\x00" * 512
+        try:
+            q.open_memory(junk).filesystem()
+        except RuntimeError:
+            pass
+        else:
+            check("open_memory junk rejected", False, "no error")
+    finally:
+        if os.path.exists(work):
+            os.remove(work)
+
 def t_qcow2_zero_cluster():
     """A zero cluster must read as zeros, never fall through to the backing file."""
     print("qcow2 zero cluster")
@@ -3610,6 +3639,7 @@ def main():
     t_ext4_xattr_lifecycle()
     t_ext4_xattr_backup_sb()
     t_stream_read()
+    t_open_memory()
     t_qcow2_zero_cluster()
     t_fat12_subdir()
     t_fat_overwrite()

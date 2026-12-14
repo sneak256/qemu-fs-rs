@@ -612,7 +612,12 @@ pub fn rd_be64(buf: &[u8], off: usize) -> u64 {
 pub fn zlib_decompress(src: &[u8], expected: usize) -> Result<Vec<u8>> {
     use flate2::read::ZlibDecoder;
     use std::io::Read;
-    let mut out = Vec::with_capacity(expected);
+    if expected > 1 << 30 {
+        return Err(Error::new(format!(
+            "zlib: refusing to inflate {expected} bytes (limit 1 GiB)"
+        )));
+    }
+    let mut out = Vec::with_capacity(expected.min(1 << 20));
     let d = ZlibDecoder::new(src);
     d.take(expected as u64 + 1)
         .read_to_end(&mut out)
@@ -785,5 +790,40 @@ mod tests {
         copy_sparse_fallback(&src, &dst, &src_md).unwrap();
         assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// In-memory block device. Used by the fuzz harness and by tests that need a
+/// device without touching the filesystem; it is deliberately read-only so a
+/// mutated image can never be written back.
+pub struct MemDevice {
+    data: Vec<u8>,
+}
+
+impl MemDevice {
+    pub fn new(data: Vec<u8>) -> Self {
+        MemDevice { data }
+    }
+}
+
+impl BlockDevice for MemDevice {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let len = self.data.len() as u64;
+        let start = offset.min(len) as usize;
+        let avail = (len - start as u64) as usize;
+        let n = avail.min(buf.len());
+        buf[..n].copy_from_slice(&self.data[start..start + n]);
+        for b in buf[n..].iter_mut() {
+            *b = 0;
+        }
+        Ok(())
+    }
+
+    fn format_name(&self) -> &'static str {
+        "memory"
     }
 }

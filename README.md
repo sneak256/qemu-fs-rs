@@ -136,6 +136,7 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 |---|---|---|
 | 模块 | `open(path, format=None, *, writable=False, allow_backing=False, backup=False)` | 返回 `Image`；`format="auto"` 自动探测；qcow2 backing 需 `allow_backing=True`；`backup=True` 要求 `writable=True`，首次写入时生成稀疏、原子的 `.bak` |
 | | `probe(path)` / `supported_formats()` / `version()` | 探测、格式列表、版本 |
+| | `open_memory(bytes)` | 把一段 bytes 当作只读 raw 镜像打开（不探测容器格式）；供 Atheris 等进程内模糊测试使用，损坏输入只抛异常 |
 | | `mkfs(path, fstype="ext4", *, size=None, label=None, block_size=None, fat_bits=None, force=False, backup=False)` | 新建或原地格式化 raw/qcow2；`size` 仅新建 raw 时使用；已有文件系统/分区表/非零数据需 `force=True` |
 | `Image` | `.format` `.size` `.path` `.info()` | 基本信息与格式元数据 |
 | | `.read(offset, size, *, allow_past_eof=False)` | 读虚拟磁盘字节；越界默认报错，`allow_past_eof=True` 补零 |
@@ -229,10 +230,26 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 612 passed, 0 failed；PATH 含 fsck.fat 时 624/0
+python3 tests/test_all.py        # 615 passed, 0 failed；PATH 含 fsck.fat 时 627/0
 ```
 
 覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 ext4 单组/多组格式化（1 MiB…4 GiB、1/8/32 块组）、FAT12/16/32 格式化与 2 MiB…256 MiB 自动选型、ext4↔FAT32/EROFS→FAT32 跨格式重写（返回类型、读写、重开、`e2fsck`/`fsck.fat`）、qcow2 原地格式化、`format_fs` 的 force 保护与 `backup` 触发、ext4 xattr 在覆盖写与 inline 转换后的保留、xattr API 的内联/外置块/收缩回内联与旧镜像特性位升级、`link()` 的共享 inode 与拒绝分支、硬链接同 inode 与双名读取、qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
+
+健壮性：仓库自带三层模糊测试，全部要求“损坏镜像只能报错，不能 panic/越界/超大分配”。
+
+```bash
+# 1) 稳定工具链即可跑，确定性变异、可复现
+FUZZ_ITERS=2000 cargo test --release --test fuzz_malformed -- --nocapture
+
+# 2) 覆盖率引导（需 nightly + cargo-fuzz）
+cargo install cargo-fuzz
+cargo +nightly fuzz run image fuzz/corpus
+
+# 3) Python 侧（需 pip install atheris）
+python fuzz/atheris_qemu_fs.py fuzz/corpus
+```
+
+`tests/fuzz_malformed.rs` 以各格式 fixture 为种子，10 类变异（头字段翻转、随机字节、截断、清零、尾部追加），每例把 `partition::parse` → `probe_dev` → `open_dev` → `read_at` → `fs::detect` → `list`/`stat`/`read_range`/`read_file`/`list_xattr` 全包在 `catch_unwind` 里；失败样本可用 `DUMP_FAIL=1` 落盘，单格式用 `FUZZ_ONLY=<label>`。`fuzz/` 与 `fuzz/atheris_qemu_fs.py` 是给有 libFuzzer/Atheris 环境的人用的骨架，共用 `qemu_fs::fuzz::exercise_bytes`。
 
 写路径用外部工具交叉验证：`fsck.fat -n`、`e2fsck -fn`、`ntfsls` / `ntfscat` / `ntfsfix` 均无报错。
 

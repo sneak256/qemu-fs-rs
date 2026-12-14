@@ -59,7 +59,13 @@ impl Qed {
         let cluster_bits = (cluster_size as u64).trailing_zeros();
         let l1_shift = cluster_bits + l2_bits;
         let l1_nelems = ((size >> l1_shift) + 1) as usize;
-        let raw = read_vec(&*dev, l1_table_offset, l1_nelems * 8)?;
+        // A crafted virtual size can ask for a terabyte-sized L1 table. The
+        // table is stored in the image, so it cannot be larger than the file.
+        let l1_bytes = l1_nelems
+            .checked_mul(8)
+            .filter(|b| *b as u64 <= dev.size() && *b as u64 <= 1 << 30)
+            .ok_or_else(|| Error::new("qed: L1 table does not fit in the image"))?;
+        let raw = read_vec(&*dev, l1_table_offset, l1_bytes)?;
         let mut l1 = Vec::with_capacity(l1_nelems);
         for i in 0..l1_nelems {
             l1.push(rd_le64(&raw, i * 8));
