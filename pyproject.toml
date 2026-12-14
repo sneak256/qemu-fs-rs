@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "qemu-fs"
-version = "1.1.1"
+version = "1.2.0"
 description = "Pure-Rust readers for QEMU block-layer disk image formats (qcow2, qcow, vmdk, vdi, vhd, vhdx, qed, bochs, cloop, dmg, parallels) with FAT/ext filesystem browsing"
 readme = "README.md"
 requires-python = ">=3.8"

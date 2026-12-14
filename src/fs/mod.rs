@@ -1282,6 +1282,61 @@ impl FsKind {
         self.create(path, data)
     }
 
+    /// Extended attributes exist only on ext2/3/4 here; FAT has none and NTFS
+    /// EAs are not implemented.
+    pub fn list_xattr(&self, path: &str) -> Result<Vec<String>> {
+        match self {
+            FsKind::Ext(e) => e.list_xattr(&self.resolve_parent(path)?),
+            _ => Err(Error::new(format!(
+                "xattr: {} has no extended attributes (ext2/3/4 only)",
+                self.kind()
+            ))),
+        }
+    }
+
+    pub fn get_xattr(&self, path: &str, name: &str) -> Result<Vec<u8>> {
+        match self {
+            FsKind::Ext(e) => e.get_xattr(&self.resolve_parent(path)?, name),
+            _ => Err(Error::new(format!(
+                "xattr: {} has no extended attributes (ext2/3/4 only)",
+                self.kind()
+            ))),
+        }
+    }
+
+    pub fn set_xattr(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
+        match self {
+            FsKind::Ext(e) => e.set_xattr(&self.resolve_parent(path)?, name, value),
+            _ => Err(Error::new(format!(
+                "xattr: {} has no extended attributes (ext2/3/4 only)",
+                self.kind()
+            ))),
+        }
+    }
+
+    pub fn remove_xattr(&self, path: &str, name: &str) -> Result<()> {
+        match self {
+            FsKind::Ext(e) => e.remove_xattr(&self.resolve_parent(path)?, name),
+            _ => Err(Error::new(format!(
+                "xattr: {} has no extended attributes (ext2/3/4 only)",
+                self.kind()
+            ))),
+        }
+    }
+
+    /// Hard links are ext-only: FAT has no link count, NTFS would need an
+    /// extra FILE_NAME attribute.
+    pub fn link(&self, src: &str, dst: &str) -> Result<()> {
+        let dst_real = self.resolve_parent(dst)?;
+        match self {
+            FsKind::Ext(e) => e.link(&self.resolve_parent(src)?, &dst_real),
+            _ => Err(Error::new(format!(
+                "link: hard links are not supported on {}",
+                self.kind()
+            ))),
+        }
+    }
+
     /// Resolve symlinks in the parent only: the last component may not exist.
     fn resolve_parent(&self, path: &str) -> Result<String> {
         let p = path.trim_end_matches('/');

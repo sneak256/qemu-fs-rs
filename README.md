@@ -122,7 +122,7 @@ img = qemu_fs.open("disk.qcow2", writable=True, backup=True)
 fs = img.format_fs("fat32", label="DATA", force=True)
 ```
 
-`ext4` 使用 4096 字节块、extent、filetype、large_file，不创建 journal / lost+found / metadata_csum；因此写路径不需要 journal 回放，现有 `ext4` 写入器可以直接维护它。三种目标格式在写自己的结构前都会先清零镜像最前面 4 KiB，避免上一份文件系统的 superblock 签名残留（ext4/EROFS 在 1024，FAT/NTFS/MBR 在 0）——否则 FAT32 的 32 个保留扇区不碰 1024，`detect` 会继续把新卷认成旧的 ext4/EROFS，写入也会落到旧结构里。`fat` 默认按镜像大小选择 FAT12/16/32，也可以显式传 `fat_bits=12/16/32`。格式化是破坏性操作：已有文件系统、分区表、或 raw 开头有非零数据时，不传 `force=True` 会拒绝。
+`ext4` 使用 4096 字节块、extent、filetype、large_file、ext_attr / extra_isize（256 字节 inode、`i_extra_isize=32`，用于承载 xattr），不创建 journal / lost+found / metadata_csum；因此写路径不需要 journal 回放，现有 `ext4` 写入器可以直接维护它。三种目标格式在写自己的结构前都会先清零镜像最前面 4 KiB，避免上一份文件系统的 superblock 签名残留（ext4/EROFS 在 1024，FAT/NTFS/MBR 在 0）——否则 FAT32 的 32 个保留扇区不碰 1024，`detect` 会继续把新卷认成旧的 ext4/EROFS，写入也会落到旧结构里。`fat` 默认按镜像大小选择 FAT12/16/32，也可以显式传 `fat_bits=12/16/32`。格式化是破坏性操作：已有文件系统、分区表、或 raw 开头有非零数据时，不传 `force=True` 会拒绝。
 
 ```bash
 qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
@@ -200,7 +200,7 @@ qemu-fs --json ls disk.img /
 | 文件系统 | 读 | 建文件/目录 | 覆盖写 | 删除 | 备注 |
 |---|---|---|---|---|---|
 | FAT12/16/32 | ✅ | ✅ | ✅ | ✅ | 8.3 + LFN、FAT32 FSInfo 维护；无 POSIX mode |
-| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | 需 metadata_csum；extent 树 depth 5；htree 目录写入重建为线性；脏卷先做 jbd2 回放；mode/mtime 透传；xattr 不读写但覆盖写保留；硬链接可读可删、不能新建 |
+| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | 需 metadata_csum；extent 树 depth 5；htree 目录写入重建为线性；脏卷先做 jbd2 回放；mode/mtime 透传；xattr 可 list/get/set/remove（含外置块）；硬链接可建可读可删 |
 | NTFS | ✅ | ✅ | ✅ | ❌ | 索引满时新建 INDX 块；删除需 B+ 树再平衡，未实现；创建忽略 mode/mtime |
 
 ## 架构
@@ -229,10 +229,10 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 557 passed, 0 failed；PATH 含 fsck.fat 时 569/0
+python3 tests/test_all.py        # 584 passed, 0 failed；PATH 含 fsck.fat 时 596/0
 ```
 
-覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 ext4 单组/多组格式化（1 MiB…4 GiB、1/8/32 块组）、FAT12/16/32 格式化与 2 MiB…256 MiB 自动选型、ext4↔FAT32/EROFS→FAT32 跨格式重写（返回类型、读写、重开、`e2fsck`/`fsck.fat`）、qcow2 原地格式化、`format_fs` 的 force 保护与 `backup` 触发、ext4 xattr 在覆盖写与 inline 转换后的保留、硬链接同 inode 与双名读取、qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
+覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 ext4 单组/多组格式化（1 MiB…4 GiB、1/8/32 块组）、FAT12/16/32 格式化与 2 MiB…256 MiB 自动选型、ext4↔FAT32/EROFS→FAT32 跨格式重写（返回类型、读写、重开、`e2fsck`/`fsck.fat`）、qcow2 原地格式化、`format_fs` 的 force 保护与 `backup` 触发、ext4 xattr 在覆盖写与 inline 转换后的保留、xattr API 的内联/外置块/收缩回内联与旧镜像特性位升级、`link()` 的共享 inode 与拒绝分支、硬链接同 inode 与双名读取、qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
 
 写路径用外部工具交叉验证：`fsck.fat -n`、`e2fsck -fn`、`ntfsls` / `ntfscat` / `ntfsfix` 均无报错。
 
@@ -260,8 +260,8 @@ python3 tests/test_all.py        # 557 passed, 0 failed；PATH 含 fsck.fat 时 
 - **vmdk** 只支持单文件（monolithicSparse、streamOptimized、flat）；`twoGbMaxExtent*` 不支持。
 - **NTFS 不支持删除**（需要 B+ 树再平衡），也不写压缩/EFS/reparse 属性；EFS 加密流明确报错。
 - **ext4** 要求 `metadata_csum`；加密/casefold 目录不支持；`meta_bg` 卷拒写。
-- **ext4 扩展属性（xattr）没有 API**：`qemu_fs` 不读取也不写入 xattr，`security.selinux` 等标签既不能用它查看，也不能在新建/`import_tree` 时带上；新建文件一律没有 xattr。覆盖写一个已有文件不会动它的 xattr（标签保留，`e2fsck` 干净）。唯一例外是 inline_data 转成 extent 时要把 `system.data` 从 inode/xattr 块里摘掉：此时 inode body 内的其它属性会被重新打包保留；如果其它属性与 `system.data` 共处一个外置 xattr 块，转换会报 `refusing to convert and drop them` 而不是静默丢标签。
-- **ext4 硬链接**：读取和删除支持——多个目录项指向同一 inode 时能正常读、`stat().inode` 相同，`remove()` 只递减 `i_links_count`，最后一个链接消失才释放数据块。没有创建硬链接的 API（`link()` 不存在），新建文件/目录的链接计数为 1；`Entry` 不暴露 `nlink`。
+- **ext4 扩展属性（xattr）**：`listxattr` / `getxattr` / `setxattr` / `removexattr` 支持 `user.` / `trusted.` / `security.` / `system.` 命名空间，值按 4 字节对齐打包，放得下就写 inode body（`128 + i_extra_isize`），放不下自动分配/复用外置 xattr 块并按 `i_blocks` 记账，收缩回去时释放块。`system.data` 是 inline_data 的载体，只保留不暴露；`system.posix_acl_*` 与 `system.data` 共处一 inode 时不做特殊处理（原样读写）。写属性会顺带把 superblock 的 `ext_attr`（compat `0x8`）与 `extra_isize`（ro `0x40`）置位——这两个位缺失时 e2fsprogs 完全不看 inode body 里的属性，早期 `qemu_fs mkfs` 造的镜像就属于这种情况，写入时会自动补齐。外置块的 `e_hash` 按 e2fsprogs 的 rotate-left 算法计算（名字 5 位、值按 32 位小端 16 位），`h_hash` 保持 0（块不共享，与 `debugfs` 一致）。
+- **ext4 硬链接**：`link(src, dst)` 可新建，`i_links_count` 同步递增；多个目录项指向同一 inode 时 `stat().inode` 相同，`remove()` 只递减计数，最后一个链接消失才释放数据块。拒绝已存在的目标、目录（`hard links to directories are not supported`）与不存在的源。`Entry` 仍不暴露 `nlink`，需要看计数用 `debugfs stat`。FAT 上四项能力都没有：`xattr: <kind> has no extended attributes (ext2/3/4 only)`、`link: hard links are not supported on <kind>`。
 - **异常、字符串元数据与旧命名**：异常统一为 `RuntimeError`；`info()` 数值字段与 `Entry.mtime` 是字符串；`Entry.mode` 含类型位；`ls`/`list`、`remove`/`unlink`、`readlink`/`read_link` 三对名字并存；`Entry.inode` 只是 32 位视图。
 - **发布物范围**：wheel 只有 `manylinux_2_34 x86_64`；sdist 不含 `tests/images/disk.qcow2` 等旧 fixture，`dual.img` 用例会 skip；本库不提供 `qemu-img check` 级别的完整性校验。
 - 解析器对损坏镜像做边界检查（不 panic），但不提供 `qemu-img check` 级别的完整性校验；当前环境无 `qemu-img`，qcow2 写入靠独立解析器与 QEMU 源码语义对照验证。

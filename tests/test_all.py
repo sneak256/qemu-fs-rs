@@ -1493,6 +1493,148 @@ def t_ext4_xattr():
                 os.remove(f)
 
 
+def t_ext4_xattr_api():
+    """list/get/set/remove across the inode body and the external block."""
+    print("ext4 xattr api")
+    work = os.path.join(IMG, "_xattr_api.img")
+    legacy = os.path.join(IMG, "_xattr_legacy.img")
+    try:
+        if not _which("debugfs") or not _which("e2fsck"):
+            print("  SKIP ext4 xattr api (no debugfs/e2fsck)")
+            return
+        q.mkfs(work, "ext4", size=32 << 20, label="XATTR")
+        label = "system_u:object_r:etc_t:s0"
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/f.txt", "hi\n")
+        check("xattr api starts empty", fs.listxattr("/f.txt") == [])
+        fs.setxattr("/f.txt", "security.selinux", label.encode())
+        check("xattr api set", fs.listxattr("/f.txt") == ["security.selinux"])
+        check("xattr api get", fs.getxattr("/f.txt", "security.selinux") == label.encode())
+        fs.setxattr("/f.txt", "user.note", b"hello")
+        check("xattr api two attrs",
+              sorted(fs.listxattr("/f.txt")) == ["security.selinux", "user.note"])
+        fs.removexattr("/f.txt", "user.note")
+        check("xattr api remove", fs.listxattr("/f.txt") == ["security.selinux"])
+        fs = None
+        gc.collect()
+        rc, out = _run(["debugfs", "-R", "ea_list /f.txt", work], rc=True)
+        check("xattr api visible to e2fsprogs", label in out, out[-160:])
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr api fsck clean", rc == 0, out[-200:])
+
+        # Ten 200-byte values cannot fit the 92-byte inode body: they move to
+        # an external block, whose e_value_offs are block-relative and whose
+        # entries need a real e_hash or e2fsck rejects them.
+        fs = q.open(work, writable=True).filesystem()
+        for i in range(10):
+            fs.setxattr("/f.txt", "user.k%02d" % i, b"A" * 200)
+        fs = None
+        gc.collect()
+        _, out = _run(["debugfs", "-R", "stat /f.txt", work])
+        check("xattr api block allocated", "File ACL: 0" not in out, out[-160:])
+        rc, out = _run(["debugfs", "-R", "ea_get /f.txt user.k09", work], rc=True)
+        check("xattr api block value", "AAAA" in out, out[-120:])
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr api block fsck clean", rc == 0, out[-220:])
+
+        fs = q.open(work, writable=True).filesystem()
+        for i in range(10):
+            fs.removexattr("/f.txt", "user.k%02d" % i)
+        check("xattr api keeps label", fs.getxattr("/f.txt", "security.selinux") == label.encode())
+        fs = None
+        gc.collect()
+        _, out = _run(["debugfs", "-R", "stat /f.txt", work])
+        check("xattr api block freed", "File ACL: 0" in out, out[-160:])
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("xattr api shrink fsck clean", rc == 0, out[-200:])
+
+        # Images formatted before 1.2.0 have no ext_attr/extra_isize bit, and
+        # e2fsprogs ignores inode-body attributes without them.
+        shutil.copyfile(work, legacy)
+        blob = bytearray(open(legacy, "rb").read())
+        for off, bit in ((0x5C, 0x8), (0x64, 0x40)):
+            cur = struct.unpack_from("<I", blob, 1024 + off)[0]
+            struct.pack_into("<I", blob, 1024 + off, cur & ~bit)
+        open(legacy, "wb").write(bytes(blob))
+        _, out = _run(["debugfs", "-R", "show_super_stats", legacy])
+        check("xattr api legacy bits off", "ext_attr" not in out, out[-200:])
+        fs = q.open(legacy, writable=True).filesystem()
+        fs.setxattr("/f.txt", "user.late", b"v")
+        check("xattr api legacy set", fs.getxattr("/f.txt", "user.late") == b"v")
+        fs = None
+        gc.collect()
+        rc, out = _run(["debugfs", "-R", "ea_list /f.txt", legacy], rc=True)
+        check("xattr api legacy upgraded", "user.late" in out, out[-160:])
+        rc, out = _run(["e2fsck", "-fn", legacy], rc=True)
+        check("xattr api legacy fsck clean", rc == 0, out[-200:])
+    finally:
+        for f in (work, legacy):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def t_ext4_link_api():
+    """Hard links created through the API: shared inode, nlink, rejections."""
+    print("ext4 link api")
+    work = os.path.join(IMG, "_link_api.img")
+    fat = os.path.join(IMG, "_link_api_fat.img")
+    try:
+        if not _which("debugfs") or not _which("e2fsck"):
+            print("  SKIP ext4 link api (no debugfs/e2fsck)")
+            return
+        q.mkfs(work, "ext4", size=32 << 20, label="LINK")
+        payload = "L" * 5000
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/a.txt", payload)
+        fs.link("/a.txt", "/b.txt")
+        a, b = fs.stat("/a.txt"), fs.stat("/b.txt")
+        check("link api same inode", a.inode == b.inode, "%s vs %s" % (a.inode, b.inode))
+        check("link api reads through both",
+              fs.read_text("/a.txt") == payload and fs.read_text("/b.txt") == payload)
+        fs.remove("/a.txt")
+        check("link api survives unlink", fs.read_text("/b.txt") == payload)
+        fs = None
+        gc.collect()
+        _, out = _run(["debugfs", "-R", "stat /b.txt", work])
+        check("link api nlink back to one", "Links: 1" in out, out[-160:])
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("link api fsck clean", rc == 0, out[-200:])
+
+        fs = q.open(work, writable=True).filesystem()
+        for src, dst, want in (("/b.txt", "/b.txt", "already exists"),
+                               ("/nope", "/c.txt", "not found")):
+            try:
+                fs.link(src, dst)
+                check("link api rejects " + dst, False, "no error")
+            except RuntimeError as e:
+                check("link api rejects " + dst, want in str(e), str(e)[:110])
+        fs.mkdir("/d")
+        try:
+            fs.link("/d", "/d2")
+            check("link api rejects directories", False, "no error")
+        except RuntimeError as e:
+            check("link api rejects directories", "directories" in str(e), str(e)[:110])
+        fs = None
+        gc.collect()
+
+        q.mkfs(fat, "fat32", size=64 << 20, label="FATLINK")
+        fs = q.open(fat, writable=True).filesystem()
+        fs.write_text("/x.txt", "1")
+        for op, fn, want in (("link", lambda: fs.link("/x.txt", "/y.txt"), "not supported"),
+                             ("xattr", lambda: fs.setxattr("/x.txt", "user.a", b"1"), "no extended attributes")):
+            try:
+                fn()
+                check("fat %s refused" % op, False, "no error")
+            except RuntimeError as e:
+                check("fat %s refused" % op, want in str(e), str(e)[:110])
+        fs = None
+        gc.collect()
+    finally:
+        for f in (work, fat):
+            if os.path.exists(f):
+                os.remove(f)
+
+
 def t_qcow2_zero_cluster():
     """A zero cluster must read as zeros, never fall through to the backing file."""
     print("qcow2 zero cluster")
@@ -3298,6 +3440,8 @@ def main():
     t_ext4_uninit_groups()
     t_ext4_hardlink_delete()
     t_ext4_xattr()
+    t_ext4_xattr_api()
+    t_ext4_link_api()
     t_qcow2_zero_cluster()
     t_fat12_subdir()
     t_fat_overwrite()

@@ -296,6 +296,38 @@ impl Filesystem {
         self.fs.writable()
     }
 
+    /// Extended attribute names on `path` (`["security.selinux"]`).
+    /// ext2/3/4 only; FAT/NTFS raise RuntimeError.
+    fn listxattr(&self, path: &str) -> PyResult<Vec<String>> {
+        self.fs.list_xattr(path).map_err(err)
+    }
+
+    #[pyo3(signature = (path, name))]
+    /// Value of one extended attribute.
+    fn getxattr(&self, py: Python<'_>, path: &str, name: &str) -> PyResult<Py<PyBytes>> {
+        let v = self.fs.get_xattr(path, name).map_err(err)?;
+        Ok(PyBytes::new(py, &v).unbind())
+    }
+
+    #[pyo3(signature = (path, name, value))]
+    /// Set (or replace) an extended attribute. Replaces an external xattr
+    /// block when the attributes no longer fit in the inode.
+    fn setxattr(&self, path: &str, name: &str, value: &[u8]) -> PyResult<()> {
+        self.fs.set_xattr(path, name, value).map_err(err)
+    }
+
+    #[pyo3(signature = (path, name))]
+    /// Remove one extended attribute.
+    fn removexattr(&self, path: &str, name: &str) -> PyResult<()> {
+        self.fs.remove_xattr(path, name).map_err(err)
+    }
+
+    /// Create a hard link: `dst` becomes another name for `src`.
+    #[pyo3(signature = (src, dst))]
+    fn link(&self, src: &str, dst: &str) -> PyResult<()> {
+        self.fs.link(src, dst).map_err(err)
+    }
+
     /// Per-operation support map, e.g. `{"read": True, "create": True,
     /// "remove": False, ...}`.
     fn capabilities(&self, py: Python) -> PyResult<Py<PyDict>> {

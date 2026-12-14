@@ -150,9 +150,9 @@ fn ext_superblock(
     wr32(&mut sb, 0x54, 11); // first non-reserved inode
     wr16(&mut sb, 0x58, EXT_INODE_SIZE as u16);
     wr16(&mut sb, 0x5a, 0);
-    wr32(&mut sb, 0x5c, 0); // compatible: no journal, no dir_index
+    wr32(&mut sb, 0x5c, 0x8); // compatible: ext_attr (inodes carry i_extra_isize)
     wr32(&mut sb, 0x60, 0x42); // filetype + extents
-    wr32(&mut sb, 0x64, 0x2); // large_file
+    wr32(&mut sb, 0x64, 0x2 | 0x40); // large_file + extra_isize
     sb[0x68..0x78].copy_from_slice(&uuid);
     sb[0x78..0x88].copy_from_slice(&label_bytes(label, 16));
     sb

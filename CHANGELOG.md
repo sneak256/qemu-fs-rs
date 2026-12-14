@@ -1,13 +1,16 @@
 # Changelog
 
-## 1.1.1
+## 1.2.0
 
-只修 ext4 扩展属性的两个数据安全问题，不扩大范围。xattr 仍没有读写 API。
+新增 ext4 扩展属性读写与硬链接创建；1.1.1 只提交未发布，其修复一并归入本版。
 
-- 修复 ext4 inline_data 转 extent 时重打包 xattr 未按 4 字节对齐的问题：`e_value_offs` 落在 2 字节边界，`e2fsck` 报 `extended attribute is corrupt (allocation collision)` 并把该 inode 的 xattr 全部清掉。现在按 `EXT4_XATTR_SIZE()` 规则向上取整到 4 字节，并检查条目区与值区不重叠。
-- inline_data 转换遇到外置 xattr 块里还有别的属性（如 `security.selinux`）时改为明确拒绝（`refusing to convert and drop them`），不再整块释放、连带丢掉标签；只含 `system.data` 的独占块仍照旧释放。
-- 新增用例：inline 转换后标签保留且 `e2fsck` 干净、普通覆盖写保留标签、外置块拒绝且属性不动、硬链接同 inode 与双名读取。
-- 全量 **557 passed / 0 failed**，PATH 含 `fsck.fat` 时 **569/0**。
+- `Filesystem.listxattr(path)` / `getxattr(path, name)` / `setxattr(path, name, value)` / `removexattr(path, name)`：支持 `user.` / `trusted.` / `security.` / `system.`，值 4 字节对齐；放得下写 inode body（`128 + i_extra_isize`），放不下分配外置 xattr 块并记账 `i_blocks`，收缩回内联时释放块。`system.data` 只保留不暴露；空 body、>255 字节名、未知命名空间明确报错。
+- `Filesystem.link(src, dst)`：建硬链接并递增 `i_links_count`；拒绝已存在目标、目录、缺失源。FAT 上 xattr 与 `link` 都返回 `not supported` 类错误。
+- 外置 xattr 块按 e2fsprogs 规则写 `e_hash`（名字 rotate-left 5、值按 32 位小端 rotate-left 16）与块头 `magic/refcount/blocks`，`h_hash` 保持 0（不共享）；值偏移按块起始计算、内联按首条目计算，两条路径分别验证。
+- 写 xattr 时补齐 superblock 的 `ext_attr`（compat `0x8`）与 `extra_isize`（ro `0x40`）：缺这两位时 e2fsprogs 会完全忽略 inode body 中的属性。`mkfs` 侧同步置位，早期镜像在首次写入时自动升级。
+- 修复 ext4 inline_data 转 extent 时 xattr 未按 4 字节对齐（`e2fsck` 报 `extended attribute is corrupt (allocation collision)` 并清空 inode xattr）；inline 转换遇到外置块内还有其它属性时改为明确拒绝，不再整块释放。
+- 新增用例：xattr 内联/外置块/收缩回内联、`debugfs ea_list` 与 `ea_get` 交叉核对、旧镜像特性位升级、`link()` 同 inode 与三类拒绝、FAT 拒绝，全部带 `e2fsck -fn`。
+- 全量 **584 passed / 0 failed**，PATH 含 `fsck.fat` 时 **596/0**。
 
 ## 1.1.0
 
@@ -15,7 +18,7 @@
 
 - `qemu_fs.mkfs(path, fstype, size=..., label=..., force=...)`：新建 raw 或原地格式化已有 raw/qcow2；已有文件系统、分区表或非零数据必须 `force=True`。
 - `Image.format_fs(...)`：对已打开的可写镜像原地格式化，返回新的 `Filesystem`。
-- ext4：4 KiB 块、extent、filetype、large_file，主/备份 superblock 与 GDT、每组 bitmap/inode table；支持多块组，e2fsck 干净。刻意不创建 journal / lost+found / metadata_csum。
+- ext4：4 KiB 块、extent、filetype、large_file、ext_attr / extra_isize，主/备份 superblock 与 GDT、每组 bitmap/inode table；支持多块组，e2fsck 干净。刻意不创建 journal / lost+found / metadata_csum。
 - FAT：标准 boot sector、双 FAT、FAT32 FSInfo/备份 boot、FAT12/16 固定根目录；自动按镜像大小选 FAT12/16/32，也可显式 `fat_bits`。
 - 格式化前先清零最前面 4 KiB（只覆盖主 GPT/MBR 头，磁盘末尾的备份 GPT 不清）：跨格式重写时旧 ext4/EROFS superblock（1024）或 FAT boot（0）不再残留。此前 ext4 → FAT32 后 `detect` 仍返回 ext4，`ls` 报 `not a directory`，写入会落进旧 ext4 结构；FAT32 → ext4 则给 `fsck.fat` 留下旧 boot。
 - Python CLI 与 Rust 二进制 CLI 均新增 `qemu-fs mkfs` 子命令；`--size` 支持 `K/M/G` 后缀。

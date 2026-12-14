@@ -10,6 +10,7 @@ const S_IFDIR: u16 = 0x4000;
 const S_IFREG: u16 = 0x8000;
 const S_IFLNK: u16 = 0xa000;
 const S_IFMT: u16 = 0xf000;
+const XATTR_MAGIC: u32 = 0xEA02_0000;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const INCOMPAT_64BIT: u32 = 0x80;
 const RO_COMPAT_GDT_CSUM: u32 = 0x10;
@@ -27,6 +28,10 @@ pub(crate) fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
         }
     }
     crc
+}
+
+fn wr32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 fn align4(n: usize) -> usize {
@@ -1649,6 +1654,371 @@ impl Ext {
             raw[26..28].copy_from_slice(&(links - 1).to_le_bytes());
             self.write_inode(ino, &mut raw)?;
         }
+        Ok(())
+    }
+
+    // ---- extended attributes (ext4) -------------------------------------
+    //
+    // Layout is the ext4 one: a 4-byte 0xEA020000 header at
+    // 128 + i_extra_isize with entries after it, or a whole block pointed to by
+    // i_file_acl whose 32-byte header is followed by the same entry list.
+    // Values live at the end of the area, `e_value_offs` counted from the first
+    // entry, and are padded to 4 bytes like EXT4_XATTR_SIZE().
+
+    fn xattr_ns_index(name: &str) -> Result<(u8, String)> {
+        let (ns, rest) = name.split_once('.').ok_or_else(|| {
+            Error::new(format!("ext: xattr name {name:?} needs a namespace prefix"))
+        })?;
+        let idx = match ns {
+            "user" => 1u8,
+            "trusted" => 4,
+            "security" => 6,
+            "system" => 7,
+            _ => {
+                return Err(Error::new(format!(
+                    "ext: unsupported xattr namespace {ns:?}; use user./trusted./security./system."
+                )))
+            }
+        };
+        if rest.is_empty() {
+            return Err(Error::new(format!("ext: xattr name {name:?} has an empty body")));
+        }
+        if rest.len() > 255 {
+            return Err(Error::new(format!("ext: xattr name {name:?} is longer than 255 bytes")));
+        }
+        if idx == 7 && rest == "data" {
+            return Err(Error::new(
+                "ext: system.data holds the inline-data tail and cannot be set directly",
+            ));
+        }
+        Ok((idx, rest.to_string()))
+    }
+
+    fn xattr_prefix(index: u8) -> &'static str {
+        match index {
+            1 => "user",
+            2 => "posix_acl_access",
+            3 => "posix_acl_default",
+            4 => "trusted",
+            6 => "security",
+            7 => "system",
+            _ => "unknown",
+        }
+    }
+
+    /// In the inode body `e_value_offs` is relative to the first entry; in an
+    /// external block it is relative to the block start (header included).
+    fn parse_xattr_entries(
+        buf: &[u8],
+        first: usize,
+        end: usize,
+        inline_body: bool,
+    ) -> Result<Vec<(u8, String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let mut pos = first;
+        while pos + 16 <= end {
+            let name_len = buf[pos] as usize;
+            let index = buf[pos + 1];
+            if name_len == 0 && index == 0 && rd_le32(buf, pos) == 0 {
+                break;
+            }
+            if pos + 16 + name_len > end {
+                return Err(Error::new("ext: malformed xattr entry"));
+            }
+            let offs = rd_le16(buf, pos + 2) as usize;
+            let inum = rd_le32(buf, pos + 4);
+            let size = rd_le32(buf, pos + 8) as usize;
+            if inum != 0 {
+                return Err(Error::new(
+                    "ext: xattr value stored in a separate inode is not supported",
+                ));
+            }
+            let name = String::from_utf8_lossy(&buf[pos + 16..pos + 16 + name_len]).to_string();
+            let abs = if inline_body { first + offs } else { offs };
+            if size > 0 && abs + size > end {
+                return Err(Error::new("ext: xattr value points outside its area"));
+            }
+            let value = if size > 0 { buf[abs..abs + size].to_vec() } else { Vec::new() };
+            out.push((index, name, value));
+            pos += (16 + name_len + 3) & !3;
+        }
+        Ok(out)
+    }
+
+    /// Every attribute on the inode, including the inline-data tail
+    /// (`system.data`), which callers must keep but never expose.
+    fn xattr_entries_raw(&self, inode: &[u8]) -> Result<Vec<(u8, String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let isz = inode.len();
+        if isz > 128 {
+            let extra = rd_le16(inode, 128) as usize;
+            if extra >= 4 && 128 + extra + 4 <= isz {
+                let hdr = 128 + extra;
+                if rd_le32(inode, hdr) == XATTR_MAGIC {
+                    out.extend(Self::parse_xattr_entries(inode, hdr + 4, isz, true)?);
+                }
+            }
+        }
+        let acl = rd_le32(inode, 104) as u64;
+        if acl != 0 {
+            let blk = self.read_block(acl)?;
+            if rd_le32(&blk, 0) == XATTR_MAGIC {
+                out.extend(Self::parse_xattr_entries(&blk, 32, blk.len(), false)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn xattr_block_csum(&self, blkno: u64, blk: &[u8]) -> u32 {
+        let mut c = crc32c(self.csum_seed(), &blkno.to_le_bytes());
+        c = crc32c(c, &blk[..16]);
+        c = crc32c(c, &[0u8; 4]);
+        c = crc32c(c, &blk[20..]);
+        c
+    }
+
+    fn seal_xattr_block(&self, blkno: u64, blk: &mut [u8]) {
+        if !self.metadata_csum() {
+            return;
+        }
+        wr32(blk, 16, 0);
+        let c = self.xattr_block_csum(blkno, blk);
+        wr32(blk, 16, c);
+    }
+
+    /// Drop one reference to an external xattr block; the last one frees it.
+    fn release_xattr_block(&self, acl: u64) -> Result<()> {
+        let mut blk = self.read_block(acl)?;
+        let rc = rd_le32(&blk, 4);
+        if rc > 1 {
+            wr32(&mut blk, 4, rc - 1);
+            self.seal_xattr_block(acl, &mut blk);
+            self.write_block(acl, &blk)?;
+        } else {
+            self.free_blocks(&[acl])?;
+        }
+        Ok(())
+    }
+
+    /// Pack entries into `cap` bytes: entry list grows from 0, values from the
+    /// end, at least 4 bytes of terminator kept after the last entry.
+    /// Per-entry hash used by e2fsprogs/kernel to spot shared blocks; a zero
+    /// hash makes `e2fsck` report "hash which is invalid". Name uses a
+    /// rotate-left-5 accumulate, values go in 32-bit little-endian words.
+    fn xattr_entry_hash(name: &str, value: &[u8]) -> u32 {
+        let mut hash: u32 = 0;
+        for &c in name.as_bytes() {
+            hash = (hash << 5) ^ (hash >> 27) ^ c as u32;
+        }
+        if !value.is_empty() {
+            let words = (value.len() + 3) / 4;
+            for i in 0..words {
+                let start = i * 4;
+                let mut w = [0u8; 4];
+                let n = (value.len() - start).min(4);
+                w[..n].copy_from_slice(&value[start..start + n]);
+                hash = (hash << 16) ^ (hash >> 16) ^ u32::from_le_bytes(w);
+            }
+        }
+        hash
+    }
+
+    /// `base` is the offset of the entry area inside the on-disk container:
+    /// 0 for the inode body (offsets are relative to the first entry) and 32
+    /// for an external block (offsets are relative to the block start, i.e.
+    /// they have to skip the 32-byte header).
+    fn pack_xattr(entries: &[(u8, String, Vec<u8>)], cap: usize, base: usize) -> Option<Vec<u8>> {
+        let mut area = vec![0u8; cap];
+        let mut p = 0usize;
+        let mut end = cap;
+        for (index, name, value) in entries {
+            let nlen = name.len();
+            let need_entry = (16 + nlen + 3) & !3;
+            let need_value = (value.len() + 3) & !3;
+            if p + need_entry + 4 > end || need_value > end {
+                return None;
+            }
+            end -= need_value;
+            if p + need_entry > end {
+                return None;
+            }
+            area[p] = nlen as u8;
+            area[p + 1] = *index;
+            area[p + 2..p + 4].copy_from_slice(&((base + end) as u16).to_le_bytes());
+            area[p + 4..p + 8].fill(0);
+            area[p + 8..p + 12].copy_from_slice(&(value.len() as u32).to_le_bytes());
+            area[p + 12..p + 16].copy_from_slice(&Self::xattr_entry_hash(name, value).to_le_bytes());
+            area[p + 16..p + 16 + nlen].copy_from_slice(name.as_bytes());
+            area[end..end + value.len()].copy_from_slice(value);
+            p += need_entry;
+        }
+        Some(area)
+    }
+
+    /// ext_attr (compat 0x8) and extra_isize (ro 0x40) have to be on for
+    /// e2fsprogs to look at inode-body attributes at all; images formatted by
+    /// older `qemu_fs mkfs` lacked both, so upgrade the superblock on demand.
+    fn ensure_xattr_features(&self) -> Result<()> {
+        let mut sb = self.read_sb()?;
+        let compat = rd_le32(&sb, 0x5c);
+        let ro = rd_le32(&sb, 0x64);
+        if compat & 0x8 != 0 && ro & 0x40 != 0 {
+            return Ok(());
+        }
+        wr32(&mut sb, 0x5c, compat | 0x8);
+        wr32(&mut sb, 0x64, ro | 0x40);
+        self.save_sb(&mut sb)
+    }
+
+    fn store_xattrs(&self, ino: u32, inode: &mut [u8], entries: Vec<(u8, String, Vec<u8>)>) -> Result<()> {
+        self.ensure_xattr_features()?;
+        let isz = inode.len();
+        let extra = if isz > 128 { rd_le16(inode, 128) as usize } else { 0 };
+        let body_start = if extra >= 4 { 128 + extra } else { isz };
+        let inline_cap = isz.saturating_sub(body_start + 4);
+        let acl = rd_le32(inode, 104) as u64;
+        let bs = self.block_size as usize;
+
+        if let Some(area) = Self::pack_xattr(&entries, inline_cap, 0) {
+            for b in inode[body_start..].iter_mut() {
+                *b = 0;
+            }
+            wr32(inode, body_start, XATTR_MAGIC);
+            inode[body_start + 4..body_start + 4 + area.len()].copy_from_slice(&area);
+            if acl != 0 {
+                self.release_xattr_block(acl)?;
+                inode[104..108].fill(0);
+                let blocks = rd_le32(inode, 28).saturating_sub((bs / 512) as u32);
+                inode[28..32].copy_from_slice(&blocks.to_le_bytes());
+            }
+        } else {
+            let area = Self::pack_xattr(&entries, bs - 32, 32).ok_or_else(|| {
+                Error::new("ext: xattrs do not fit in one block")
+            })?;
+            let mut blk = vec![0u8; bs];
+            wr32(&mut blk, 0, XATTR_MAGIC);
+            wr32(&mut blk, 4, 1);
+            wr32(&mut blk, 8, 1);
+            blk[32..32 + area.len()].copy_from_slice(&area);
+
+            let shared = if acl != 0 {
+                rd_le32(&self.read_block(acl)?, 4) > 1
+            } else {
+                false
+            };
+            let blkno = if acl != 0 && !shared {
+                acl
+            } else {
+                let fresh = self.alloc_blocks(1)?[0];
+                if acl != 0 {
+                    self.release_xattr_block(acl)?;
+                } else {
+                    let blocks = rd_le32(inode, 28) + (bs / 512) as u32;
+                    inode[28..32].copy_from_slice(&blocks.to_le_bytes());
+                }
+                fresh
+            };
+            self.seal_xattr_block(blkno, &mut blk);
+            self.write_block(blkno, &blk)?;
+            wr32(inode, 104, blkno as u32);
+            // the body copy is now redundant
+            if extra >= 4 {
+                for b in inode[body_start..].iter_mut() {
+                    *b = 0;
+                }
+            }
+        }
+        let t = now();
+        inode[12..16].copy_from_slice(&t.to_le_bytes());
+        self.write_inode(ino, inode)
+    }
+
+    /// Attribute names on `path`, namespace-qualified (`security.selinux`).
+    pub fn list_xattr(&self, path: &str) -> Result<Vec<String>> {
+        let ino = self.resolve_ino(path)?;
+        let inode = self.inode_raw(ino)?;
+        Ok(self
+            .xattr_entries_raw(&inode)?
+            .into_iter()
+            .filter(|(i, n, _)| !(*i == 7 && n.as_str() == "data"))
+            .map(|(i, n, _)| format!("{}.{}", Self::xattr_prefix(i), n))
+            .collect())
+    }
+
+    pub fn get_xattr(&self, path: &str, name: &str) -> Result<Vec<u8>> {
+        let (index, bare) = Self::xattr_ns_index(name)?;
+        let ino = self.resolve_ino(path)?;
+        let inode = self.inode_raw(ino)?;
+        for (i, n, v) in self.xattr_entries_raw(&inode)? {
+            if i == index && n == bare {
+                return Ok(v);
+            }
+        }
+        Err(Error::new(format!("ext: {path} has no xattr {name:?}")))
+    }
+
+    pub fn set_xattr(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
+        self.check_writable()?;
+        let (index, bare) = Self::xattr_ns_index(name)?;
+        let ino = self.resolve_ino(path)?;
+        let mut inode = self.inode_raw(ino)?;
+        let mut entries = self.xattr_entries_raw(&inode)?;
+        let mut done = false;
+        for e in entries.iter_mut() {
+            if e.0 == index && e.1 == bare {
+                e.2 = value.to_vec();
+                done = true;
+            }
+        }
+        if !done {
+            entries.push((index, bare, value.to_vec()));
+        }
+        self.store_xattrs(ino, &mut inode, entries)
+    }
+
+    pub fn remove_xattr(&self, path: &str, name: &str) -> Result<()> {
+        self.check_writable()?;
+        let (index, bare) = Self::xattr_ns_index(name)?;
+        let ino = self.resolve_ino(path)?;
+        let mut inode = self.inode_raw(ino)?;
+        let mut entries = self.xattr_entries_raw(&inode)?;
+        let before = entries.len();
+        entries.retain(|(i, n, _)| !(*i == index && *n == bare));
+        if entries.len() == before {
+            return Err(Error::new(format!("ext: {path} has no xattr {name:?}")));
+        }
+        self.store_xattrs(ino, &mut inode, entries)
+    }
+
+    /// Create a hard link: `dst` becomes another name for the inode of `src`.
+    pub fn link(&self, src: &str, dst: &str) -> Result<()> {
+        self.check_writable()?;
+        let (dparent, dname) = Self::split(dst);
+        Self::check_name(&dname)?;
+        let pino = self.resolve_ino(&dparent)?;
+        let sino = self.resolve_ino(src)?;
+        if self.lookup(pino, &dname)?.is_some() {
+            return Err(Error::new(format!("ext: {dst} already exists")));
+        }
+        let mut raw = self.inode_raw(sino)?;
+        let mode = rd_le16(&raw, 0);
+        if mode & S_IFMT == S_IFDIR {
+            return Err(Error::new("ext: hard links to directories are not supported"));
+        }
+        let ftype = match mode & S_IFMT {
+            S_IFLNK => 7u8,
+            0x2000 => 3, // S_IFCHR
+            0x6000 => 4, // S_IFBLK
+            0x1000 => 5, // S_IFIFO
+            0xc000 => 6, // S_IFSOCK
+            _ => 1,      // regular file
+        };
+        self.dir_insert(pino, &dname, sino, ftype)?;
+        let links = rd_le16(&raw, 26).saturating_add(1);
+        raw[26..28].copy_from_slice(&links.to_le_bytes());
+        let t = now();
+        raw[12..16].copy_from_slice(&t.to_le_bytes());
+        self.write_inode(sino, &mut raw)?;
         Ok(())
     }
 }
