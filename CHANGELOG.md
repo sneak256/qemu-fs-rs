@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0
+
+新增流式读取，读写大文件（如 3.9 GB `vmlinux`）不再需要整文件进内存。
+
+- `Filesystem.read_range(path, offset, length, follow=True)`：只读覆盖该范围的块，越界自动截断，偏移超出 EOF 返回空。
+- `Filesystem.open(path, follow=True)` 返回 `File`：`read(n)`（默认 1 MiB，内部 1 MiB 切片）、`seek(offset, whence=0/1/2)`、`tell()`、`size`、`chunks(n)`、迭代（每次 1 MiB）、`with` 上下文。
+- `Filesystem.stream(path, chunk_size=1048576)` 返回按块迭代器。
+- 各格式的范围读取：ext4 走 extent 树（含 legacy 间接块）按逻辑块定位，inline_data 与 fast symlink 直接切片；FAT 沿簇链跳过无关簇；NTFS 走 `$DATA` runlist（稀疏 run 填 0）；EROFS 未压缩布局用 `read_data`，压缩 inode 回退整文件解码后切片。
+- 内存实测：256 MiB ext4 文件以 4 MiB 块流式求和，进程峰值 RSS 37 MB；`File.read(1 MiB)` 循环结果与 `read_file()` 一致。
+- `extract()` 与 `read_file()` 行为未变，仍需整文件内存；README 已注明。
+- 新增 `t_stream_read`：8 MiB ext4 文件的范围读、尾部、越界、`seek`/`chunks`/`stream` 逐字节比对，以及 1 MiB FAT32 文件的 `read_range` 与流式读。
+- 全量 **612 passed / 0 failed**，PATH 含 `fsck.fat` 时 **624/0**。
+
 ## 1.2.0
 
 新增 ext4 扩展属性读写与硬链接创建；1.1.1 只提交未发布，其修复一并归入本版。

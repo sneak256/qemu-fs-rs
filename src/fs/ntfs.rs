@@ -639,6 +639,59 @@ impl Ntfs {
         Ok(Some(String::from_utf16_lossy(&units)))
     }
 
+    /// Range read over the $DATA runlist; resident and compressed streams fall
+    /// back to a full decode (compression units are not addressable).
+    fn read_stream_range(&self, a: &Attr, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if a.flags & FLAG_ENCRYPTED != 0 {
+            return Err(Error::new("ntfs: this stream is EFS-encrypted; decrypting needs the user's EFS key"));
+        }
+        let size = a.real_size;
+        if len == 0 || offset >= size {
+            return Ok(Vec::new());
+        }
+        let n = ((size - offset) as usize).min(len);
+        if !a.non_resident || a.flags & FLAG_COMPRESSED != 0 {
+            let all = self.read_stream(a)?;
+            let start = (offset as usize).min(all.len());
+            let end = (start + n).min(all.len());
+            return Ok(all[start..end].to_vec());
+        }
+        let cs = self.cluster_size as u64;
+        let mut out = Vec::with_capacity(n);
+        let mut vcn = 0u64;
+        for (lcn, count) in &a.runs {
+            let run_start = vcn * cs;
+            let run_end = run_start + *count * cs;
+            let s = offset.max(run_start);
+            let e = (offset + n as u64).min(run_end);
+            if s < e {
+                if *lcn == u64::MAX {
+                    out.resize(out.len() + (e - s) as usize, 0);
+                } else {
+                    let phys = *lcn * cs + (s - run_start);
+                    out.extend_from_slice(&read_vec(&*self.dev, phys, (e - s) as usize)?);
+                }
+            }
+            vcn += *count;
+            if run_end >= offset + n as u64 {
+                break;
+            }
+        }
+        out.truncate(n);
+        Ok(out)
+    }
+
+    pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let rec = self.resolve_record(path)?;
+        if rec.is_dir {
+            return Err(Error::new(format!("ntfs: {path} is a directory")));
+        }
+        match rec.attrs.iter().find(|a| a.kind == ATTR_DATA && a.name.is_empty()) {
+            Some(a) => self.read_stream_range(a, offset, len),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         let rec = self.resolve_record(path)?;
         if rec.is_dir {

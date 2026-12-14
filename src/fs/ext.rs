@@ -519,6 +519,62 @@ impl Ext {
         Ok(out)
     }
 
+    /// Logical size of an inode, clamped to the volume so a crafted `i_size`
+    /// cannot drive reads past the device.
+    pub(crate) fn inode_size(&self, inode: &[u8]) -> u64 {
+        let vol_bytes = self.blocks_count.saturating_mul(self.block_size as u64);
+        (rd_le32(inode, 4) as u64 | ((rd_le32(inode, 108) as u64) << 32)).min(vol_bytes)
+    }
+
+    /// Read `len` bytes at `offset` without materialising the whole file: only
+    /// the blocks covering the requested range are fetched.
+    pub(crate) fn inode_read_range(&self, inode: &[u8], offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mode = rd_le16(inode, 0) & S_IFMT;
+        let size = self.inode_size(inode);
+        if len == 0 || offset >= size {
+            return Ok(Vec::new());
+        }
+        let n = ((size - offset) as usize).min(len);
+        if mode == S_IFLNK && size < 60 && rd_le32(inode, 28) == 0 {
+            let start = 40 + offset as usize;
+            return Ok(inode[start..start + n].to_vec());
+        }
+        if rd_le32(inode, 32) & 0x1000_0000 != 0 {
+            let all = self.inline_payload(inode, size)?;
+            let start = offset as usize;
+            let end = (start + n).min(all.len());
+            return Ok(all[start.min(end)..end].to_vec());
+        }
+        let bs = self.block_size as u64;
+        let end = offset + n as u64;
+        let mut out = Vec::with_capacity(n);
+        let mut pos = offset;
+        while pos < end {
+            let lb = pos / bs;
+            let within = (pos % bs) as usize;
+            let take = ((bs - within as u64).min(end - pos)) as usize;
+            match self.block_map(inode, lb)? {
+                Some(p) => {
+                    let data = read_vec(&*self.dev, p * bs + within as u64, take)?;
+                    out.extend_from_slice(&data);
+                }
+                None => out.resize(out.len() + take, 0),
+            }
+            pos += take as u64;
+        }
+        out.truncate(n);
+        Ok(out)
+    }
+
+    pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let ino = self.resolve(path)?;
+        let raw = self.inode_raw(ino)?;
+        if rd_le16(&raw, 0) & S_IFMT == S_IFDIR {
+            return Err(Error::new(format!("ext: {path} is a directory")));
+        }
+        self.inode_read_range(&raw, offset, len)
+    }
+
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         let ino = self.resolve(path)?;
         let raw = self.inode_raw(ino)?;

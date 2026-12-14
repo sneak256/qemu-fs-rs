@@ -295,6 +295,46 @@ impl Fat {
         Ok(v)
     }
 
+    /// Range read: walks the cluster chain but only fetches the clusters that
+    /// overlap the requested range.
+    pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let (start, size, is_dir) = self.resolve(path)?;
+        if is_dir {
+            return Err(Error::new(format!("fat: {path} is a directory")));
+        }
+        if len == 0 || offset >= size {
+            return Ok(Vec::new());
+        }
+        let n = ((size - offset) as usize).min(len);
+        let cs = self.cluster_size as u64;
+        let mut c = start;
+        let mut guard = 0u32;
+        let mut skip = offset / cs;
+        while skip > 0 {
+            if self.is_eoc(c) || c < 2 || guard > 1_000_000 {
+                return Ok(Vec::new());
+            }
+            c = self.fat_entry(c)?;
+            skip -= 1;
+            guard += 1;
+        }
+        let mut within = (offset % cs) as usize;
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n && !self.is_eoc(c) && c >= 2 && guard < 1_000_000 {
+            let off = self.cluster_offset(c) + within as u64;
+            let take = (self.cluster_size as usize - within).min(n - out.len());
+            out.extend_from_slice(&read_vec(&*self.dev, off, take)?);
+            within = 0;
+            guard += 1;
+            if out.len() >= n {
+                break;
+            }
+            c = self.fat_entry(c)?;
+        }
+        out.truncate(n);
+        Ok(out)
+    }
+
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         let (cluster, size, is_dir) = self.resolve(path)?;
         if is_dir {

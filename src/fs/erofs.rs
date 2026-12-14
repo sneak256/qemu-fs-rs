@@ -1273,6 +1273,25 @@ impl Erofs {
         })
     }
 
+    /// Range read for uncompressed layouts; compressed inodes decode the whole
+    /// file because compression units are not independently seekable.
+    pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let ino = self.resolve(path)?;
+        if ino.mode & S_IFMT == S_IFDIR {
+            return Err(Error::new(format!("erofs: {path} is a directory")));
+        }
+        if len == 0 || offset >= ino.size {
+            return Ok(Vec::new());
+        }
+        if ino.layout == INODE_COMPRESSED_FULL || ino.layout == INODE_COMPRESSED_COMPACT {
+            let all = self.read_compressed(&ino)?;
+            let start = (offset as usize).min(all.len());
+            let end = (start + len).min(all.len());
+            return Ok(all[start..end].to_vec());
+        }
+        self.read_data(&ino, offset, len)
+    }
+
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         let ino = self.resolve(path)?;
         if ino.mode & S_IFMT == S_IFDIR {

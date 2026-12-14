@@ -146,7 +146,7 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 | | `.format_fs(fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=False)` | 在整个镜像上原地格式化，返回新的 `Filesystem`；必须可写，已有内容需 `force=True` |
 | `Partition` | `.index` `.scheme` `.kind` `.label` `.start` `.length` `.bootable` `.uuid` | |
 | | `.open()` / `.filesystem()` | 作为独立设备打开 |
-| `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_text()` `.walk(path, max_depth=2)` | 读取；`walk` 深度只接受 1..32 |
+| `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_range(path, offset, length)` `.open(path)` `.stream(path, chunk_size)` `.read_text()` `.walk(path, max_depth=2)` | 读取；`read_range`/`open`/`stream` 只取需要的块，大文件不再整读；`walk` 深度只接受 1..32 |
 | | `.streams()` `.read_stream()` `.read_link()` | NTFS ADS / 符号链接目标 |
 | | `.writable()` `.capabilities()` `.supports(op)` | `writable()` 表示当前打开方式可写；`capabilities()` 是格式级逐项支持（`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/xattr/link`）外加 `open_writable`，`supports(op)` 返回单项布尔值 |
 | | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | 创建/覆盖；mode/mtime 仅 ext4 持久化，FAT/NTFS 忽略 |
@@ -229,7 +229,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 599 passed, 0 failed；PATH 含 fsck.fat 时 611/0
+python3 tests/test_all.py        # 612 passed, 0 failed；PATH 含 fsck.fat 时 624/0
 ```
 
 覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 ext4 单组/多组格式化（1 MiB…4 GiB、1/8/32 块组）、FAT12/16/32 格式化与 2 MiB…256 MiB 自动选型、ext4↔FAT32/EROFS→FAT32 跨格式重写（返回类型、读写、重开、`e2fsck`/`fsck.fat`）、qcow2 原地格式化、`format_fs` 的 force 保护与 `backup` 触发、ext4 xattr 在覆盖写与 inline 转换后的保留、xattr API 的内联/外置块/收缩回内联与旧镜像特性位升级、`link()` 的共享 inode 与拒绝分支、硬链接同 inode 与双名读取、qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
@@ -241,7 +241,9 @@ python3 tests/test_all.py        # 599 passed, 0 failed；PATH 含 fsck.fat 时 
 - **写入没有崩溃一致性**：没有 dirty bit、写顺序屏障和 journal；断电可能留下泄漏簇或半写状态。写前请用 `backup=True` 或自行复制。
 - **qcow2 的 refcount 表不扩展**：表容量创建时固定，host 簇超出覆盖范围会报 `refcount table is too small`；refcount 块按需分配。快照删除/回滚不支持。
 - **不支持用 QEMU 同时写同一镜像**：本库在打开时用 `flock` + `F_GETLK` 检测已有占用并拒绝，但不会与 QEMU 协同写入；QEMU 在本库打开之后启动仍可能抢到锁，请先关闭 QEMU。
-- **`read_file()` 物化整文件**，没有可配置大小上限；读 3.9 GB `vmlinux` 会占 3.9 GB 内存。大文件请按已知偏移用 `Image.read(offset, size)` 分段读。
+- **流式读取**：`fs.read_range(path, offset, length)` 只取覆盖该范围的块；`with fs.open(path) as f:` 得到 `File`，支持 `read(n)`（默认 1 MiB，内部按 1 MiB 切片）、`seek`/`tell`、`chunks(n)`、迭代与 `stream(path, chunk_size)`。ext4 按 extent（含间接块）定位，FAT 走簇链跳过不相关簇，NTFS 走 $DATA runlist，EROFS 未压缩布局按块直读；EROFS 压缩 inode 与 NTFS 压缩流仍要整文件解码后切片（压缩单元不可独立寻址）。
+- **`read_file()` 仍会物化整文件**，读 3.9 GB `vmlinux` 会占 3.9 GB 内存；`extract()` 目前也是逐文件整读。大文件请用 `open()`/`stream()` 自己写盘。
+
 - **FAT/NTFS 创建忽略 mode/mtime**：它们没有 POSIX 权限；`extract` 仍会按文件系统报告的 mtime 还原宿主文件时间。
 - **元数据是字符串**：`info()` 的数值字段与 `Entry.mtime` 以字符串返回；`Entry.mode` 是含 `S_IFREG/S_IFDIR` 类型位的整数，比较权限请 `& 0o7777`。
 - **异常统一为 `RuntimeError`**：Python 侧没有细分 `FileNotFoundError` / `PermissionError`，需要按消息判断；错误文案会给出真实原因与支持列表。

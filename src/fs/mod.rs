@@ -1011,6 +1011,18 @@ impl FsKind {
         self.read_file_follow(path, true)
     }
 
+    /// Read at most `length` bytes starting at `offset`. Only the covering
+    /// blocks are fetched, so a multi-GB file never lands in memory at once.
+    pub fn read_range(&self, path: &str, offset: u64, length: usize, follow: bool) -> Result<Vec<u8>> {
+        let real = self.resolve(path, follow)?;
+        match self {
+            FsKind::Fat(f) => f.read_range(&real, offset, length),
+            FsKind::Ext(e) => e.read_range(&real, offset, length),
+            FsKind::Ntfs(n) => n.read_range(&real, offset, length),
+            FsKind::Erofs(e) => e.read_range(&real, offset, length),
+        }
+    }
+
     pub fn read_file_follow(&self, path: &str, follow: bool) -> Result<Vec<u8>> {
         let real = self.resolve(path, follow)?;
         match self {

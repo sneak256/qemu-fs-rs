@@ -1754,6 +1754,52 @@ def t_ext4_xattr_backup_sb():
             os.remove(work)
 
 
+def t_stream_read():
+    """Range/stream reads must return exactly the bytes of the file without
+    materialising it, on ext4 and FAT."""
+    print("stream read")
+    work = os.path.join(IMG, "_stream.img")
+    fat = os.path.join(IMG, "_stream_fat.img")
+    try:
+        q.mkfs(work, "ext4", size=64 << 20, label="STREAM")
+        payload = pattern(8 << 20, b"0123456789abcdef")
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_file("/big.bin", payload)
+        check("stream size", fs.stat("/big.bin").size == len(payload),
+              str(fs.stat("/big.bin").size))
+        check("stream range head", fs.read_range("/big.bin", 0, 4) == payload[:4])
+        mid = (1 << 20) + 17
+        check("stream range mid", fs.read_range("/big.bin", mid, 300) == payload[mid:mid + 300])
+        check("stream range tail", fs.read_range("/big.bin", len(payload) - 3, 99) == payload[-3:])
+        check("stream past eof", fs.read_range("/big.bin", len(payload) + 9, 16) == b"")
+        with fs.open("/big.bin") as f:
+            check("stream file size", f.size == len(payload), str(f.size))
+            check("stream file read", f.read(8) == payload[:8] and f.tell() == 8)
+            f.seek(1 << 20)
+            check("stream file seek", f.read(4) == payload[(1 << 20):(1 << 20) + 4])
+            f.seek(-4, 2)
+            check("stream file seek end", f.read(10) == payload[-4:])
+            f.seek(0)
+            check("stream file chunks", b"".join(f.chunks(1 << 20)) == payload)
+        got = b"".join(fs.stream("/big.bin", chunk_size=3 << 20))
+        check("stream api", got == payload, str(len(got)))
+        fs = None
+        gc.collect()
+
+        q.mkfs(fat, "fat32", size=64 << 20, label="SFAT")
+        payload = pattern(1 << 20, b"FATDATA!")
+        fs = q.open(fat, writable=True).filesystem()
+        fs.write_file("/f.bin", payload)
+        check("stream fat range", fs.read_range("/f.bin", 4000, 500) == payload[4000:4500])
+        check("stream fat stream", b"".join(fs.stream("/f.bin", chunk_size=100000)) == payload)
+        fs = None
+        gc.collect()
+    finally:
+        for f in (work, fat):
+            if os.path.exists(f):
+                os.remove(f)
+
+
 def t_qcow2_zero_cluster():
     """A zero cluster must read as zeros, never fall through to the backing file."""
     print("qcow2 zero cluster")
@@ -3563,6 +3609,7 @@ def main():
     t_ext4_link_api()
     t_ext4_xattr_lifecycle()
     t_ext4_xattr_backup_sb()
+    t_stream_read()
     t_qcow2_zero_cluster()
     t_fat12_subdir()
     t_fat_overwrite()

@@ -193,7 +193,170 @@ impl Partition {
             format!("partition{}", self.index),
         ));
         let k = fs::detect(dev).map_err(err)?;
-        Ok(Filesystem { kind_name: k.kind().to_string(), fs: k })
+        Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) })
+    }
+}
+
+/// Streaming reader over one file. `read(n)` fetches `n` bytes in 1 MiB
+/// slices, so a 3.9 GB file never has to fit in memory.
+#[pyclass(module = "qemu_fs")]
+pub struct File {
+    fs: Arc<FsKind>,
+    path: String,
+    pos: u64,
+    size: u64,
+}
+
+impl File {
+    fn read_chunk(&mut self, want: usize) -> Result<Option<Vec<u8>>, io::Error> {
+        if want == 0 || self.pos >= self.size {
+            return Ok(None);
+        }
+        let take = ((self.size - self.pos) as usize).min(want);
+        let data = self.fs.read_range(&self.path, self.pos, take, false)?;
+        if data.is_empty() {
+            self.pos = self.size;
+            return Ok(None);
+        }
+        self.pos += data.len() as u64;
+        Ok(Some(data))
+    }
+}
+
+#[pymethods]
+impl File {
+    /// File size in bytes.
+    #[getter]
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Current offset.
+    #[getter]
+    fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    fn tell(&self) -> u64 {
+        self.pos
+    }
+
+    /// Read up to `size` bytes (default 1 MiB; negative reads to EOF, which
+    /// re-creates the memory problem the streaming API exists to avoid).
+    #[pyo3(signature = (size=1048576))]
+    fn read(&mut self, size: i64) -> PyResult<Vec<u8>> {
+        let remaining = (self.size - self.pos) as usize;
+        let want = if size < 0 { remaining } else { (size as usize).min(remaining) };
+        let mut out = Vec::with_capacity(want.min(8 << 20));
+        let mut left = want;
+        while left > 0 {
+            let take = left.min(1 << 20);
+            match self.read_chunk(take) {
+                Ok(Some(b)) => {
+                    left -= b.len();
+                    out.extend_from_slice(&b);
+                }
+                Ok(None) => break,
+                Err(e) => return Err(err(e)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Iterate the file from the current offset in `chunk_size` blocks.
+    #[pyo3(signature = (chunk_size=1048576))]
+    fn chunks(&self, chunk_size: usize) -> FileChunks {
+        FileChunks {
+            fs: self.fs.clone(),
+            path: self.path.clone(),
+            pos: self.pos,
+            size: self.size,
+            chunk: chunk_size.max(1),
+        }
+    }
+
+    #[pyo3(signature = (offset, whence=0))]
+    fn seek(&mut self, offset: i64, whence: u8) -> PyResult<u64> {
+        let base = match whence {
+            0 => 0i64,
+            1 => self.pos as i64,
+            2 => self.size as i64,
+            _ => return Err(PyRuntimeError::new_err("seek: whence must be 0, 1 or 2")),
+        };
+        let want = base.saturating_add(offset);
+        if want < 0 {
+            return Err(PyRuntimeError::new_err("seek: negative position"));
+        }
+        self.pos = want as u64;
+        Ok(self.pos)
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self) -> PyResult<Option<Vec<u8>>> {
+        match self.read_chunk(1 << 20) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _t: Option<&Bound<'_, PyAny>>,
+        _v: Option<&Bound<'_, PyAny>>,
+        _tb: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.pos = self.size;
+        true
+    }
+
+    fn close(&mut self) {
+        self.pos = self.size;
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<File {:?} pos={} size={}>", self.path, self.pos, self.size)
+    }
+}
+
+/// Chunk iterator returned by `Filesystem.stream()` / `File.chunks()`.
+#[pyclass(module = "qemu_fs")]
+pub struct FileChunks {
+    fs: Arc<FsKind>,
+    path: String,
+    pos: u64,
+    size: u64,
+    chunk: usize,
+}
+
+#[pymethods]
+impl FileChunks {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self) -> PyResult<Option<Vec<u8>>> {
+        if self.pos >= self.size {
+            return Ok(None);
+        }
+        let take = ((self.size - self.pos) as usize).min(self.chunk);
+        match self.fs.read_range(&self.path, self.pos, take, false) {
+            Ok(data) if !data.is_empty() => {
+                self.pos += data.len() as u64;
+                Ok(Some(data))
+            }
+            Ok(_) => {
+                self.pos = self.size;
+                Ok(None)
+            }
+            Err(e) => Err(err(e)),
+        }
     }
 }
 
@@ -201,7 +364,7 @@ impl Partition {
 pub struct Filesystem {
     #[pyo3(get)]
     pub kind_name: String,
-    fs: FsKind,
+    fs: std::sync::Arc<FsKind>,
 }
 
 #[pymethods]
@@ -250,6 +413,44 @@ impl Filesystem {
     #[pyo3(signature = (path, follow=true))]
     fn read_file(&self, path: &str, follow: bool) -> PyResult<Vec<u8>> {
         self.fs.read_file_follow(path, follow).map_err(err)
+    }
+
+    /// Read `length` bytes at `offset` without loading the whole file. Only the
+    /// covering blocks are fetched, so this is the OOM-safe way to look at a
+    /// multi-GB file.
+    #[pyo3(signature = (path, offset, length, follow=true))]
+    fn read_range(&self, path: &str, offset: u64, length: usize, follow: bool) -> PyResult<Vec<u8>> {
+        self.fs.read_range(path, offset, length, follow).map_err(err)
+    }
+
+    /// Open a file as a streaming reader: `read(n)` never holds more than the
+    /// requested bytes, `chunks(n)` walks the file chunk by chunk.
+    #[pyo3(signature = (path, follow=true))]
+    fn open(&self, path: &str, follow: bool) -> PyResult<File> {
+        let real = self.fs.resolve(path, follow).map_err(err)?;
+        let st = self.fs.stat(&real).map_err(err)?;
+        if st.is_dir {
+            return Err(err(io::Error::new(format!("{path} is a directory"))));
+        }
+        Ok(File {
+            fs: self.fs.clone(),
+            path: real,
+            pos: 0,
+            size: st.size,
+        })
+    }
+
+    /// Iterate a file in `chunk_size` blocks; equivalent to `open(path).chunks()`.
+    #[pyo3(signature = (path, chunk_size=1048576, follow=true))]
+    fn stream(&self, path: &str, chunk_size: usize, follow: bool) -> PyResult<FileChunks> {
+        let f = self.open(path, follow)?;
+        Ok(FileChunks {
+            fs: f.fs,
+            path: f.path,
+            pos: f.pos,
+            size: f.size,
+            chunk: chunk_size.max(1),
+        })
     }
 
     /// Read a text file. `encoding` is any Python codec name (default UTF-8);
@@ -660,7 +861,7 @@ fn fs_from_dev(
             format!("partition{idx}"),
         ));
         let k = fs::detect_with(sub, opts).map_err(err)?;
-        return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
+        return Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) });
     }
     let mut found: Vec<(usize, FsKind)> = Vec::new();
     for p in partition::parse(&dev) {
@@ -681,10 +882,10 @@ fn fs_from_dev(
         )));
     }
     if let Some((_, k)) = found.pop() {
-        return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
+        return Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) });
     }
     let k = fs::detect_with(dev, opts).map_err(err)?;
-    Ok(Filesystem { kind_name: k.kind().to_string(), fs: k })
+    Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) })
 }
 
 /// Replay the journal on a temporary copy so a read-only image is never
@@ -855,6 +1056,8 @@ fn qemu_fs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Partition>()?;
     m.add_class::<Filesystem>()?;
     m.add_class::<Entry>()?;
+    m.add_class::<File>()?;
+    m.add_class::<FileChunks>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
     m.add_function(wrap_pyfunction!(mkfs, m)?)?;
     m.add_function(wrap_pyfunction!(probe, m)?)?;
