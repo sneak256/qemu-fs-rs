@@ -11,7 +11,7 @@
 - **文件系统读**：FAT12/16/32、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）
 - **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除（NTFS 删除除外）；`import_tree` / `extract` 整目录搬运，ext4 透传权限、mtime 与符号链接，不需要 root、不需要 FUSE
 - **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 在首次写入时生成稀疏、原子的 `.bak`；只读镜像回放日志自动在临时副本上做
-- **Python 原生 API + 随 wheel 安装的 CLI**
+- **Python 原生 API + 随 wheel 安装的 CLI**；**可从零格式化 ext4 / FAT12 / FAT16 / FAT32**
 - 纯 Rust 核心，无运行时依赖
 
 ## 安装
@@ -21,7 +21,7 @@
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
-python3 -m pip install dist/qemu_fs-1.0.0-cp38-abi3-manylinux_2_34_x86_64.whl
+python3 -m pip install dist/qemu_fs-1.1.0-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式（先建 venv，maturin develop 需要虚拟环境）
 python3 -m venv .venv && . .venv/bin/activate
@@ -106,18 +106,44 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 - `backup=True` 必须同时 `writable=True`，否则直接报错；不会在 `open` 时复制任何东西。第一次写入前用 `SEEK_DATA/SEEK_HOLE` 复制到唯一的临时文件，临时文件先按 `0600` 创建、复制完成后 `fchmod` 成源文件权限；`std::fs::copy` fallback 也先预创建 `0600` 临时文件，复制期间不会短暂变成默认 `0644`。成功后用 `renameat2(RENAME_NOREPLACE)` 原子安装为 `path.bak`（内核不支持时退回 `hard_link`），不会覆盖并发出现的 `.bak`，失败或中断不会留下可被误认成完整备份的 `.bak`（可能留下 `.bak.tmp.*`，需要手动清理）。`.bak` 已存在时，第一次写入会拒绝并提示先移走。
 - 只读镜像上 `filesystem(replay=True)` 会在系统临时目录复制一份、在副本上回放日志，打开后立即删除副本，原镜像不变；`replay_copy=False` 可退回“必须显式可写”的旧行为。
 
+## 格式化
+
+从零创建文件系统，不依赖 `mke2fs` / `mkfs.fat`，直接写镜像块。新文件只支持 raw；已有 raw/qcow2 也可以原地格式化。
+
+```python
+import qemu_fs
+
+# 新建 64 MiB raw 并格式化；size 只在新建时使用
+img = qemu_fs.mkfs("disk.raw", "ext4", size=64 << 20, label="ROOT")
+fs = img.filesystem()
+
+# 已有镜像原地格式化；已有文件系统/分区表/非零数据必须显式 force
+img = qemu_fs.open("disk.qcow2", writable=True, backup=True)
+fs = img.format_fs("fat32", label="DATA", force=True)
+```
+
+`ext4` 使用 4096 字节块、extent、filetype、large_file，不创建 journal / lost+found / metadata_csum；因此写路径不需要 journal 回放，现有 `ext4` 写入器可以直接维护它。`fat` 默认按镜像大小选择 FAT12/16/32，也可以显式传 `fat_bits=12/16/32`。格式化是破坏性操作：已有文件系统、分区表、或 raw 开头有非零数据时，不传 `force=True` 会拒绝。
+
+```bash
+qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
+qemu-fs mkfs disk.raw fat32 --size 64M --label DATA
+qemu-fs mkfs disk.img ext4 --force --label NEW
+```
+
 ## API
 
 | 对象 | 成员 | 说明 |
 |---|---|---|
 | 模块 | `open(path, format=None, *, writable=False, allow_backing=False, backup=False)` | 返回 `Image`；`format="auto"` 自动探测；qcow2 backing 需 `allow_backing=True`；`backup=True` 要求 `writable=True`，首次写入时生成稀疏、原子的 `.bak` |
 | | `probe(path)` / `supported_formats()` / `version()` | 探测、格式列表、版本 |
+| | `mkfs(path, fstype="ext4", *, size=None, label=None, block_size=None, fat_bits=None, force=False, backup=False)` | 新建或原地格式化 raw/qcow2；`size` 仅新建 raw 时使用；已有文件系统/分区表/非零数据需 `force=True` |
 | `Image` | `.format` `.size` `.path` `.info()` | 基本信息与格式元数据 |
 | | `.read(offset, size, *, allow_past_eof=False)` | 读虚拟磁盘字节；越界默认报错，`allow_past_eof=True` 补零 |
 | | `.read_sector(n, count=1)` `.read_all()` | 按 512 字节扇区 / 整体读取（≤1 GiB）；`read_sector` 同样严格越界 |
 | | `.write(offset, data)` | 镜像层原始写（qcow2 会做簇分配与 COW） |
 | | `.partitions()` `.slice(offset, length)` | 分区表 / 子视图 |
 | | `.filesystem(partition=None, replay=False, force=False, replay_copy=True)` | 打开文件系统；多分区候选时报错，需显式 `partition=N`；只读镜像回放自动用临时副本 |
+| | `.format_fs(fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=False)` | 在整个镜像上原地格式化，返回新的 `Filesystem`；必须可写，已有内容需 `force=True` |
 | `Partition` | `.index` `.scheme` `.kind` `.label` `.start` `.length` `.bootable` `.uuid` | |
 | | `.open()` / `.filesystem()` | 作为独立设备打开 |
 | `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_text()` `.walk(path, max_depth=2)` | 读取；`walk` 深度只接受 1..32 |
@@ -144,6 +170,7 @@ qemu-fs extract disk.img ./rootfs
 qemu-fs extract disk.img ./rootfs-chroot --allow-symlinks --allow-absolute-symlinks
 qemu-fs put disk.img ./host.conf /etc/host.conf --mode 600 --backup
 qemu-fs mkdir disk.img /etc/qemu-fs-demo --mode 755
+qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs --json ls disk.img /
 ```
 
@@ -184,7 +211,7 @@ qemu-fs-rs/
 │   ├── io.rs            # BlockDevice、FileDevice、SubDevice、flock/F_GETLK、字节序工具
 │   ├── format/          # 每个格式一个文件，对照 QEMU block/*.c
 │   ├── partition.rs     # MBR / GPT
-│   ├── fs/              # fat.rs、ext.rs、ext_write.rs、erofs.rs、ntfs.rs、mod.rs
+│   ├── fs/              # fat.rs、ext.rs、ext_write.rs、erofs.rs、ntfs.rs、mkfs.rs、mod.rs
 │   ├── py.rs            # PyO3 绑定
 │   ├── bin/qemu-fs.rs   # cargo 版 CLI
 │   └── lib.rs
@@ -202,10 +229,10 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 451 passed, 0 failed
+python3 tests/test_all.py        # 475 passed, 0 failed；PATH 含 fsck.fat 时 478/0
 ```
 
-覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
+覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 ext4 单组/多组格式化、FAT12/16/32 格式化、`format_fs` 的 force 保护、qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
 
 写路径用外部工具交叉验证：`fsck.fat -n`、`e2fsck -fn`、`ntfsls` / `ntfscat` / `ntfsfix` 均无报错。
 
@@ -221,6 +248,7 @@ python3 tests/test_all.py        # 451 passed, 0 failed
 - **extract 的元数据恢复仅 Unix**：Windows 构建时权限/时间恢复为空实现。
 - **宿主符号链接策略**：`overwrite=False` 时，宿主上已存在的文件或符号链接一律拒绝。`overwrite=True` 时，镜像中的普通文件不会覆盖宿主符号链接（`O_NOFOLLOW`）；镜像中的符号链接可以替换宿主链接本身，实现用 `unlinkat` 删除链接、再 `symlinkat` 创建，绝不跟随或写入链接目标。目录不能被文件或链接替换。
 - **extract 默认先做全树预检**：遇到已存在文件、宿主符号链接或禁用/逃逸的镜像链接时，会在写第一个字节前列出冲突并失败，最多列出 20 条，超出只显示剩余数量；同时按文件逻辑大小做一次保守的剩余空间检查，空间不足会在写前失败。预检不是原子操作：扫描通过后外部进程新建冲突路径，仍可能在写入中途失败；预检之后的磁盘 I/O 或权限错误也可能留下已完成的部分目录树。新建文件写失败时删除半截新文件；`overwrite=True` 写失败时先写同目录临时文件、成功后才 `rename` 覆盖，因此原目标保留、临时文件删除；如果进程被 SIGKILL 硬杀，可能留下 `.qfs-tmp-*` 临时文件，需要手动清理。错误会给出路径、已写字节/总字节和清理结果；已完成的其他文件不会回滚，也没有 continue 或逐项失败清单。
+- **格式化范围**：`ext4` 只支持 4096 字节块，不创建 journal / lost+found / metadata_csum；`format_fs` 格式化整个镜像，不处理分区表内部的分区。格式化会覆盖目标，已有文件系统/分区表/非零数据必须 `force=True`。
 - **`read_text()` 解码是严格的**：`encoding=` 接受任意 Python 编解码器（如 `gbk`），默认 UTF-8；非法字节抛 `UnicodeDecodeError`，不再静默替换成 `�`。
 - **没有上下文管理器**：`with qemu_fs.open(...)` 目前不可用；文件句柄和写锁靠对象释放（CPython 引用计数/GC）。需要确定性释放时显式 `del img` 并 `gc.collect()`。
 - **`create()` / `write_file()` 只接受 bytes-like**：传 `str` 会得到明确 error，请先 `encode()` 或用 `write_text()`。

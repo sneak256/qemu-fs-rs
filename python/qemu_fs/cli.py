@@ -162,6 +162,30 @@ def _cmd_put(args):
     print(f"wrote {args.source} to {args.dest}")
 
 
+def _size(text):
+    text = str(text).strip().lower()
+    mult = 1
+    if text.endswith("k") or text.endswith("m") or text.endswith("g"):
+        mult = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[text[-1]]
+        text = text[:-1]
+    return int(text) * mult
+
+
+def _cmd_mkfs(args):
+    img = qemu_fs.mkfs(
+        args.image,
+        args.fstype,
+        size=_size(args.size) if args.size else None,
+        label=args.label,
+        block_size=args.block_size,
+        fat_bits=args.fat_bits,
+        force=args.force,
+        backup=args.backup,
+    )
+    fs = img.filesystem()
+    print(f"formatted {args.image}: {fs.kind_name}")
+
+
 def _cmd_mkdir(args):
     img = qemu_fs.open(args.image, format=args.format, writable=True, backup=args.backup,
                        allow_backing=args.allow_backing)
@@ -236,6 +260,17 @@ def main(argv=None):
     q.add_argument("--mtime", type=int, default=None, help="mtime in Unix seconds")
     q.add_argument("--backup", action="store_true", help="write image.bak before modifying")
     q.set_defaults(func=_cmd_put)
+
+    q = sub.add_parser("mkfs", help="format a raw disk image as ext4 or FAT")
+    q.add_argument("image")
+    q.add_argument("fstype", choices=["ext4", "fat", "fat12", "fat16", "fat32"])
+    q.add_argument("--size", help="size for a new raw image, e.g. 64M (only when creating)")
+    q.add_argument("--label", default=None)
+    q.add_argument("--block-size", type=int, default=None, help="ext4 block size (4096 only)")
+    q.add_argument("--fat-bits", type=int, choices=[12, 16, 32], default=None)
+    q.add_argument("--force", action="store_true", help="overwrite an existing filesystem/partition table")
+    q.add_argument("--backup", action="store_true", help="copy image.bak before the first write")
+    q.set_defaults(func=_cmd_mkfs)
 
     q = sub.add_parser("mkdir", help="create a directory")
     q.add_argument("image")

@@ -884,6 +884,99 @@ def t_extract_replace_host_symlink():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def t_mkfs_ext4():
+    print("mkfs ext4")
+    td = tempfile.mkdtemp(prefix="qfs_mkfs_ext4_", dir=os.path.expanduser("~"))
+    path = os.path.join(td, "disk.raw")
+    try:
+        img = q.mkfs(path, "ext4", size=64 << 20, label="QFS")
+        fs = img.filesystem()
+        check("mkfs ext4 opens", fs.kind_name == "ext4", fs.kind_name)
+        check("mkfs ext4 empty root", fs.ls("/") == [])
+        check("mkfs ext4 volume label", fs.info().get("volume_name") == "QFS", str(fs.info().get("volume_name")))
+        fs.mkdir("/etc", mode=0o755)
+        fs.write_text("/etc/hostname", "box\n")
+        check("mkfs ext4 write/read", fs.read_text("/etc/hostname") == "box\n")
+        fs = None
+        img = None
+        gc.collect()
+        if _which("e2fsck"):
+            rc, out = _run(["e2fsck", "-fn", path], rc=True)
+            check("mkfs ext4 e2fsck clean", rc == 0, out[-120:])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_mkfs_ext4_groups():
+    print("mkfs ext4 multiple groups")
+    td = tempfile.mkdtemp(prefix="qfs_mkfs_groups_", dir=os.path.expanduser("~"))
+    path = os.path.join(td, "disk.raw")
+    try:
+        img = q.mkfs(path, "ext4", size=256 << 20, label="GROUPS")
+        fs = img.filesystem()
+        check("mkfs ext4 multi-group opens", fs.kind_name == "ext4")
+        check("mkfs ext4 multi-group 2 groups", fs.info().get("groups") == "2", str(fs.info().get("groups")))
+        fs.write_text("/hello.txt", "hello\n")
+        check("mkfs ext4 multi-group write/read", fs.read_text("/hello.txt") == "hello\n")
+        fs = None
+        img = None
+        gc.collect()
+        if _which("e2fsck"):
+            rc, out = _run(["e2fsck", "-fn", path], rc=True)
+            check("mkfs ext4 multi-group e2fsck clean", rc == 0, out[-120:])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_mkfs_fat():
+    print("mkfs fat")
+    td = tempfile.mkdtemp(prefix="qfs_mkfs_fat_", dir=os.path.expanduser("~"))
+    try:
+        for fstype, size, want in [
+            ("fat32", 64 << 20, "FAT32"),
+            ("fat16", 16 << 20, "FAT16"),
+            ("fat12", 2 << 20, "FAT12"),
+        ]:
+            path = os.path.join(td, fstype + ".raw")
+            img = q.mkfs(path, fstype, size=size, label="QFS")
+            fs = img.filesystem()
+            check(f"mkfs {fstype} opens", fs.info().get("type") == want,
+                  str(fs.info().get("type")))
+            check(f"mkfs {fstype} empty root", fs.ls("/") == [])
+            check(f"mkfs {fstype} label", fs.info().get("label") == "QFS",
+                  str(fs.info().get("label")))
+            fs.write_text("/hello.txt", "hello\n")
+            check(f"mkfs {fstype} write/read", fs.read_text("/hello.txt") == "hello\n")
+            fs = None
+            img = None
+            gc.collect()
+            if _which("fsck.fat"):
+                rc, out = _run(["fsck.fat", "-n", path], rc=True)
+                check(f"mkfs {fstype} fsck.fat clean", rc == 0, out[-120:])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_mkfs_force():
+    print("mkfs force")
+    td = tempfile.mkdtemp(prefix="qfs_mkfs_force_", dir=os.path.expanduser("~"))
+    path = os.path.join(td, "disk.raw")
+    try:
+        q.mkfs(path, "fat32", size=64 << 20)
+        img = q.open(path, writable=True)
+        try:
+            img.format_fs("ext4")
+        except RuntimeError as e:
+            check("format_fs refuses existing fs", "force=True" in str(e), str(e)[:100])
+        else:
+            check("format_fs refuses existing fs", False, "no error")
+        fs = img.format_fs("ext4", label="NEW", force=True)
+        check("format_fs force replaces fs", fs.kind_name == "ext4", fs.kind_name)
+        check("format_fs new label", fs.info().get("volume_name") == "NEW")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def t_backup_lazy_sparse():
     """backup=True must not copy at open, must keep holes, and must not
     mistake a partial temp copy for a complete .bak."""
@@ -2927,6 +3020,10 @@ def main():
     t_extract_write_error_cleanup()
     t_extract_space_preflight()
     t_backup_lazy_sparse()
+    t_mkfs_ext4()
+    t_mkfs_ext4_groups()
+    t_mkfs_fat()
+    t_mkfs_force()
     t_write_ext4_fragmented()
     t_ntfs_compressed_read()
     t_ntfs_lznt1()

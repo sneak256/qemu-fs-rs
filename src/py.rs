@@ -2,7 +2,7 @@
 //! Python bindings (PyO3).
 
 use crate::format;
-use crate::fs::{self, ext::OpenOptions as ExtOpenOptions, FsKind};
+use crate::fs::{self, ext::OpenOptions as ExtOpenOptions, mkfs as mkfs_impl, FsKind};
 
 fn qemu_fs_ext_opts(replay: bool, force: bool) -> ExtOpenOptions {
     ExtOpenOptions { replay_journal: replay, force }
@@ -413,6 +413,30 @@ impl Filesystem {
     }
 }
 
+fn format_opts(label: Option<&str>, block_size: Option<u32>, fat_bits: Option<u32>) -> mkfs_impl::FormatOptions {
+    mkfs_impl::FormatOptions {
+        label: label.unwrap_or("QEMUFS").to_string(),
+        block_size: block_size.unwrap_or(4096),
+        fat_bits,
+        uuid: None,
+    }
+}
+
+fn occupied_fs(dev: &Arc<dyn BlockDevice>) -> Option<String> {
+    let parts = partition::parse(dev);
+    if !parts.is_empty() {
+        return Some(format!("partition table ({} partitions)", parts.len()));
+    }
+    if let Ok(k) = fs::detect(dev.clone()) {
+        return Some(k.kind().to_string());
+    }
+    let mut head = [0u8; 4096];
+    if dev.read_at(&mut head, 0).is_ok() && head.iter().any(|&b| b != 0) {
+        return Some("non-zero data".to_string());
+    }
+    None
+}
+
 #[pyclass(module = "qemu_fs")]
 pub struct Image {
     dev: Arc<dyn BlockDevice>,
@@ -544,6 +568,34 @@ impl Image {
         }
     }
 
+    /// Format the whole image as ext4 or FAT. Destructive: an existing
+    /// filesystem or partition table must be acknowledged with force=True.
+    #[pyo3(signature = (fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=false))]
+    fn format_fs(
+        &self,
+        fstype: &str,
+        label: Option<&str>,
+        block_size: Option<u32>,
+        fat_bits: Option<u32>,
+        force: bool,
+    ) -> PyResult<Filesystem> {
+        if !self.dev.writable() {
+            return Err(PyRuntimeError::new_err(
+                "format_fs requires an image opened with writable=True",
+            ));
+        }
+        if let Some(what) = occupied_fs(&self.dev) {
+            if !force {
+                return Err(PyRuntimeError::new_err(format!(
+                    "image already contains {what}; pass force=True to overwrite it"
+                )));
+            }
+        }
+        let opts = format_opts(label, block_size, fat_bits);
+        mkfs_impl::format(self.dev.as_ref(), fstype, &opts).map_err(err)?;
+        fs_from_dev(self.dev.clone(), None, ExtOpenOptions::default())
+    }
+
     /// Raw bytes of the underlying device.
     fn read_all(&self) -> PyResult<Vec<u8>> {
         let size = self.dev.size() as usize;
@@ -645,6 +697,67 @@ fn replay_on_copy(
 }
 
 #[pyfunction]
+#[pyo3(signature = (path, fstype="ext4", *, size=None, label=None, block_size=None, fat_bits=None, force=false, backup=false))]
+fn mkfs(
+    path: &str,
+    fstype: &str,
+    size: Option<u64>,
+    label: Option<&str>,
+    block_size: Option<u32>,
+    fat_bits: Option<u32>,
+    force: bool,
+    backup: bool,
+) -> PyResult<Image> {
+    let p = std::path::Path::new(path);
+    let created = !p.exists();
+    if created {
+        let size = size.ok_or_else(|| {
+            PyRuntimeError::new_err("mkfs needs size=<bytes> when creating a new raw image")
+        })?;
+        if size == 0 {
+            return Err(PyRuntimeError::new_err("mkfs size must be greater than zero"));
+        }
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+            .map_err(|e| PyRuntimeError::new_err(format!("cannot create {path}: {e}")))?;
+        f.set_len(size)
+            .map_err(|e| PyRuntimeError::new_err(format!("cannot size {path}: {e}")))?;
+    } else if size.is_some() {
+        return Err(PyRuntimeError::new_err(
+            "mkfs size= is only used when creating a new raw image",
+        ));
+    }
+    let fmt_name = if created {
+        "raw".to_string()
+    } else {
+        format::probe(path)
+            .map_err(err)?
+            .first()
+            .map(|x| x.format.to_string())
+            .ok_or_else(|| PyRuntimeError::new_err("cannot detect image format"))?
+    };
+    let dev: Arc<dyn BlockDevice> =
+        format::open_ext_opts(path, Some(&fmt_name), true, false).map_err(err)?;
+    if !force {
+        if let Some(what) = occupied_fs(&dev) {
+            return Err(PyRuntimeError::new_err(format!(
+                "image already contains {what}; pass force=True to overwrite it"
+            )));
+        }
+    }
+    let dev: Arc<dyn BlockDevice> = if backup {
+        Arc::new(BackupDevice::new(dev, std::path::PathBuf::from(path)))
+    } else {
+        dev
+    };
+    let opts = format_opts(label, block_size, fat_bits);
+    mkfs_impl::format(dev.as_ref(), fstype, &opts).map_err(err)?;
+    Ok(Image { dev, path: path.to_string(), format: fmt_name })
+}
+
+#[pyfunction]
 #[pyo3(signature = (path, format=None, *, writable=false, allow_backing=false, backup=false))]
 fn open(
     path: &str,
@@ -711,6 +824,7 @@ fn qemu_fs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Filesystem>()?;
     m.add_class::<Entry>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
+    m.add_function(wrap_pyfunction!(mkfs, m)?)?;
     m.add_function(wrap_pyfunction!(probe, m)?)?;
     m.add_function(wrap_pyfunction!(supported_formats, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;

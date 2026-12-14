@@ -28,6 +28,13 @@ fn usage() -> ExitCode {
          \x20 cat <file:/path>                 write a file to stdout\n\
          \x20 walk <file[:path]> [--depth N]   recursive listing\n\
          \x20 fsinfo <file[:path]>             filesystem superblock metadata\n\
+         \x20 mkfs <file> <ext4|fat|fat12|fat16|fat32>  format a raw image\n\
+         \x20   --size N                          size for a new raw image (K/M/G)\n\
+         \x20   --label TEXT                      volume label\n\
+         \x20   --fat-bits 12|16|32              force FAT type\n\
+         \x20   --block-size 4096                ext4 block size\n\
+         \x20   --backup                          create image.bak before formatting\n\
+         \x20   --force                           overwrite existing filesystem/data\n\
          \x20   --replay-journal                  replay committed jbd2 blocks\n\
          \x20   --force-replay                   replay even if journal checksums fail\n\
          \n\
@@ -58,6 +65,11 @@ fn main() -> ExitCode {
     let mut replay = false;
     let mut force = false;
     let mut allow_backing = false;
+    let mut size_arg: Option<String> = None;
+    let mut label_arg: Option<String> = None;
+    let mut fat_bits_arg: Option<u32> = None;
+    let mut block_size_arg: Option<u32> = None;
+    let mut backup = false;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -81,6 +93,26 @@ fn main() -> ExitCode {
             }
             "--allow-backing" => {
                 allow_backing = true;
+                i += 1;
+            }
+            "--size" if i + 1 < args.len() => {
+                size_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--label" if i + 1 < args.len() => {
+                label_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--fat-bits" if i + 1 < args.len() => {
+                fat_bits_arg = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--block-size" if i + 1 < args.len() => {
+                block_size_arg = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--backup" => {
+                backup = true;
                 i += 1;
             }
             "--depth" if i + 1 < args.len() => {
@@ -238,7 +270,88 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+    } else if cmd == "mkfs" {
+        if pos.len() < 2 {
+            return usage();
+        }
+        let path = &pos[0];
+        let fstype = &pos[1];
+        let mut created = false;
+        if !std::path::Path::new(path).exists() {
+            let size = match size_arg.as_deref().and_then(parse_size) {
+                Some(n) if n > 0 => n,
+                _ => {
+                    eprintln!("error: mkfs needs --size for a new raw image");
+                    return ExitCode::from(1);
+                }
+            };
+            let f = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(f) => f,
+                Err(e) => { eprintln!("error: cannot create {path}: {e}"); return ExitCode::from(1); }
+            };
+            if let Err(e) = f.set_len(size) {
+                eprintln!("error: cannot size {path}: {e}");
+                return ExitCode::from(1);
+            }
+            created = true;
+        } else if size_arg.is_some() {
+            eprintln!("error: --size is only used when creating a new raw image");
+            return ExitCode::from(1);
+        }
+        let fmt_name = if created {
+            "raw".to_string()
+        } else {
+            match format::probe(path) {
+                Ok(v) => v.first().map(|x| x.format.to_string()).unwrap_or_default(),
+                Err(e) => { eprintln!("error: {e}"); return ExitCode::from(1); }
+            }
+        };
+        let dev = match format::open_ext_opts(path, Some(&fmt_name), true, false) {
+            Ok(d) => d,
+            Err(e) => { eprintln!("error: {e}"); return ExitCode::from(1); }
+        };
+        if !force {
+            if !partition::parse(&dev).is_empty() {
+                eprintln!("error: image has a partition table; pass --force to overwrite");
+                return ExitCode::from(1);
+            }
+            if let Ok(k) = fs::detect(dev.clone()) {
+                eprintln!("error: image already contains {}; pass --force to overwrite", k.kind());
+                return ExitCode::from(1);
+            }
+            let mut head = [0u8; 4096];
+            if dev.read_at(&mut head, 0).is_ok() && head.iter().any(|&b| b != 0) {
+                eprintln!("error: image contains non-zero data; pass --force to overwrite");
+                return ExitCode::from(1);
+            }
+        }
+        let dev: Arc<dyn qemu_fs::BlockDevice> = if backup {
+            Arc::new(qemu_fs::io::BackupDevice::new(dev, std::path::PathBuf::from(path)))
+        } else {
+            dev
+        };
+        let opts = fs::mkfs::FormatOptions {
+            label: label_arg.clone().unwrap_or_else(|| "QEMUFS".to_string()),
+            block_size: block_size_arg.unwrap_or(4096),
+            fat_bits: fat_bits_arg,
+            uuid: None,
+        };
+        match fs::mkfs::format(dev.as_ref(), fstype, &opts) {
+            Ok(()) => { println!("formatted {path}: {fstype}"); ExitCode::SUCCESS }
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        }
     } else {
         usage()
     }
+}
+
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num, mult) = match s.as_bytes().last().copied() {
+        Some(b'k') => (&s[..s.len() - 1], 1u64 << 10),
+        Some(b'm') => (&s[..s.len() - 1], 1u64 << 20),
+        Some(b'g') => (&s[..s.len() - 1], 1u64 << 30),
+        _ => (s.as_str(), 1),
+    };
+    num.parse::<u64>().ok().map(|n| n * mult)
 }

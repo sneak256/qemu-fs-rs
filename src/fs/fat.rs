@@ -53,9 +53,13 @@ impl Fat {
         let total32 = rd_le32(&b, 32) as u64;
         let fat32 = rd_le32(&b, 36) as u32;
         let root_cluster = rd_le32(&b, 44);
-        let label = String::from_utf8_lossy(&b[71..82]).trim().to_string();
+        let label = if fat16 == 0 {
+            String::from_utf8_lossy(&b[71..82]).trim().to_string()
+        } else {
+            String::from_utf8_lossy(&b[43..54]).trim().to_string()
+        };
         let oem = String::from_utf8_lossy(&b[3..11]).trim().to_string();
-        let serial = rd_le32(&b, 39);
+        let serial = if fat16 == 0 { rd_le32(&b, 67) } else { rd_le32(&b, 39) };
         if bytes_per_sector != 512 && bytes_per_sector != 1024 && bytes_per_sector != 2048 && bytes_per_sector != 4096 {
             return Err(Error::new("fat: bad bytes_per_sector"));
         }

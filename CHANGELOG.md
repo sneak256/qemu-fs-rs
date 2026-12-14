@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0
+
+新增从零格式化 ext4 和 FAT12/16/32，不依赖 e2fsprogs/dosfstools。
+
+- `qemu_fs.mkfs(path, fstype, size=..., label=..., force=...)`：新建 raw 或原地格式化已有 raw/qcow2；已有文件系统、分区表或非零数据必须 `force=True`。
+- `Image.format_fs(...)`：对已打开的可写镜像原地格式化，返回新的 `Filesystem`。
+- ext4：4 KiB 块、extent、filetype、large_file，主/备份 superblock 与 GDT、每组 bitmap/inode table；支持多块组，e2fsck 干净。刻意不创建 journal / lost+found / metadata_csum。
+- FAT：标准 boot sector、双 FAT、FAT32 FSInfo/备份 boot、FAT12/16 固定根目录；自动按镜像大小选 FAT12/16/32，也可显式 `fat_bits`。
+- Python CLI 与 Rust 二进制 CLI 均新增 `qemu-fs mkfs` 子命令；`--size` 支持 `K/M/G` 后缀。
+- 顺带修正 FAT16/12 卷标读取偏移（boot sector 43）与 FAT16/12 serial 偏移（39），FAT32 仍为 71/67。
+- 新增 ext4 单组/多组、FAT12/16/32 格式化与 force 保护测试；全量 **475 passed / 0 failed**，PATH 含 `fsck.fat` 时额外 3 条 FAT 校验为 **478/0**。
+
 ## 1.0.0
 
 第一个正式版本。基于 0.10.6 的收口结果冻结发布：备份延迟/稀疏/权限、`extract` 全树预检与覆盖写保护、格式级 capabilities 均已落地，主路径不再有已知 P1/P2 阻塞项。

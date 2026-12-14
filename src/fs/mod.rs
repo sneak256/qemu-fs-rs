@@ -5,6 +5,7 @@ pub mod erofs;
 pub mod ext;
 pub mod ext_write;
 pub mod fat;
+pub mod mkfs;
 pub mod ntfs;
 
 use crate::io::*;
