@@ -21,7 +21,7 @@
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
-python3 -m pip install dist/qemu_fs-0.10.6-cp38-abi3-manylinux_2_34_x86_64.whl
+python3 -m pip install dist/qemu_fs-1.0.0-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式（先建 venv，maturin develop 需要虚拟环境）
 python3 -m venv .venv && . .venv/bin/activate

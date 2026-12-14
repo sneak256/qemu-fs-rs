@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.0
+
+第一个正式版本。基于 0.10.6 的收口结果冻结发布：备份延迟/稀疏/权限、`extract` 全树预检与覆盖写保护、格式级 capabilities 均已落地，主路径不再有已知 P1/P2 阻塞项。
+
+### 发布范围
+
+- 12 种镜像格式读取；qcow2 支持压缩簇、扩展 L2、backing 链、快照元数据、簇分配/引用计数/COW 写。
+- FAT/ext4/NTFS/EROFS 读取；FAT/ext4/NTFS 文件、目录、覆盖写、删除（NTFS 删除除外）；`import_tree` / `extract` 整树搬运。
+- `backup=True` 首次写入才创建稀疏 `.bak`，权限不宽于源文件，`renameat2(RENAME_NOREPLACE)` 安装；`writable=True` 仍用 `flock` 与 `F_GETLK` 做并发写保护。
+- `extract` 覆盖写先写同目录临时文件，成功后才替换；失败保留原目标并给出真实清理状态。空间不足在创建目标前列出需要/可用字节。
+- `capabilities()` / `supports()` 区分格式能力与当前 `open_writable`；NTFS `remove` 明确不支持。
+- 全量 **451 passed / 0 failed**；wheel 内置 `qemu-fs` 与 `python -m qemu_fs` 两个 CLI。
+
+### 已知边界（正式版仍保留）
+
+- 写入没有崩溃一致性；断电可能留下泄漏簇或半写状态，写前用 `backup=True` 或外部复制。
+- `extract` 不整树回滚，失败时已完成的其他文件保留；SIGKILL 可能留下 `.qfs-tmp-*` / `.bak.tmp.*`。
+- 上下文管理器未实现；`read_file()` 整文件物化；Python 异常统一 `RuntimeError`；元数据以字符串返回。
+- 仅构建 `manylinux_2_34 x86_64` wheel；GPL-2.0-or-later。
+
 ## 0.10.6
 
 只收口 0.10.5 复核的 P3 小尾巴，不扩大范围。
