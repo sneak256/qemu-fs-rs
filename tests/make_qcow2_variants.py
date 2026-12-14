@@ -6,9 +6,14 @@
   refcounts 2 on that L2 and on every data cluster.
 - qcow2_sparse_l1.img: 1 GiB virtual disk with l1_size=2 and the second L1
   entry left at zero (legal sparse L1); only header/L1/refcount clusters exist.
+- qcow2_ext4_snap_multi.img: three inline snapshots (extra 24/16/8)
+  sharing the current L2 table, refcount 4.
 - qcow2_full_512.img: 512-byte clusters, all 256 host clusters allocated
   (refcount 1), guest clusters 0..244 mapped; writing guest cluster 256 has
   to allocate a second refcount block.
+- qcow2_multi_l1.img: 1 GiB virtual disk, l1_size=2, two different L2
+  tables (one per L1 entry), an extra=8 snapshot sharing both; low cluster
+  reads "A", the cluster at 512 MiB reads "B".
 """
 import struct
 import sys
@@ -184,6 +189,49 @@ def multi_snapshot(img, specs):
     return bytes(b)
 
 
+def multi_l1():
+    cs = 65536
+    size = 1 << 30
+    l1_off = cs
+    l2a = 2 * cs
+    l2b = 3 * cs
+    da = 4 * cs
+    db = 5 * cs
+    rc_tbl = 6 * cs
+    rc_blk = 7 * cs
+    snap_l1 = 8 * cs
+    snap_hdr = 9 * cs
+    out = bytearray(10 * cs)
+    hdr = struct.pack(">4sIQIIQIIQQIIQ", b"QFI\xfb", 2, 0, 0, 16, size, 0,
+                      2, l1_off, rc_tbl, 1, 1, snap_hdr)
+    out[0:len(hdr)] = hdr
+    struct.pack_into(">Q", out, l1_off, l2a)
+    struct.pack_into(">Q", out, l1_off + 8, l2b)
+    struct.pack_into(">Q", out, l2a, da)
+    struct.pack_into(">Q", out, l2b, db)
+    out[da:da + cs] = b"A" * cs
+    out[db:db + cs] = b"B" * cs
+    struct.pack_into(">Q", out, snap_l1, l2a)
+    struct.pack_into(">Q", out, snap_l1 + 8, l2b)
+    # inline snapshot entry: extra=8, header vm_state=0, large vm_state=4096
+    struct.pack_into(">Q", out, snap_hdr, snap_l1)
+    struct.pack_into(">I", out, snap_hdr + 8, 2)
+    struct.pack_into(">H", out, snap_hdr + 12, 4)   # id "snap"
+    struct.pack_into(">H", out, snap_hdr + 14, 6)   # name "legacy"
+    struct.pack_into(">I", out, snap_hdr + 16, 1700000000)
+    struct.pack_into(">I", out, snap_hdr + 36, 8)
+    struct.pack_into(">Q", out, snap_hdr + 40, 4096)
+    struct.pack_into(">4s", out, snap_hdr + 48, b"snap")
+    struct.pack_into(">6s", out, snap_hdr + 52, b"legacy")
+    struct.pack_into(">Q", out, rc_tbl, rc_blk)
+    _set_rc_block(out, rc_blk, {
+        0: 1, 1: 1, rc_tbl // cs: 1, rc_blk // cs: 1,
+        snap_l1 // cs: 1, snap_hdr // cs: 1,
+        l2a // cs: 2, l2b // cs: 2, da // cs: 2, db // cs: 2,
+    })
+    return bytes(out)
+
+
 def main():
     root = __file__.rsplit("/", 1)[0]
     raw = open(f"{root}/images/ext4_inline.img", "rb").read()
@@ -196,7 +244,9 @@ def main():
     open(f"{root}/images/qcow2_ext4_snap_multi.img", "wb").write(multi)
     open(f"{root}/images/qcow2_sparse_l1.img", "wb").write(sparse_l1())
     open(f"{root}/images/qcow2_full_512.img", "wb").write(full_512())
-    print("wrote qcow2_ext4_snap.img, qcow2_sparse_l1.img, qcow2_full_512.img")
+    open(f"{root}/images/qcow2_multi_l1.img", "wb").write(multi_l1())
+    print("wrote qcow2_ext4_snap.img, qcow2_ext4_snap_multi.img, "
+          "qcow2_sparse_l1.img, qcow2_full_512.img, qcow2_multi_l1.img")
 
 
 if __name__ == "__main__":

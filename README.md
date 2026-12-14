@@ -22,7 +22,7 @@
 cd qemu-fs-rs
 pip install maturin
 maturin build --release -o dist
-pip install dist/qemu_fs-0.9.2-cp38-abi3-manylinux_2_34_x86_64.whl
+pip install dist/qemu_fs-0.9.3-cp38-abi3-manylinux_2_34_x86_64.whl
 
 # 开发模式
 maturin develop --release
@@ -283,10 +283,17 @@ QEMU 的 block 层代码为 GPL-2.0-or-later，本项目的格式解析逻辑是
 - `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
 - 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
 
+### 0.9.3
+
+- 新增 `qcow2_multi_l1.img`：1 GiB 虚拟盘、`l1_size=2`，两个 L1 项分别挂不同的 L2 表，低地址簇为 `A`、512 MiB 处簇为 `B`；带一个 `extra=8` 的快照，两个 L1 项都被快照共享，L2/数据簇 refcount=2。测试向第二个 L1 区域写 64 KiB：断言只有 `L1[1]` COW 到新 L2、`L1[0]` 保持旧表，低地址仍读 `A`、高地址读 `C`、快照低读 `A` 高读 `B`，旧/新 L2 计数均为 1，引用平衡。
+- 补 `make_qcow2_variants.py` 的 docstring 和结尾输出：之前只列三个 fixture，实际还写 `qcow2_ext4_snap_multi.img` 与 `qcow2_multi_l1.img`；README 0.9.2 段补记 `Image.write`。
+- 全量 362 passed / 0 failed。
+
 ### 0.9.2
 
 - 快照 extra 阈值对齐 QEMU：`extra_data_size >= 8` 就开始采用 `VMStateSizeLarge`（此前写成 >= 24，`extra_data_size=8/16` 的合法旧快照会误读 header 里的 32 位值）；README 同步更正。
 - 新增 `qcow2_ext4_snap_multi.img`：同一镜像里三个快照连续存放（extra=24、16、8），共享同一个 L2 表，L2/数据簇 refcount=4；测试逐个按快照 L1 重建虚拟盘并与原始 ext4 逐字节比较，同时核对元数据、COW 后的新旧 L2 与引用平衡。
+- `Image.write(offset, data)` 暴露原始写入，稀疏 L1 与跨 refcount 块用例直接用它在镜像层验证。
 - `_qcow2_refcheck()` 改为对 refcount 与引用计数的键取并集，补上“有引用但 refcount 为 0”的盲区；稀疏 L1 与跨 refcount 块用例也加入引用平衡断言，跨块用例改为连续写 10 个簇。
 - sdist 纳入 `tests/images/ext4_inline.img`：新快照用例和 `make_qcow2_variants.py` 都依赖这份 raw 镜像，此前解包 sdist 无法复现快照 fixture。
 - 全量 349 passed / 0 failed。

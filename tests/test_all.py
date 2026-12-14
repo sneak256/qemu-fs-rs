@@ -1805,6 +1805,25 @@ def _qcow2_hdr(path):
     }
 
 
+def _qcow2_cluster(path, l1_off, l1_size, guest_ci, cluster_bits=16):
+    """Read one guest cluster through an arbitrary L1 table."""
+    b, h = _qcow2_hdr(path)
+    cs = 1 << cluster_bits
+    lb = cluster_bits - 3
+    li = guest_ci >> lb
+    slot = guest_ci & ((1 << lb) - 1)
+    if li >= l1_size:
+        return bytes(cs)
+    l2 = struct.unpack_from(">Q", b, l1_off + 8 * li)[0] & 0x00fffffffffffe00
+    if not l2:
+        return bytes(cs)
+    e = struct.unpack_from(">Q", b, l2 + 8 * slot)[0]
+    off = e & 0x00fffffffffffe00
+    if not off or e & (1 << 62):
+        return bytes(cs)
+    return b[off:off + cs]
+
+
 def _qcow2_snapshots(path):
     """Walk the inline snapshot table: header, extra data, id, name."""
     b, h = _qcow2_hdr(path)
@@ -2061,6 +2080,59 @@ def t_qcow2_snapshot_multi():
         cur_l2 = struct.unpack_from(">Q", b, h["l1_off"])[0] & 0x00fffffffffffe00
         check("qcow2 multi L2 copied", cur_l2 != old_l2, (cur_l2, old_l2))
         check("qcow2 multi refcounts", _qcow2_refcheck(work) == [],
+              _qcow2_refcheck(work)[:4])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_qcow2_multi_l1():
+    """l1_size=2 with two distinct shared L2 tables; COW is per L1 entry."""
+    print("qcow2 multi-L1 COW")
+    src = os.path.join(IMG, "qcow2_multi_l1.img")
+    if not os.path.exists(src):
+        print("  SKIP qcow2 multi-L1 (no qcow2_multi_l1.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_qcow2_multil1_")
+    try:
+        work = os.path.join(td, "disk.qcow2")
+        shutil.copy(src, work)
+        cs = 1 << 16
+        high = 512 << 20
+        det = q.open(work).info()["details"]
+        check("qcow2 multi-L1 metadata",
+              det.get("snapshot[0]") == "legacy (snap, vm_state=4096 bytes)",
+              det.get("snapshot[0]"))
+        img = q.open(work, writable=True)
+        check("qcow2 multi-L1 low A", img.read(0, cs) == b"A" * cs)
+        check("qcow2 multi-L1 high B", img.read(high, cs) == b"B" * cs)
+        b, h = _qcow2_hdr(work)
+        old_l1 = [struct.unpack_from(">Q", b, h["l1_off"] + 8 * i)[0] &
+                  0x00fffffffffffe00 for i in range(2)]
+        img.write(high, b"C" * cs)
+        img2 = q.open(work)
+        check("qcow2 multi-L1 low stays A", img2.read(0, cs) == b"A" * cs)
+        check("qcow2 multi-L1 high now C", img2.read(high, cs) == b"C" * cs)
+        b, h = _qcow2_hdr(work)
+        cur_l1 = [struct.unpack_from(">Q", b, h["l1_off"] + 8 * i)[0] &
+                  0x00fffffffffffe00 for i in range(2)]
+        check("qcow2 multi-L1 L1[0] untouched", cur_l1[0] == old_l1[0],
+              (cur_l1[0], old_l1[0]))
+        check("qcow2 multi-L1 L1[1] copied", cur_l1[1] != old_l1[1],
+              (cur_l1[1], old_l1[1]))
+        snap = _qcow2_snapshots(work)[0]
+        check("qcow2 multi-L1 snapshot L1 intact",
+              [struct.unpack_from(">Q", b, snap["l1_off"] + 8 * i)[0] &
+               0x00fffffffffffe00 for i in range(2)] == old_l1)
+        check("qcow2 multi-L1 snapshot low A",
+              _qcow2_cluster(work, snap["l1_off"], snap["l1_size"], 0) == b"A" * cs)
+        check("qcow2 multi-L1 snapshot high B",
+              _qcow2_cluster(work, snap["l1_off"], snap["l1_size"], high // cs) == b"B" * cs)
+        rc = _qcow2_rc(work)
+        check("qcow2 multi-L1 old L2B count",
+              rc.get(old_l1[1] // cs) == 1, rc.get(old_l1[1] // cs))
+        check("qcow2 multi-L1 new L2B count",
+              rc.get(cur_l1[1] // cs) == 1, rc.get(cur_l1[1] // cs))
+        check("qcow2 multi-L1 refcounts", _qcow2_refcheck(work) == [],
               _qcow2_refcheck(work)[:4])
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -2386,6 +2458,7 @@ def main():
     t_qcow2_snapshot_multi()
     t_qcow2_sparse_l1()
     t_qcow2_cross_refblock()
+    t_qcow2_multi_l1()
     t_erofs_compressed()
     t_erofs_compressed_full()
     t_erofs_lz4_no0pad()
