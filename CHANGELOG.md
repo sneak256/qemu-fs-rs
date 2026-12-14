@@ -8,10 +8,11 @@
 - `Image.format_fs(...)`：对已打开的可写镜像原地格式化，返回新的 `Filesystem`。
 - ext4：4 KiB 块、extent、filetype、large_file，主/备份 superblock 与 GDT、每组 bitmap/inode table；支持多块组，e2fsck 干净。刻意不创建 journal / lost+found / metadata_csum。
 - FAT：标准 boot sector、双 FAT、FAT32 FSInfo/备份 boot、FAT12/16 固定根目录；自动按镜像大小选 FAT12/16/32，也可显式 `fat_bits`。
-- 格式化前先清零最前面 4 KiB：跨格式重写时旧 ext4/EROFS superblock（1024）或 FAT boot（0）不再残留。此前 ext4 → FAT32 后 `detect` 仍返回 ext4，`ls` 报 `not a directory`，写入会落进旧 ext4 结构；FAT32 → ext4 则给 `fsck.fat` 留下旧 boot。
+- 格式化前先清零最前面 4 KiB（只覆盖主 GPT/MBR 头，磁盘末尾的备份 GPT 不清）：跨格式重写时旧 ext4/EROFS superblock（1024）或 FAT boot（0）不再残留。此前 ext4 → FAT32 后 `detect` 仍返回 ext4，`ls` 报 `not a directory`，写入会落进旧 ext4 结构；FAT32 → ext4 则给 `fsck.fat` 留下旧 boot。
 - Python CLI 与 Rust 二进制 CLI 均新增 `qemu-fs mkfs` 子命令；`--size` 支持 `K/M/G` 后缀。
 - 顺带修正 FAT16/12 卷标读取偏移（boot sector 43）与 FAT16/12 serial 偏移（39），FAT32 仍为 71/67。
-- 新增 ext4 单组/多组（1 MiB…4 GiB）、FAT12/16/32 与 2 MiB…256 MiB 自动选型、ext4↔FAT32 与 EROFS→FAT32 跨格式重写、qcow2 原地格式化、force 保护与 `backup` 触发测试；全量 **543 passed / 0 failed**，PATH 含 `fsck.fat` 时 **556/0**。
+- 已知边界：备份 superblock/GDT 是格式化时刻的快照，写入后 `e2fsck -b` 报计数差属预期；清零只覆盖最前面 4 KiB，磁盘末尾的备份 GPT 不会被清除。
+- 新增 ext4 单组/多组（1 MiB…4 GiB）、FAT12/16/32 与 2 MiB…256 MiB 自动选型、ext4↔FAT32 与 EROFS→FAT32 跨格式重写、qcow2 原地格式化、force 保护与 `backup` 触发测试；全量 **545 passed / 0 failed**，PATH 含 `fsck.fat` 时 **557/0**。
 
 ## 1.0.0
 

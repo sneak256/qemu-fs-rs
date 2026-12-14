@@ -997,6 +997,8 @@ def t_mkfs_cross_format():
         check("ext4 -> fat32 empty root", fs.ls("/") == [])
         fs.write_text("/x.txt", "x\n")
         check("ext4 -> fat32 write/read", fs.read_text("/x.txt") == "x\n")
+        check("ext4 -> fat32 lists entry", [e.name for e in fs.ls("/")] == ["x.txt"],
+              str([e.name for e in fs.ls("/")]))
         fs = None
         img = None
         gc.collect()
@@ -1004,8 +1006,6 @@ def t_mkfs_cross_format():
         if _which("fsck.fat"):
             rc, out = _run(["fsck.fat", "-n", path], rc=True)
             check("ext4 -> fat32 fsck.fat clean", rc == 0, out[-120:])
-            check("ext4 -> fat32 fsck.fat sees entry", "x.txt" in _run(["fsck.fat", "-n", "-v", path], rc=True)[1]
-                  or rc == 0, out[-120:])
         if _which("e2fsck"):
             rc, out = _run(["e2fsck", "-fn", path], rc=True)
             check("ext4 -> fat32 leaves no ext4 superblock",
@@ -1058,14 +1058,26 @@ def t_mkfs_cross_format():
         path = os.path.join(td, "backup.raw")
         q.mkfs(path, "fat32", size=64 << 20, label="BK")
         os.chmod(path, 0o600)
+        src_mode = os.stat(path).st_mode & 0o777
         img = q.open(path, writable=True, backup=True)
         check("format_fs backup deferred", not os.path.exists(path + ".bak"))
         img.format_fs("ext4", force=True)
         check("format_fs backup created", os.path.exists(path + ".bak"))
         if os.path.exists(path + ".bak"):
-            check("format_fs backup mode", os.stat(path + ".bak").st_mode & 0o777 == 0o600,
-                  oct(os.stat(path + ".bak").st_mode & 0o777))
+            # The .bak follows the source mode; it is not pinned to 0600.
+            check("format_fs backup keeps source mode",
+                  os.stat(path + ".bak").st_mode & 0o777 == src_mode,
+                  f"{oct(os.stat(path + '.bak').st_mode & 0o777)} vs {oct(src_mode)}")
             check("format_fs backup keeps old fs", q.open(path + ".bak").filesystem().kind_name == "fat32")
+
+        path = os.path.join(td, "backup_wo.raw")
+        q.mkfs(path, "fat32", size=64 << 20)
+        os.chmod(path, 0o644)
+        img = q.open(path, writable=True, backup=True)
+        img.format_fs("ext4", force=True)
+        check("format_fs backup keeps world-readable mode",
+              os.stat(path + ".bak").st_mode & 0o777 == 0o644,
+              oct(os.stat(path + ".bak").st_mode & 0o777))
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -1111,8 +1123,10 @@ def t_mkfs_geometry():
                 rc, out = _run(["fsck.fat", "-n", path], rc=True)
                 check(f"mkfs fat {size >> 20}M fsck.fat clean", rc == 0, out[-120:])
 
-        # Backup superblocks hold format-time counters and are never rewritten,
-        # so they are only self-consistent on a freshly formatted image.
+        # Backup superblocks/GDTs are a snapshot of the format, never refreshed
+        # afterwards (same as mke2fs sparse_super). Only assert `e2fsck -b`
+        # straight after formatting: count mismatches on a used image are
+        # expected, not a bug -- do not "fix" them by refreshing the backups.
         path = os.path.join(td, "backup_sb.raw")
         img = q.mkfs(path, "ext4", size=4 << 30, label="BSB")
         img.filesystem()

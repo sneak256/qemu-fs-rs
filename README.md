@@ -229,7 +229,7 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 543 passed, 0 failed；PATH 含 fsck.fat 时 556/0
+python3 tests/test_all.py        # 545 passed, 0 failed；PATH 含 fsck.fat 时 557/0
 ```
 
 覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS 读取（跨 extent、跨 runlist、80 项索引目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 ext4 单组/多组格式化（1 MiB…4 GiB、1/8/32 块组）、FAT12/16/32 格式化与 2 MiB…256 MiB 自动选型、ext4↔FAT32/EROFS→FAT32 跨格式重写（返回类型、读写、重开、`e2fsck`/`fsck.fat`）、qcow2 原地格式化、`format_fs` 的 force 保护与 `backup` 触发、qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
@@ -249,6 +249,8 @@ python3 tests/test_all.py        # 543 passed, 0 failed；PATH 含 fsck.fat 时 
 - **宿主符号链接策略**：`overwrite=False` 时，宿主上已存在的文件或符号链接一律拒绝。`overwrite=True` 时，镜像中的普通文件不会覆盖宿主符号链接（`O_NOFOLLOW`）；镜像中的符号链接可以替换宿主链接本身，实现用 `unlinkat` 删除链接、再 `symlinkat` 创建，绝不跟随或写入链接目标。目录不能被文件或链接替换。
 - **extract 默认先做全树预检**：遇到已存在文件、宿主符号链接或禁用/逃逸的镜像链接时，会在写第一个字节前列出冲突并失败，最多列出 20 条，超出只显示剩余数量；同时按文件逻辑大小做一次保守的剩余空间检查，空间不足会在写前失败。预检不是原子操作：扫描通过后外部进程新建冲突路径，仍可能在写入中途失败；预检之后的磁盘 I/O 或权限错误也可能留下已完成的部分目录树。新建文件写失败时删除半截新文件；`overwrite=True` 写失败时先写同目录临时文件、成功后才 `rename` 覆盖，因此原目标保留、临时文件删除；如果进程被 SIGKILL 硬杀，可能留下 `.qfs-tmp-*` 临时文件，需要手动清理。错误会给出路径、已写字节/总字节和清理结果；已完成的其他文件不会回滚，也没有 continue 或逐项失败清单。
 - **格式化范围**：`ext4` 只支持 4096 字节块，不创建 journal / lost+found / metadata_csum；`format_fs` 格式化整个镜像，不处理分区表内部的分区。格式化会覆盖目标，已有文件系统/分区表/非零数据必须 `force=True`。
+- **备份 superblock 是格式化快照**：每个块组的备份 superblock/GDT 只在格式化时写一次，之后的分配不会同步更新它们（与 `mke2fs` 的 `sparse_super` 语义一致）。因此对用过的镜像跑 `e2fsck -fn -b 32768` 会报 free blocks/inodes、目录数等计数差，这是预期行为，不是镜像损坏；`e2fsck -b` 的用途是“用备份定位文件系统再全量检查并修正”，不会丢数据。刚格式化的镜像用 `-b` 检查是干净的。
+- **只清主分区表头**：格式化只清零最前面 4 KiB，覆盖 MBR/GPT 主头、FAT/NTFS boot 与 ext/EROFS superblock；磁盘末尾的 GPT 备份头与备份分区表项不会被清除。`qemu_fs.partitions()` 已看不到旧分区表，`blkid`/`file` 也认新文件系统，但 `gdisk`/`parted` 仍可能提示恢复旧分区表——恢复出来的分区会盖住新卷，请勿这样操作。整盘重分区请自行清除末尾 16.5 KiB。
 - **`read_text()` 解码是严格的**：`encoding=` 接受任意 Python 编解码器（如 `gbk`），默认 UTF-8；非法字节抛 `UnicodeDecodeError`，不再静默替换成 `�`。
 - **没有上下文管理器**：`with qemu_fs.open(...)` 目前不可用；文件句柄和写锁靠对象释放（CPython 引用计数/GC）。需要确定性释放时显式 `del img` 并 `gc.collect()`。
 - **`create()` / `write_file()` 只接受 bytes-like**：传 `str` 会得到明确 error，请先 `encode()` 或用 `write_text()`。
