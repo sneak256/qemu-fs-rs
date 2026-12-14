@@ -337,7 +337,16 @@ fn main() -> ExitCode {
             uuid: None,
         };
         match fs::mkfs::format(dev.as_ref(), fstype, &opts) {
-            Ok(()) => { println!("formatted {path}: {fstype}"); ExitCode::SUCCESS }
+            Ok(()) => {
+                // Report what the image now probes as, not what was asked for:
+                // a stale signature would otherwise be reported as success.
+                let got = match qemu_fs::fs::detect(dev.clone()) {
+                    Ok(k) => k.kind(),
+                    Err(e) => { eprintln!("error: formatted image does not probe: {e}"); return ExitCode::from(1); }
+                };
+                println!("formatted {path}: {got}");
+                ExitCode::SUCCESS
+            }
             Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
         }
     } else {

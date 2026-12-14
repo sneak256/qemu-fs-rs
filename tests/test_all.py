@@ -977,6 +977,189 @@ def t_mkfs_force():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def t_mkfs_cross_format():
+    """Rewriting one filesystem over another must not leave the old
+    superblock behind: `detect` probes EROFS/ext at 1024 before FAT at 0, so a
+    stale magic makes qemu_fs hand back the previous fs and misroute writes."""
+    print("mkfs cross-format rewrite")
+    td = tempfile.mkdtemp(prefix="qfs_mkfs_cross_", dir=os.path.expanduser("~"))
+    try:
+        # ext4 -> FAT32: FAT32's 32 reserved sectors never touch offset 1024.
+        path = os.path.join(td, "ext_then_fat32.raw")
+        q.mkfs(path, "ext4", size=64 << 20, label="OLD")
+        img = q.open(path, writable=True)
+        fs = img.format_fs("fat32", force=True, label="NEW")
+        check("ext4 -> fat32 returns fat32", fs.kind_name == "fat32", fs.kind_name)
+        check("ext4 -> fat32 info type", fs.info().get("type") == "FAT32",
+              str(fs.info().get("type")))
+        check("ext4 -> fat32 label", fs.info().get("label") == "NEW",
+              str(fs.info().get("label")))
+        check("ext4 -> fat32 empty root", fs.ls("/") == [])
+        fs.write_text("/x.txt", "x\n")
+        check("ext4 -> fat32 write/read", fs.read_text("/x.txt") == "x\n")
+        fs = None
+        img = None
+        gc.collect()
+        check("ext4 -> fat32 reopen", q.open(path).filesystem().kind_name == "fat32")
+        if _which("fsck.fat"):
+            rc, out = _run(["fsck.fat", "-n", path], rc=True)
+            check("ext4 -> fat32 fsck.fat clean", rc == 0, out[-120:])
+            check("ext4 -> fat32 fsck.fat sees entry", "x.txt" in _run(["fsck.fat", "-n", "-v", path], rc=True)[1]
+                  or rc == 0, out[-120:])
+        if _which("e2fsck"):
+            rc, out = _run(["e2fsck", "-fn", path], rc=True)
+            check("ext4 -> fat32 leaves no ext4 superblock",
+                  "root inode" not in out and "contains a vfat file system" in out, out[-160:])
+
+        # FAT32 -> ext4: ext4 starts at 1024, so offset 0 keeps the FAT boot.
+        path = os.path.join(td, "fat32_then_ext4.raw")
+        q.mkfs(path, "fat32", size=64 << 20, label="F")
+        img = q.open(path, writable=True)
+        fs = img.format_fs("ext4", force=True, label="E")
+        check("fat32 -> ext4 returns ext4", fs.kind_name == "ext4", fs.kind_name)
+        check("fat32 -> ext4 empty root", fs.ls("/") == [])
+        fs.write_text("/y.txt", "y\n")
+        check("fat32 -> ext4 write/read", fs.read_text("/y.txt") == "y\n")
+        fs = None
+        img = None
+        gc.collect()
+        check("fat32 -> ext4 reopen", q.open(path).filesystem().kind_name == "ext4")
+        if _which("e2fsck"):
+            rc, out = _run(["e2fsck", "-fn", path], rc=True)
+            check("fat32 -> ext4 e2fsck clean", rc == 0, out[-160:])
+        if _which("fsck.fat"):
+            rc, out = _run(["fsck.fat", "-n", path], rc=True)
+            check("fat32 -> ext4 leaves no FAT boot", "Both FATs" not in out, out[-120:])
+
+        # EROFS -> FAT32: same 1024 window, different magic.
+        src = os.path.join(IMG, "erofs.img")
+        if os.path.exists(src):
+            path = os.path.join(td, "erofs_then_fat32.raw")
+            with open(path, "wb") as f:
+                f.write(open(src, "rb").read())
+                f.truncate(64 << 20)
+            check("erofs fixture detected", q.open(path).filesystem().kind_name == "erofs")
+            img = q.open(path, writable=True)
+            fs = img.format_fs("fat32", force=True, label="EF")
+            check("erofs -> fat32 returns fat32", fs.kind_name == "fat32", fs.kind_name)
+            check("erofs -> fat32 empty root", fs.ls("/") == [])
+            fs.write_text("/z.txt", "z\n")
+            check("erofs -> fat32 write/read", fs.read_text("/z.txt") == "z\n")
+            fs = None
+            img = None
+            gc.collect()
+            check("erofs -> fat32 reopen", q.open(path).filesystem().kind_name == "fat32")
+            if _which("fsck.fat"):
+                rc, out = _run(["fsck.fat", "-n", path], rc=True)
+                check("erofs -> fat32 fsck.fat clean", rc == 0, out[-120:])
+
+        # The leading wipe is the first real write, so backup=True must fire
+        # before the old image is destroyed.
+        path = os.path.join(td, "backup.raw")
+        q.mkfs(path, "fat32", size=64 << 20, label="BK")
+        os.chmod(path, 0o600)
+        img = q.open(path, writable=True, backup=True)
+        check("format_fs backup deferred", not os.path.exists(path + ".bak"))
+        img.format_fs("ext4", force=True)
+        check("format_fs backup created", os.path.exists(path + ".bak"))
+        if os.path.exists(path + ".bak"):
+            check("format_fs backup mode", os.stat(path + ".bak").st_mode & 0o777 == 0o600,
+                  oct(os.stat(path + ".bak").st_mode & 0o777))
+            check("format_fs backup keeps old fs", q.open(path + ".bak").filesystem().kind_name == "fat32")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_mkfs_geometry():
+    """Sizes and options that used to be hand-verified only."""
+    print("mkfs geometry")
+    td = tempfile.mkdtemp(prefix="qfs_mkfs_geo_", dir=os.path.expanduser("~"))
+    try:
+        for size, groups in [(1 << 20, "1"), (129 << 20, "2"), (256 << 20, "2"),
+                             (1 << 30, "8"), (4 << 30, "32")]:
+            path = os.path.join(td, f"ext_{size}.raw")
+            img = q.mkfs(path, "ext4", size=size, label="GEO")
+            fs = img.filesystem()
+            label = f"{size >> 20}M" if size < (1 << 30) else f"{size >> 30}G"
+            check(f"mkfs ext4 {label} opens", fs.kind_name == "ext4", fs.kind_name)
+            check(f"mkfs ext4 {label} groups", fs.info().get("groups") == groups,
+                  str(fs.info().get("groups")))
+            fs.write_text("/f.txt", "v")
+            check(f"mkfs ext4 {label} write/read", fs.read_text("/f.txt") == "v")
+            fs = None
+            img = None
+            gc.collect()
+            if _which("e2fsck"):
+                rc, out = _run(["e2fsck", "-fn", path], rc=True)
+                check(f"mkfs ext4 {label} e2fsck clean", rc == 0, out[-120:])
+
+        for size, want in [(2 << 20, "FAT12"), (4 << 20, "FAT16"), (8 << 20, "FAT16"), (32 << 20, "FAT16"),
+                           (128 << 20, "FAT32"), (256 << 20, "FAT32")]:
+            path = os.path.join(td, f"fat_{size}.raw")
+            img = q.mkfs(path, "fat", size=size, label="AUTO")
+            fs = img.filesystem()
+            check(f"mkfs fat {size >> 20}M auto {want}", fs.info().get("type") == want,
+                  str(fs.info().get("type")))
+            check(f"mkfs fat {size >> 20}M serial", int(fs.info().get("serial"), 16) != 0,
+                  str(fs.info().get("serial")))
+            fs.write_text("/f.txt", "v")
+            check(f"mkfs fat {size >> 20}M write/read", fs.read_text("/f.txt") == "v")
+            fs = None
+            img = None
+            gc.collect()
+            if _which("fsck.fat"):
+                rc, out = _run(["fsck.fat", "-n", path], rc=True)
+                check(f"mkfs fat {size >> 20}M fsck.fat clean", rc == 0, out[-120:])
+
+        # Backup superblocks hold format-time counters and are never rewritten,
+        # so they are only self-consistent on a freshly formatted image.
+        path = os.path.join(td, "backup_sb.raw")
+        img = q.mkfs(path, "ext4", size=4 << 30, label="BSB")
+        img.filesystem()
+        img = None
+        gc.collect()
+        if _which("e2fsck"):
+            rc, out = _run(["e2fsck", "-fn", "-b", "32768", path], rc=True)
+            check("mkfs ext4 backup superblock usable", rc == 0, out[-160:])
+
+        # Smallest accepted ext4 image is one block group of one block.
+        path = os.path.join(td, "tiny.raw")
+        try:
+            q.mkfs(path, "ext4", size=4096)
+            check("mkfs ext4 below minimum rejected", False, "accepted 4096 bytes")
+        except RuntimeError as e:
+            check("mkfs ext4 below minimum rejected", "inode table" in str(e) or "too small" in str(e),
+                  str(e)[:90])
+
+        path = os.path.join(td, "bad_size.raw")
+        try:
+            q.mkfs(path, "ext4", size=(64 << 20) + 1)
+            check("mkfs ext4 rejects unaligned size", False, "accepted")
+        except RuntimeError as e:
+            check("mkfs ext4 rejects unaligned size", "multiple of 4096" in str(e), str(e)[:90])
+
+        # qcow2 in place: the container survives, the payload is replaced.
+        path = os.path.join(td, "disk.qcow2")
+        shutil.copyfile(os.path.join(IMG, "qcow2_ext4.img"), path)
+        check("qcow2 fixture detected", q.open(path).filesystem().kind_name == "ext4")
+        img = q.open(path, writable=True)
+        fs = img.format_fs("ext4", force=True, label="QCOW")
+        check("qcow2 format_fs ext4", fs.kind_name == "ext4", fs.kind_name)
+        check("qcow2 format_fs label", fs.info().get("volume_name") == "QCOW",
+              str(fs.info().get("volume_name")))
+        fs.write_text("/q.txt", "q")
+        check("qcow2 format_fs write/read", fs.read_text("/q.txt") == "q")
+        fs = None
+        img = None
+        gc.collect()
+        img = q.open(path, writable=True)
+        check("qcow2 stayed qcow2", img.info().get("format") == "qcow2", str(img.info().get("format")))
+        fs = img.format_fs("fat16", force=True, label="QCF")
+        check("qcow2 format_fs fat16", fs.info().get("type") == "FAT16", str(fs.info().get("type")))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def t_backup_lazy_sparse():
     """backup=True must not copy at open, must keep holes, and must not
     mistake a partial temp copy for a complete .bak."""
@@ -3024,6 +3207,8 @@ def main():
     t_mkfs_ext4_groups()
     t_mkfs_fat()
     t_mkfs_force()
+    t_mkfs_cross_format()
+    t_mkfs_geometry()
     t_write_ext4_fragmented()
     t_ntfs_compressed_read()
     t_ntfs_lznt1()

@@ -205,6 +205,24 @@ fn ext_root_dir() -> Vec<u8> {
     b
 }
 
+/// Clear the leading 4 KiB before laying down a new filesystem.
+///
+/// Every format we write has a fixed signature inside that window: FAT/NTFS
+/// boot sectors and MBR/GPT headers at offset 0, and the ext/EROFS superblock
+/// at offset 1024. A cross-format rewrite only overwrites its own structures,
+/// so FAT32 (32 reserved sectors, first write at 512) would leave a stale ext4
+/// or EROFS superblock at 1024 that `fs::detect` probes before FAT. The image
+/// is a perfectly valid FAT32 to `file` and `fsck.fat`, yet qemu-fs would hand
+/// back the old filesystem and writes would land in its structures. Zeroing
+/// first also keeps ext4 from leaving an old FAT boot sector for `fsck.fat`.
+fn wipe_leading(dev: &dyn BlockDevice) -> Result<()> {
+    let n = dev.size().min(4096) as usize;
+    if n == 0 {
+        return Ok(());
+    }
+    dev.write_at(&vec![0u8; n], 0)
+}
+
 fn format_ext4(dev: &dyn BlockDevice, opts: &FormatOptions) -> Result<()> {
     let bs = opts.block_size;
     if bs != EXT_BLOCK_SIZE {
@@ -304,6 +322,10 @@ fn format_ext4(dev: &dyn BlockDevice, opts: &FormatOptions) -> Result<()> {
         uuid,
         &opts.label,
     );
+
+    // Nothing below writes bytes 0..1024, so clear the whole signature window
+    // first; otherwise a previous FAT/EROFS image keeps its probe magic.
+    wipe_leading(dev)?;
 
     // Primary superblock at byte 1024, then the primary GDT in the next block.
     dev.write_at(&sb, 1024)?;
@@ -538,6 +560,10 @@ fn format_fat(dev: &dyn BlockDevice, opts: &FormatOptions) -> Result<()> {
     }
     bs[510] = 0x55;
     bs[511] = 0xaa;
+    // FAT32's reserved area spans 0..16 KiB but only 0/512 and the FAT/root
+    // regions are written; clear offset 1024 so no old ext/EROFS superblock
+    // survives and wins the next `detect`.
+    wipe_leading(dev)?;
     dev.write_at(&bs, 0)?;
     dev.write_at(&fat, reserved * FAT_SECTOR)?;
     dev.write_at(&fat, (reserved + fat_size as u64) * FAT_SECTOR)?;
