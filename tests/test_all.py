@@ -2514,6 +2514,29 @@ def t_api_contract():
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         check("flock blocks second process", proc.returncode != 0, proc.stderr.strip())
 
+        lock_img = os.path.join(td, "fcntl.img")
+        shutil.copyfile(os.path.join(IMG, "ext4_inline.img"), lock_img)
+        holder_code = (
+            "import fcntl,sys\n"
+            "f=open(%r,'r+b')\n"
+            "fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB)\n"
+            "print('held',flush=True)\n"
+            "sys.stdin.read()\n"
+        ) % lock_img
+        holder = subprocess.Popen([sys.executable, "-c", holder_code],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True)
+        try:
+            holder.stdout.readline()
+            try:
+                q.open(lock_img, writable=True)
+                check("fcntl lock detected", False, "open went through")
+            except RuntimeError as e:
+                check("fcntl lock detected", "QEMU/qemu-img is using it" in str(e), str(e)[:100])
+        finally:
+            holder.terminate()
+            holder.wait(timeout=10)
+
         qc = os.path.join(IMG, "qcow2_ext4.img")
         before = hashlib.sha256(open(qc, "rb").read()).hexdigest()
         rfs = q.open(qc).filesystem(replay=True)

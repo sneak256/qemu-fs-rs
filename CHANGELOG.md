@@ -34,7 +34,7 @@
 
 - 新增 `t_api_contract`：import/extract 的 mode/mtime、create/mkdir/write_file 的 mode、严格越界读与 `allow_past_eof`、walk 深度报错、双分区显式选择、跨进程 flock、只读 replay 副本不改原盘、`replay_copy=False` 拒绝、`backup=True` 的 `.bak` 内容。
 - 测试临时目录从 `tests/images/` 移到系统临时目录，清掉历史 `qfs_*` 残留；删除未被跟踪的 `_dbg_csum.img`，`demo.py` 不再把它当样例。
-- 全量 **386 passed / 0 failed**。
+- 全量 **387 passed / 0 failed**。
 
 ### 迁移（破坏性变更）
 
