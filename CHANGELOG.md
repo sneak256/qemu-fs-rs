@@ -1,0 +1,173 @@
+# Changelog
+
+## 0.10.0
+
+面向“普通用户验收”的产品层修复。核心写路径不变，但默认行为有破坏性调整，升级前请读“迁移”一节。
+
+### 权限与时间
+
+- `Filesystem.create(path, data=None, mode=None)`、`mkdir(path, mode=None)`、`write_file(path, data, mode=None)` 接受 POSIX 权限位；ext4 写入新 inode 的 `S_IFREG|mode` / `S_IFDIR|mode`，覆盖写也会同步 mode。FAT 与 NTFS 没有 POSIX mode，忽略该参数。
+- `import_tree(src)` 读取宿主每个文件的 `st_mode & 0o7777` 与 `st_mtime`，目录与文件都透传；`extract(dest, preserve=True)` 默认用 `fchmod` / `futimens` 还原文件和目录的权限与时间，目录在子树写完后再次 `apply_meta`，避免被子项创建覆盖 mtime。`preserve=False` 退回 0755/0644 与当前时间。
+- 修复新 inode 的 mtime 被 `write_data()` 无条件改成当前时间的问题：创建/导入传入的时间在数据写完后重新落盘。
+- 非 Unix 宿主上 `extract` 的元数据恢复为空实现。
+
+### 写保护
+
+- `open(path, writable=True)` 对镜像文件加 `flock(LOCK_EX|LOCK_NB)` 阻止另一个 qemu-fs 进程，并用 `fcntl(F_GETLK)` 查询 QEMU / qemu-img 持有的 `WRITE` 锁；任一冲突都直接报错并提示关闭占用者或改用副本。同一进程内重复打开同一镜像通过进程内计数放行，不会自己锁死自己。`F_GETLK` 只查询不取锁，避免在 overlayfs 等锁实现特殊的文件系统上泄漏锁。
+- `open(path, writable=True, backup=True)` 在写入前复制 `path.bak`；`.bak` 已存在时拒绝覆盖。备份是整文件复制，大镜像需要预留空间。
+- 只读镜像上 `filesystem(replay=True)` 不再报“先 writable 打开”，而是自动复制到系统临时目录、在副本上回放，打开后立即 unlink 副本；原镜像字节不变。`replay_copy=False` 保留旧的显式拒绝行为。
+- 回放副本不复制 backing 链：带外部 backing 的 qcow2 在副本上可能因找不到 backing 而失败，错误会说明原因；这类镜像仍需先手动准备完整副本或以 `writable=True` 打开。
+
+### 不再静默
+
+- `Image.read(offset, size)` 越界默认报错，并给出结束偏移与镜像大小；确实要补零时显式传 `allow_past_eof=True`。`read_sector` 保持补零语义，`read_all` 走严格读。
+- `Image.filesystem()` 自动探测到多个分区都有文件系统时（例如 FAT32 + ext4 双分区盘）报错并列出每个分区的类型，要求 `partition=N`；不再静默取第一个而忽略其余。显式分区号不存在时报“从 1 开始编号”。
+- `walk(max_depth=0)` 与 `max_depth>32` 直接报错，不再夹到 1/32。
+- 文件系统探测失败时保留首个探针的真实错误，并在最终错误里列出实际支持的 `FAT12/16/32, ext2/3/4, NTFS, EROFS`，不再用漏掉 NTFS/EROFS 的旧文案。
+
+### CLI 与打包
+
+- wheel 现在包含 Python CLI 包 `qemu_fs.cli` 与 `qemu-fs` 入口点；`pip install` 后 `qemu-fs` 与 `python -m qemu_fs` 都可用，不再需要 `cargo build`。支持 `--version`、全局 `--json`、`--format`，命令包括 `probe / info / partitions / ls / cat / walk / fsinfo / extract / put / mkdir`；`put` / `mkdir` 写镜像，`extract` 读镜像并默认还原 mode/mtime。
+- 安装后包布局改为 `qemu_fs/__init__.py` + `qemu_fs/qemu_fs.abi3.so` + `qemu_fs/cli.py`，`import qemu_fs` 的公开 API 不变。
+
+### 测试与卫生
+
+- 新增 `t_api_contract`：import/extract 的 mode/mtime、create/mkdir/write_file 的 mode、严格越界读与 `allow_past_eof`、walk 深度报错、双分区显式选择、跨进程 flock、只读 replay 副本不改原盘、`replay_copy=False` 拒绝、`backup=True` 的 `.bak` 内容。
+- 测试临时目录从 `tests/images/` 移到系统临时目录，清掉历史 `qfs_*` 残留；删除未被跟踪的 `_dbg_csum.img`，`demo.py` 不再把它当样例。
+- 全量 **386 passed / 0 failed**。
+
+### 迁移（破坏性变更）
+
+- `img.read(offset, size)` 越界从补零改为报错：旧代码若依赖补零，传 `allow_past_eof=True`。
+- `img.filesystem()` 在多分区盘上从“取第一个”改为报错：传 `partition=N`。
+- `fs.walk(max_depth=0)` 与 `>32` 从夹取改为报错：传 1..32。
+- `fs.extract(dest)` 默认开始还原 mode/mtime；要旧行为传 `preserve=False`。
+- 只读镜像 `filesystem(replay=True)` 默认改为在临时副本上回放，原盘不再被修改。
+
+### 0.9.3
+
+- 新增 `qcow2_multi_l1.img`：1 GiB 虚拟盘、`l1_size=2`，两个 L1 项分别挂不同的 L2 表，低地址簇为 `A`、512 MiB 处簇为 `B`；带一个 `extra=8` 的快照，两个 L1 项都被快照共享，L2/数据簇 refcount=2。测试向第二个 L1 区域写 64 KiB：断言只有 `L1[1]` COW 到新 L2、`L1[0]` 保持旧表，低地址仍读 `A`、高地址读 `C`、快照低读 `A` 高读 `B`，旧/新 L2 计数均为 1，引用平衡。
+- 补 `make_qcow2_variants.py` 的 docstring 和结尾输出：之前只列三个 fixture，实际还写 `qcow2_ext4_snap_multi.img` 与 `qcow2_multi_l1.img`；README 0.9.2 段补记 `Image.write`。
+- 全量 362 passed / 0 failed。
+
+### 0.9.2
+
+- 快照 extra 阈值对齐 QEMU：`extra_data_size >= 8` 就开始采用 `VMStateSizeLarge`（此前写成 >= 24，`extra_data_size=8/16` 的合法旧快照会误读 header 里的 32 位值）；README 同步更正。
+- 新增 `qcow2_ext4_snap_multi.img`：同一镜像里三个快照连续存放（extra=24、16、8），共享同一个 L2 表，L2/数据簇 refcount=4；测试逐个按快照 L1 重建虚拟盘并与原始 ext4 逐字节比较，同时核对元数据、COW 后的新旧 L2 与引用平衡。
+- `Image.write(offset, data)` 暴露原始写入，稀疏 L1 与跨 refcount 块用例直接用它在镜像层验证。
+- `_qcow2_refcheck()` 改为对 refcount 与引用计数的键取并集，补上“有引用但 refcount 为 0”的盲区；稀疏 L1 与跨 refcount 块用例也加入引用平衡断言，跨块用例改为连续写 10 个簇。
+- sdist 纳入 `tests/images/ext4_inline.img`：新快照用例和 `make_qcow2_variants.py` 都依赖这份 raw 镜像，此前解包 sdist 无法复现快照 fixture。
+- 全量 349 passed / 0 failed。
+
+### 0.9.1
+
+- 修复带快照镜像的写入：L1 表项没有 `OFLAG_COPIED` 时说明 L2 表与快照共享，`ensure_l2()` 现在复制一份私有 L2 表、把 L1 指过去并释放旧表的引用（等价于 QEMU `get_cluster_table()` 的 `l2_allocate()`），不再原地改写快照正在使用的 L2。共享数据簇仍按引用计数 COW。
+- 修复合法稀疏 L1：L1 表项为 0 时按未分配处理（读零或 backing），不再报 `qcow2: L1 entry unallocated`；这样空 qcow2 或大 `l1_size` 镜像里的 4 KiB partial 写入也能先读旧内容再分配。
+- 修复跨 refcount block 的分配递归：分配器先记下“已选中、refcount 尚未写入”的簇（reserved 列表），refcount 块自身需要分配时不会再次选到同一个簇；块覆盖自身时直接在块内写入自己的计数，否则递归登记。
+- 修复 snapshot header 解析：按 `QCowSnapshotHeader` 的真实布局读取（`l1_table_offset`@0、`vm_state_size`@32、`extra_data_size`@36，数据顺序为 extra → id → name），`extra_data_size >= 8` 时采用 `vm_state_size_large`（QEMU 的 `endof(..., vm_state_size_large)` 语义）；快照表本身按 QEMU 的内联布局遍历，不再当成指针数组。
+- 新增 fixture：`qcow2_ext4_snap.img`（QEMU 布局快照，当前 L1 与快照 L1 共享同一 L2，L2/数据簇 refcount=2）、`qcow2_sparse_l1.img`（1 GiB 虚拟盘、第二个 L1 项为 0）、`qcow2_full_512.img`（512 B 簇、256 个 host 簇全分配，写 guest 簇 256 触发第二个 refcount 块）；生成脚本 `tests/make_qcow2_variants.py`。
+- 测试覆盖：快照写入后按快照 L1 重建的虚拟镜像与原始 ext4 逐字节一致、L2 已复制且新旧 L2 refcount 均为 1、独立引用计数核对 0 处不平衡；稀疏 L1 零读/partial 写/重开；跨 refcount 块写入、重开与引用平衡。全量 341 passed / 0 failed。
+- 已知限制：refcount 表本身不扩展（`refcount_table_clusters` 在创建时固定，host 簇超出覆盖范围会明确报 `refcount table is too small`），只有 refcount 块按需分配；写入仍无崩溃一致性保证。
+
+### 0.9.0
+
+- qcow2 支持原地写入，`qemu_fs.open(path, writable=True)` 现在返回真正可写的盘：未分配簇按需分配（必要时扩展镜像文件），L2 表缺失时分配并回写 L1，引用计数块按需分配并维护（表容量在创建时固定）；`refcount == 1` 的簇直接原地写，`refcount > 1`（快照或 backing 共享的簇）先复制到新簇再修改，旧簇计数减一，保证共享者看到的内容不变。
+- 为此新增 `BlockDevice::ensure_len()`（默认报错，`FileDevice` 与 `CachedDevice` 实现），并给 `FileDevice` 的尺寸加了原子更新，分配新簇时可以安全地增长镜像文件；`qcow2` 的 `read_at`/`write_at` 共用同一套 L1/L2 缓存，写入后同步失效。
+- 明确拒绝：压缩簇上写入、extended L2、外部 data file、加密镜像；有 backing 文件但没以 `allow_backing=True` 加载时，可写打开直接报错，避免把 backing 内容当成零覆盖。
+- 新增 `tests/images/qcow2_ext4.img`（`tests/make_qcow2.py` 生成：64 KiB 簇、完整引用计数表/块、只有 3 个非零数据簇但仍可分配），覆盖写文件、建目录、覆盖已有文件、跨簇大文件、重新只读打开校验，以及“共享簇 refcount=2 时 COW”用例（断言旧簇字节不变、旧簇计数回到 1、新簇计数为 1）。全量 327 passed / 0 failed。
+- 已知限制：写入不提供崩溃一致性（没有 dirty bit、写顺序屏障和 journal），断电可能留下泄漏簇或半写状态；qemu-img check 未做交叉验证（环境无 qemu-img）；快照存在时可写，但当时只更新当前 L1（共享 L2 的 COW 缺失，已在 0.9.1 修复）。
+
+### 0.8.4
+
+- 修 `qemu_fs.open(path, writable=True)` 在非 raw 镜像上静默降级：qcow2/vmdk/vdi 等格式层只实现读路径，返回的设备 `writable()` 恒为 false，于是 `filesystem()` 拿到一个只读盘，写操作报 `ext: image is read-only`，与文档“写打开失败会直接报错”的约定相反。现在 `open_ext_opts()` 在格式化之后检查 `writable && !dev.writable()`，直接报 `qcow2: writable open is not supported; only raw images can be written in place`；镜像仍可只读打开。
+- 新增 `tests/images/qcow2_ext4.img`（`tests/make_qcow2.py` 生成的最小 QCOW2 v2：64 KiB 簇、只落 3 个非零数据簇、refcount 表留空），覆盖“qcow2 里套 ext4”的只读读取与写打开拒绝；raw 镜像的 `writable=True` 仍然返回可写盘。
+- 写支持范围不变：只有 raw 镜像能原地写，qcow2/vmdk/vdi 等格式没有簇分配与 L2/refcount 更新路径，本版不实现。
+
+### 0.8.3
+
+- 只加测试与 fixture，不改解码逻辑：新增 `erofs_lz4_0pad_over.img`（0padding 超级块、同一个解出 8192 字节的零流和 200 个 literal），断言严格分支对超界 match 返回 `match exceeds output`、对超界 literal 返回 `literals out of bounds`。此前 0.8.2 的 0padding fixture 都是精确流，把 `strict_end` 误置为 `false` 也不会失败，这条缺口由本用例补上。
+- 无运行时变化；`erofs_lz4_no0pad_over.img` 继续覆盖宽松分支的截断行为。
+
+### 0.8.2
+
+- 无 `LZ4_0PADDING` 的镜像现在完整按内核 `LZ4_decompress_safe_partial()` 语义解码：legacy 生产者会把整个输入块压进一个 pcluster，压缩流可能解出比请求 extent 更多的字节。literal 或 match 越过 extent 尾部时不再报 `literals out of bounds` / `match exceeds output`，而是写到 extent 填满就停止；带 0padding 的镜像仍保持严格，超界继续报错。
+- 新增 `erofs_lz4_no0pad_over.img`：4 KiB 文件背后是解出 8192 字节的零流（match 超界），100 字节文件背后是 200 个 literal（literal 超界），两者都按 safe-partial 截断返回，与 liblz4 对照一致。
+- 已记录但本版不处理的边界：`PLAIN`（`SHIFTED` / `INTERLACED`）变换仍按 4 KiB 页语义处理，13/14-bit cluster 下 `clusterofs >= 4096` 的 plain extent 没有 fixture 也未验证；压缩目录、`COMPACTED_2B` 的多 HEAD / 尾部 4B 区同样缺真实镜像；`strict_end` 只看超级块 flag，将来做范围读取时需按请求携带 `partial_decoding`。
+
+### 0.8.1
+
+- 修 LZ4 解码在无 `LZ4_0PADDING` 镜像上的误判：这类镜像的压缩流左对齐、块尾留零，合法流若以 literal 结尾，尾部零会被当成下一个 token 并报 `invalid lz4 match offset`。现在解码器在输出 extent 填满时立即结束（对应内核的 `LZ4_decompress_safe_partial()`）；带 0padding 的镜像仍按 `LZ4_decompress_safe()` 处理，输出已满但流仍在继续时报错。
+- compact 索引的 2B 拆分改用 `erofs_iblks()`（按块计数，与内核 `compacted_load_cluster_from_disk()` 一致），逻辑簇计数只用于 lcn 范围检查；`COMPACTED_2B` 与 `z_clusterbits != 12` 的组合在 `read_inode()` 直接拒绝，因为内核 `unpack_compacted_index()` 只接受 4 KiB 簇，之前这类镜像会被当成尾部 4B 区解析并报无关的覆盖错误。
+- 压缩 inode 的 extent 列表不再按 `i_size` 预留全量容量（上限 4096 项，其余按已校验的 pcluster 增长），畸形超大 `i_size` 不会先触发一次大分配。
+- 新增 fixture：`erofs_lz4_no0pad.img`（`feature_incompat=0`，压缩流左移、尾部补零，fsck 提取结果与 `erofs_lz4.img` 逐字节一致）与 `erofs_compact_14bit.img`（2B 索引 + 16 KiB 簇）。全量测试 302 passed / 0 failed，vivo `product.img` 175 个文件仍与 `fsck.erofs` 一致。
+- 已知限制不变：压缩文件的 `read(offset, len)` 仍会解出整个文件，`read_file()` 没有 `max_read_size` 上限；overcommit 下 `try_reserve` 可能成功，内存压力留到真正触碰页面时才暴露。
+
+### 0.8.0
+
+- EROFS 开始支持 LZ4 压缩文件与目录：`COMPRESSED_FULL`（layout 1）与 `COMPRESSED_COMPACT`（layout 3），compact 索引覆盖首 4 字节区、`COMPACTED_2B` 的 16 项位打包与尾部 4 字节项；full 布局按每 lcluster 8 字节索引读取。
+- LZ4 块解码器在 crate 内实现（不引新依赖），只解请求的 extent，能跳过 `LZ4_0PADDING` 的前导零填充，尾部残余字节不会被误当成下一个 token；`SHIFTED` / `INTERLACED` 的 plain 尾 pcluster 也已处理。
+- 压缩 pcluster 在分配输出缓冲前先校验索引类型、cluster 范围、块地址与镜像边界，畸形 inode 报格式错误而不是先按 `i_size` 物化。
+- 用真实 vivo OTA 验证：`odm.img` 11 个文件、`product.img` 175 个文件（397 MB）与 `fsck.erofs` 逐字节一致；fixture 覆盖 compact 与 legacy-full，包括 9,000 字节压缩文件最后一个 PLAIN 项正好落在 EOF。
+- 明确拒绝：LZMA/其他算法、大 pcluster（`COMPR_CFGS`）、tail-packing（`INLINE_PCLUSTER`）、fragments/dedupe 与多设备镜像。`read_file()` 仍物化整文件，没有可配置大小上限。
+
+### 0.7.3
+
+- The chunk branch now validates every needed chunk index entry (including `device_id`, block address and data range) before allocating the output buffer; a malformed 128 MiB chunk image under a 96 MiB `RLIMIT_AS` reports `multi-device erofs is not supported` instead of the allocation error.
+- More checked arithmetic: `disk_bytes`, `inline_off`, chunk spans and the chunk-table alignment; `table_off + unit * chunk` is checked explicitly.
+- `read_file()` still materializes the whole file and has no configurable size cap; memory exhaustion is reported as `erofs: cannot allocate N bytes for nid X` via `try_reserve_exact`, but overcommit may still OOM later. The chunk pre-scan avoids allocating before table validation, not a full read-size limit.
+- `Entry.inode` now carries a Python-visible docstring noting the 32-bit view can collide for nids above 2^32.
+
+### 0.7.2
+
+- Chunk-based files are allowed to be larger than the image: `i_size` is a logical length and `EROFS_NULL_ADDR` chunks read as zeroes, so `list` / `stat` / `read_file` now work on sparse files whose logical size exceeds the device size. Flat layouts keep the strict `size <= device size` bound.
+- Null and inline-tail validation now happens before the output buffer is allocated; all large allocations use `try_reserve_exact` and return `erofs: cannot allocate N bytes for nid X` instead of aborting the process on OOM. A 128 MiB `i_size` at the device-size boundary now reports `inline data cross block boundary` (or the allocation error for flat files) under a 96 MiB address-space limit.
+- Checked arithmetic for `meta_blkaddr * block + nid * 32`, the chunk index table length, and chunk data offsets; 8-byte chunk indexes with a non-zero `device_id` are refused instead of silently reading the primary device.
+- `fmt_ts()` computes days/seconds from the full `u64`, so mtimes above `i64::MAX` no longer wrap into negative years.
+
+### 0.7.1
+
+- EROFS hardening against malformed images: the inline tail is rejected unless it stays inside the metadata block (`inline data cross block boundary @ nid`, matching `erofs_map_blocks_flatmode()`), and `i_size` above the device size is refused before any allocation instead of aborting the process with a giant `vec![0; size]`.
+- Flat data blocks, the chunk index table and every chunk address are bounds-checked against the image size; unknown `feature_incompat` bits are refused (`known mask 0x3f`) instead of being silently accepted.
+- Compact inodes now inherit `build_time` / `build_time_nsec` from the superblock, and extended-inode `i_mtime` is kept as 64-bit end to end instead of being truncated to 32 bits.
+- Directory entries keep the full 64-bit nid for lookup; the public `inode` field remains the 32-bit view, so sparse EROFS images with nids above 2^32 resolve correctly.
+- New fixtures/tests: a 4 KiB-chunk image with a 40000-byte file crossing many chunk boundaries, a hand-built 8-byte chunk-index image with a NULL (hole) chunk, and a sparse 64-bit-nid image.
+
+### 0.7.0
+
+- 新增只读 EROFS 支持（`src/fs/erofs.rs`）：按 Linux 6.1 `fs/erofs/erofs_fs.h` 的磁盘格式实现，不是移植内核代码。支持 32 字节 compact / 64 字节 extended inode、flat plain / flat inline（尾块内联）/ chunk-based（chunk 索引或 4 字节块映射、空洞补零）数据布局、多块目录、符号链接、`feature_compat` 的超级块校验和（crc32c 覆盖块内 1024 字节之后的部分）。
+- 压缩（LZ4/LZMA、tail-packing、fragments/dedupe）与多设备镜像在打开或读取 inode 时明确报 `compressed erofs is not supported`，不会把压缩数据当文件内容返回；写操作报 `filesystem is read-only`。
+- 测试用真实 `mkfs.erofs 1.5` 生成的镜像（默认布局、`--chunksize=4096`、`-zlz4hc`、`--preserve-mtime` 扩展 inode），覆盖目录遍历、跨块文件、内联文件、符号链接、400 项多块目录、extract 与只读拒绝。
+
+
+
+### 0.6.1
+
+- 修 panic：`s_maxlen` 来自日志超级块、块数来自 `i_size`，两者不一致时 `jb(blk)` 会切片越界。现在读完 jsb 校验 `i_size` 是块大小整数倍、`s_maxlen <= 块数`、`s_first` 在范围内、`s_start`（非 0 时）在范围内；所有日志块读取改走 `jb_at()`，越界返回 `journal block N outside journal inode` 错误。`replay=True` 与 `force=True` 都走同一套检查，不再 panic。
+- `csum_v2` 的用例改成双 tag（14 字节步长：12 字节 tag + 2 字节增量），确认第二个 tag 从 +14 开始，而不是被单 tag fixture 掩盖步长错误。
+- 测试辅助函数按日志 inode 的块表写块，不再假设日志区物理连续。
+
+### 0.6.0
+
+- 日志校验补到 tag 级：按 `jbd2_block_tag_csum_verify()` 复算 `crc32c(seed, seq)` 再叠整个数据块，`csum_v3` 比较 32 位、`csum_v2` 只比较低 16 位。数据块被改但 descriptor 块尾 csum 仍然正确时，现在会报 `journal data block N checksum mismatch in transaction S`，`force=True` 仍可覆盖。
+- 测试：fixture 的 tag csum 改为内核公式（原来是对 tag 字节算的，只够骗过自己的校验器）；新增“只翻数据块一个字节、descriptor 不动 → 拒绝且镜像 sha256 不变”；新增 `csum_v2`（12 字节 tag、低 16 位）回放用例。
+- `_csum_journal_image()` 的临时文件改用 `tempfile.TemporaryDirectory()`，写临时文件失败也不会漏目录。
+
+### 0.5.4
+
+- 打包卫生：`_csum_journal_image()` 的临时输入改到系统临时目录并在写盘后删除，不再落进 `tests/images/`；已从 Git 索引移除 `tests/images/_jc_hello.txt`、`_jc_world.txt`，`.gitignore` 加 `/tests/images/_jc_*.txt`。单跑 `t_ext4_journal_valid_csum` 不会再把工作区弄脏，sdist 不再包含这两个文件。无运行时变化。
+
+### 0.5.3
+
+- 新增 `journal_csum_mode()`：`s_checksum_type` 与 `feature_incompat` 的 csum_v2/csum_v3 位必须一致，否则拒绝——`type 0` 但 feature 带 csum（原来会直接 `return Ok()` 跳过全部块级校验）、`type 1` 但两个 feature 位都没置、v2 与 v3 同时置位，三种组合都报错。`verify_journal_checksums()` 与 `replay_journal()`（含 `start == 0` 早返回与 `force=True` 路径）共用这套判定。
+- `t_ext4_journal_csum_gate` 补两条：`type 0 + csum_v3 + 坏 descriptor csum` 默认拒绝且镜像 sha256 不变；`type 1 + feature 清空` 同样拒绝。
+
+### 0.5.2
+
+- `replay_journal()` 的 `csum_type` 检查移到 `start == 0` 早返回之前：`force=True` 遇到未知类型（如 3）时直接报错，不再进 `finish_recovery()` 改镜像。
+- 重写 `t_ext4_journal_valid_csum` 的 fixture：单个 tag 指向 `/world.txt`、`flags = SAME_UUID|LAST_TAG`，数据在块 2、commit 在块 3；`/world.txt` 初始为 15 个 `X`，回放后必须是 `VALID-CSUM-REPL`（0.5.1 的用例没设 LAST_TAG，回放块数为 0，断言的是文件初始值，属假阳性）。校验和类型门禁补 `force=True` + `start=0` 断言：必须报 unsupported，且镜像 sha256 不变。
+
+### 0.5.1
+
+- 修 `verify_journal_checksums()` 里 jbd2 超级块校验和清零位置：`s_checksum` 在 `0xFC..0x100`，之前误清零 1020..1024，导致合法 `csum_v3` 日志被全部判死（只能 `force` 回放）。
+- 日志校验和类型只接受 0（无）与 1（crc32c）；其他类型在 `replay_journal()` 写盘前直接拒绝，不再被当作 crc32c 静默接受；`finish_recovery()` 也只对类型 1 重写校验和。
+- 新增 `t_ext4_journal_valid_csum`：用真实 `csum_v3` 日志（超级块/descriptor/commit 校验和齐全）验证 `replay=True` 成功且数据落地；篡改 descriptor 一个字节后默认拒绝、`force=True` 可通过。

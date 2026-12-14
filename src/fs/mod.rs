@@ -48,22 +48,36 @@ pub fn detect(dev: Arc<dyn BlockDevice>) -> Result<FsKind> {
 }
 
 pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<FsKind> {
+    // Keep the first real I/O failure: swallowing it turns "backing file not
+    // loaded" or "image is corrupt" into the misleading "nothing here".
+    let mut probe_err: Option<Error> = None;
+    let mut note = |e: Error| {
+        if probe_err.is_none() {
+            probe_err = Some(e);
+        }
+    };
     // erofs: magic 0xE0F5E1E2 at offset 1024
-    if let Ok(m) = read_vec(&*dev, 1024, 4) {
-        if rd_le32(&m, 0) == 0xE0F5_E1E2 {
+    match read_vec(&*dev, 1024, 4) {
+        Ok(m) if rd_le32(&m, 0) == 0xE0F5_E1E2 => {
             return Ok(FsKind::Erofs(erofs::Erofs::open(dev)?));
         }
+        Ok(_) => {}
+        Err(e) => note(e),
     }
     // ext family: magic 0xEF53 at offset 1024 + 0x38
-    if let Ok(sb) = read_vec(&*dev, 0x438, 2) {
-        if rd_le16(&sb, 0) == 0xef53 {
+    match read_vec(&*dev, 0x438, 2) {
+        Ok(sb) if rd_le16(&sb, 0) == 0xef53 => {
             return Ok(FsKind::Ext(ext::Ext::open_with(dev, opts)?));
         }
+        Ok(_) => {}
+        Err(e) => note(e),
     }
-    if let Ok(b) = read_vec(&*dev, 0, 512) {
-        if &b[3..11] == b"NTFS    " {
+    match read_vec(&*dev, 0, 512) {
+        Ok(b) if &b[3..11] == b"NTFS    " => {
             return Ok(FsKind::Ntfs(ntfs::Ntfs::open(dev)?));
         }
+        Ok(_) => {}
+        Err(e) => note(e),
     }
     // exFAT is not supported (no exFAT driver)
     if let Ok(h) = read_vec(&*dev, 3, 8) {
@@ -71,12 +85,20 @@ pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<
             return Err(Error::new("exFAT is not supported by qemu-fs"));
         }
     }
-    if let Ok(b) = read_vec(&*dev, 0, 512) {
-        if mbr_fat_ok(&b) {
-            return Ok(FsKind::Fat(fat::Fat::open(dev)?));
-        }
+    match read_vec(&*dev, 0, 512) {
+        Ok(b) if mbr_fat_ok(&b) => return Ok(FsKind::Fat(fat::Fat::open(dev)?)),
+        Ok(_) => {}
+        Err(e) => note(e),
     }
-    Err(Error::new("no supported filesystem found (FAT12/16/32, ext2/3/4)"))
+    let list = "FAT12/16/32, ext2/3/4, NTFS, EROFS";
+    match probe_err {
+        Some(e) => Err(Error::new(format!(
+            "no supported filesystem found (probed for {list}); first probe failed: {e}"
+        ))),
+        None => Err(Error::new(format!(
+            "no supported filesystem found (probed for {list})"
+        ))),
+    }
 }
 
 
@@ -219,9 +241,15 @@ impl ExtractDir {
         })
     }
 
-    fn make_child_dir(&self, name: &str, path: &std::path::Path) -> Result<Self> {
+    fn make_child_dir(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        mode: u32,
+        mtime: Option<u64>,
+    ) -> Result<Self> {
         let c = extract_cstring(name)?;
-        let rc = unsafe { libc::mkdirat(self.fd, c.as_ptr(), 0o755 as libc::mode_t) };
+        let rc = unsafe { libc::mkdirat(self.fd, c.as_ptr(), (mode & 0o777) as libc::mode_t) };
         if rc != 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() != std::io::ErrorKind::AlreadyExists {
@@ -231,7 +259,31 @@ impl ExtractDir {
                 )));
             }
         }
-        self.open_child(name, path)
+        let child = self.open_child(name, path)?;
+        child.apply_meta(mode, mtime)?;
+        Ok(child)
+    }
+
+    /// Apply mode/mtime through the open directory fd (never through a host
+    /// path, so a symlink swap cannot redirect chmod/utimensat).
+    fn apply_meta(&self, mode: u32, mtime: Option<u64>) -> Result<()> {
+        let rc = unsafe { libc::fchmod(self.fd, (mode & 0o7777) as libc::mode_t) };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(Error::new(format!("extract: fchmod failed: {e}")));
+        }
+        if let Some(t) = mtime {
+            let times = [
+                libc::timespec { tv_sec: t as libc::time_t, tv_nsec: 0 },
+                libc::timespec { tv_sec: t as libc::time_t, tv_nsec: 0 },
+            ];
+            let rc = unsafe { libc::futimens(self.fd, times.as_ptr()) };
+            if rc != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(Error::new(format!("extract: futimens failed: {e}")));
+            }
+        }
+        Ok(())
     }
 
     fn create_file(
@@ -240,6 +292,8 @@ impl ExtractDir {
         path: &std::path::Path,
         data: &[u8],
         overwrite: bool,
+        mode: u32,
+        mtime: Option<u64>,
     ) -> Result<()> {
         let c = extract_cstring(name)?;
         let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -253,7 +307,7 @@ impl ExtractDir {
                 self.fd,
                 c.as_ptr(),
                 flags,
-                0o644 as libc::mode_t,
+                (mode & 0o777) as libc::mode_t,
             )
         };
         if fd < 0 {
@@ -275,6 +329,21 @@ impl ExtractDir {
         use std::io::Write;
         f.write_all(data)?;
         f.flush()?;
+        let rc = unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(Error::new(format!("extract: fchmod failed: {e}")));
+        }
+        if let Some(t) = mtime {
+            let times = [
+                libc::timespec { tv_sec: t as libc::time_t, tv_nsec: 0 },
+                libc::timespec { tv_sec: t as libc::time_t, tv_nsec: 0 },
+            ];
+            if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(Error::new(format!("extract: futimens failed: {e}")));
+            }
+        }
         Ok(())
     }
 
@@ -354,7 +423,13 @@ impl ExtractDir {
         Ok(ExtractDir { path: p })
     }
 
-    fn make_child_dir(&self, name: &str, path: &std::path::Path) -> Result<Self> {
+    fn make_child_dir(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        _mode: u32,
+        _mtime: Option<u64>,
+    ) -> Result<Self> {
         let p = self.path.join(name);
         std::fs::create_dir(&p).or_else(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -372,6 +447,8 @@ impl ExtractDir {
         path: &std::path::Path,
         data: &[u8],
         overwrite: bool,
+        _mode: u32,
+        _mtime: Option<u64>,
     ) -> Result<()> {
         let p = self.path.join(name);
         let mut opts = std::fs::OpenOptions::new();
@@ -386,6 +463,10 @@ impl ExtractDir {
         })?;
         use std::io::Write;
         f.write_all(data)?;
+        Ok(())
+    }
+
+    fn apply_meta(&self, _mode: u32, _mtime: Option<u64>) -> Result<()> {
         Ok(())
     }
 
@@ -411,6 +492,7 @@ fn extract_walk(
     n: &mut usize,
     overwrite: bool,
     allow_symlinks: bool,
+    preserve: bool,
 ) -> Result<()> {
     for e in fs.list(path)? {
         if !extract_safe_name(&e.name) {
@@ -432,7 +514,15 @@ fn extract_walk(
             dir.create_symlink(&e.name, &target, &link, overwrite)?;
             *n += 1;
         } else if e.is_dir {
-            let child = dir.make_child_dir(&e.name, &target)?;
+            let mode = if preserve {
+                e.mode as u32 & 0o7777
+            } else if e.is_dir {
+                0o755
+            } else {
+                0o644
+            };
+            let mtime = if preserve && e.mtime != 0 { Some(e.mtime) } else { None };
+            let child = dir.make_child_dir(&e.name, &target, mode, mtime)?;
             let mut child_rel = rel.to_vec();
             child_rel.push(e.name.clone());
             extract_walk(
@@ -444,10 +534,18 @@ fn extract_walk(
                 n,
                 overwrite,
                 allow_symlinks,
+                preserve,
             )?;
+            // child creation bumps the directory mtime again; restore it last.
+            if preserve {
+                child.apply_meta(e.mode as u32 & 0o7777,
+                                 if e.mtime != 0 { Some(e.mtime) } else { None })?;
+            }
         } else {
             let data = fs.read_file(&e.path)?;
-            dir.create_file(&e.name, &target, &data, overwrite)?;
+            let mode = if preserve { e.mode as u32 & 0o7777 } else { 0o644 };
+            let mtime = if preserve && e.mtime != 0 { Some(e.mtime) } else { None };
+            dir.create_file(&e.name, &target, &data, overwrite, mode, mtime)?;
             *n += 1;
         }
     }
@@ -776,11 +874,23 @@ impl FsKind {
 
     /// Create (or overwrite) a regular file with the given contents.
     pub fn create(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.create_with(path, data, None, None)
+    }
+
+    /// Create with optional POSIX mode (0o7777 mask) and mtime (Unix
+    /// seconds). FAT and NTFS have no POSIX mode to store; they ignore it.
+    pub fn create_with(
+        &self,
+        path: &str,
+        data: &[u8],
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> Result<()> {
         self.check_name_len(Self::leaf_name(path))?;
         let real = self.resolve_parent(path)?;
         match self {
             FsKind::Fat(f) => f.create_file(&real, data),
-            FsKind::Ext(e) => e.create_file(&real, data),
+            FsKind::Ext(e) => e.create_file_with(&real, data, mode, mtime),
             FsKind::Ntfs(n) => n.create_file(&real, data),
             FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
         }
@@ -788,11 +898,15 @@ impl FsKind {
 
     /// Create a directory.
     pub fn mkdir(&self, path: &str) -> Result<()> {
+        self.mkdir_with(path, None, None)
+    }
+
+    pub fn mkdir_with(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
         self.check_name_len(Self::leaf_name(path))?;
         let real = self.resolve_parent(path)?;
         match self {
             FsKind::Fat(f) => f.mkdir(&real),
-            FsKind::Ext(e) => e.mkdir(&real),
+            FsKind::Ext(e) => e.mkdir_with(&real, mode, mtime),
             FsKind::Ntfs(n) => n.mkdir(&real),
             FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
         }
@@ -841,12 +955,24 @@ impl FsKind {
                 let name = ent.file_name().to_string_lossy().to_string();
                 let path = format!("{base}/{name}");
                 let md = ent.metadata()?;
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    Some((md.permissions().mode() & 0o7777) as u16)
+                };
+                #[cfg(not(unix))]
+                let mode = None;
+                let mtime = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as u32);
                 if md.is_dir() {
-                    fs.mkdir(&path)?;
+                    fs.mkdir_with(&path, mode, mtime)?;
                     walk(fs, &ent.path(), &path, n)?;
                 } else if md.is_file() {
                     let data = std::fs::read(ent.path())?;
-                    fs.create(&path, &data)?;
+                    fs.create_with(&path, &data, mode, mtime)?;
                     *n += 1;
                 }
             }
@@ -865,7 +991,7 @@ impl FsKind {
     /// overwrite files unless the caller explicitly opts in, and rejects
     /// image symlinks by default.
     pub fn extract(&self, dest: &std::path::Path) -> Result<usize> {
-        self.extract_with(dest, false, false)
+        self.extract_with(dest, false, false, true)
     }
 
     /// Extract with explicit host-side policy.
@@ -880,10 +1006,19 @@ impl FsKind {
         dest: &std::path::Path,
         overwrite: bool,
         allow_symlinks: bool,
+        preserve: bool,
     ) -> Result<usize> {
         let root = ExtractDir::open_root(dest)?;
         let mut n = 0usize;
-        extract_walk(self, "/", &root, dest, &[], &mut n, overwrite, allow_symlinks)?;
+        extract_walk(self, "/", &root, dest, &[], &mut n, overwrite, allow_symlinks,
+                     preserve)?;
+        if preserve {
+            let st = self.stat("/")?;
+            root.apply_meta(
+                st.mode as u32,
+                if st.mtime != 0 { Some(st.mtime) } else { None },
+            )?;
+        }
         Ok(n)
     }
 

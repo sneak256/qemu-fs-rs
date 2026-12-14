@@ -272,15 +272,19 @@ impl Filesystem {
         self.fs.writable()
     }
 
-    /// Create (or overwrite) a regular file.
-    #[pyo3(signature = (path, data=None))]
-    fn create(&self, path: &str, data: Option<Vec<u8>>) -> PyResult<()> {
-        self.fs.create(path, &data.unwrap_or_default()).map_err(err)
+    /// Create (or overwrite) a regular file. `mode` is the POSIX permission
+    /// bits to store (e.g. 0o755); only ext currently persists it.
+    #[pyo3(signature = (path, data=None, mode=None))]
+    fn create(&self, path: &str, data: Option<Vec<u8>>, mode: Option<u16>) -> PyResult<()> {
+        self.fs
+            .create_with(path, &data.unwrap_or_default(), mode, None)
+            .map_err(err)
     }
 
-    /// Create a directory.
-    fn mkdir(&self, path: &str) -> PyResult<()> {
-        self.fs.mkdir(path).map_err(err)
+    /// Create a directory. `mode` is the POSIX permission bits to store.
+    #[pyo3(signature = (path, mode=None))]
+    fn mkdir(&self, path: &str, mode: Option<u16>) -> PyResult<()> {
+        self.fs.mkdir_with(path, mode, None).map_err(err)
     }
 
     /// Remove a file or an empty directory.
@@ -292,9 +296,12 @@ impl Filesystem {
         self.fs.remove(path).map_err(err)
     }
 
-    /// Overwrite a file with new contents.
-    fn write_file(&self, path: &str, data: Vec<u8>) -> PyResult<()> {
-        self.fs.write_file(path, &data).map_err(err)
+    /// Overwrite a file with new contents (and optionally its mode).
+    #[pyo3(signature = (path, data, mode=None))]
+    fn write_file(&self, path: &str, data: Vec<u8>, mode: Option<u16>) -> PyResult<()> {
+        self.fs
+            .create_with(path, &data, mode, None)
+            .map_err(err)
     }
 
     /// Convenience: write a UTF-8 string.
@@ -308,15 +315,16 @@ impl Filesystem {
     /// symlink inside `dest`, and rejects symlinks from the image. Pass
     /// `overwrite=True` for regular files and `allow_symlinks=True` only for
     /// safe relative symlink targets.
-    #[pyo3(signature = (dest, *, overwrite=false, allow_symlinks=false))]
+    #[pyo3(signature = (dest, *, overwrite=false, allow_symlinks=false, preserve=true))]
     fn extract(
         &self,
         dest: &str,
         overwrite: bool,
         allow_symlinks: bool,
+        preserve: bool,
     ) -> PyResult<usize> {
         self.fs
-            .extract_with(std::path::Path::new(dest), overwrite, allow_symlinks)
+            .extract_with(std::path::Path::new(dest), overwrite, allow_symlinks, preserve)
             .map_err(err)
     }
 
@@ -329,7 +337,12 @@ impl Filesystem {
     #[pyo3(signature = (path=None, max_depth=None))]
     fn walk(&self, path: Option<&str>, max_depth: Option<usize>) -> PyResult<Vec<Entry>> {
         let p = path.unwrap_or("/");
-        let d = max_depth.unwrap_or(2).max(1).min(32);
+        let d = max_depth.unwrap_or(2);
+        if d == 0 || d > 32 {
+            return Err(PyRuntimeError::new_err(format!(
+                "max_depth must be between 1 and 32 (got {d}); refusing to clamp silently"
+            )));
+        }
         let v = self.fs.walk(p, d).map_err(err)?;
         Ok(v.into_iter().map(Entry::from).collect())
     }
@@ -379,8 +392,20 @@ impl Image {
         Ok(d.unbind())
     }
 
-    /// Read `size` bytes at `offset` (zero padded past EOF).
-    fn read(&self, offset: u64, size: usize) -> PyResult<Vec<u8>> {
+    /// Read `size` bytes at `offset`. Reads that extend past the end of the
+    /// image raise RuntimeError unless `allow_past_eof=True` is passed.
+    #[pyo3(signature = (offset, size, *, allow_past_eof=false))]
+    fn read(&self, offset: u64, size: usize, allow_past_eof: bool) -> PyResult<Vec<u8>> {
+        let end = offset
+            .checked_add(size as u64)
+            .ok_or_else(|| PyRuntimeError::new_err("read range overflows u64"))?;
+        if !allow_past_eof && end > self.dev.size() {
+            return Err(PyRuntimeError::new_err(format!(
+                "read of {size} bytes at {offset} ends at {end}, past the image size {}; \
+                 pass allow_past_eof=True to zero-pad instead",
+                self.dev.size()
+            )));
+        }
         let mut v = vec![0u8; size];
         self.dev.read_at(&mut v, offset).map_err(err)?;
         Ok(v)
@@ -395,7 +420,7 @@ impl Image {
     #[pyo3(signature = (sector, count=None))]
     fn read_sector(&self, sector: u64, count: Option<u64>) -> PyResult<Vec<u8>> {
         let n = count.unwrap_or(1);
-        self.read(sector * 512, (n * 512) as usize)
+        self.read(sector * 512, (n * 512) as usize, true)
     }
 
     fn partitions(&self) -> Vec<Partition> {
@@ -415,40 +440,32 @@ impl Image {
             .collect()
     }
 
-    /// Open a filesystem. With no argument, the first partition holding a
-    /// recognisable filesystem is used, falling back to the raw image.
-    #[pyo3(signature = (partition=None, replay=false, force=false))]
-    fn filesystem(&self, partition: Option<usize>, replay: bool, force: bool) -> PyResult<Filesystem> {
-        if (replay || force) && !self.dev.writable() {
-            return Err(PyRuntimeError::new_err(
-                "image opened read-only; pass qemu_fs.open(path, writable=True) to replay the journal",
-            ));
-        }
+    /// Open a filesystem. With no argument, the whole image is used when it
+    /// holds a filesystem directly; otherwise exactly one partition with a
+    /// recognisable filesystem is selected. Several candidates raise an
+    /// error instead of silently picking the first one - pass partition=N.
+    ///
+    /// Journal replay on a read-only image is done on a temporary copy by
+    /// default; the original file is never modified.
+    #[pyo3(signature = (partition=None, replay=false, force=false, replay_copy=true))]
+    fn filesystem(
+        &self,
+        partition: Option<usize>,
+        replay: bool,
+        force: bool,
+        replay_copy: bool,
+    ) -> PyResult<Filesystem> {
         let opts = qemu_fs_ext_opts(replay, force);
-        if let Some(idx) = partition {
-            let parts = partition::parse(&self.dev);
-            let p = parts
-                .into_iter()
-                .find(|p| p.index == idx)
-                .ok_or_else(|| PyRuntimeError::new_err(format!("partition {idx} not found")))?;
-            let dev: Arc<dyn BlockDevice> = Arc::new(SubDevice::new(
-                self.dev.clone(),
-                p.start,
-                p.length,
-                format!("partition{idx}"),
-            ));
-            let k = fs::detect_with(dev, opts).map_err(err)?;
-            return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
-        }
-        for p in partition::parse(&self.dev) {
-            let dev: Arc<dyn BlockDevice> =
-                Arc::new(SubDevice::new(self.dev.clone(), p.start, p.length, "partition"));
-            if let Ok(k) = fs::detect_with(dev, opts) {
-                return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
+        if (replay || force) && !self.dev.writable() {
+            if !replay_copy {
+                return Err(PyRuntimeError::new_err(
+                    "image opened read-only; replay would modify it. Use replay_copy=True (default) \
+                     to replay on a temporary copy, or open(path, writable=True) after making a backup",
+                ));
             }
+            return replay_on_copy(&self.path, &self.format, partition, opts);
         }
-        let k = fs::detect_with(self.dev.clone(), opts).map_err(err)?;
-        Ok(Filesystem { kind_name: k.kind().to_string(), fs: k })
+        fs_from_dev(self.dev.clone(), partition, opts)
     }
 
     /// Return this image as a slice (useful for partitions/extents).
@@ -468,17 +485,106 @@ impl Image {
                 "image larger than 1 GiB; use read(offset, size)",
             ));
         }
-        self.read(0, size)
+        self.read(0, size, false)
     }
 }
 
+fn fs_from_dev(
+    dev: Arc<dyn BlockDevice>,
+    partition: Option<usize>,
+    opts: ExtOpenOptions,
+) -> PyResult<Filesystem> {
+    if let Some(idx) = partition {
+        let parts = partition::parse(&dev);
+        let p = parts
+            .into_iter()
+            .find(|p| p.index == idx)
+            .ok_or_else(|| PyRuntimeError::new_err(format!(
+                "partition {idx} not found; partitions are numbered from 1 (see .partitions())"
+            )))?;
+        let sub: Arc<dyn BlockDevice> = Arc::new(SubDevice::new(
+            dev.clone(),
+            p.start,
+            p.length,
+            format!("partition{idx}"),
+        ));
+        let k = fs::detect_with(sub, opts).map_err(err)?;
+        return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
+    }
+    let mut found: Vec<(usize, FsKind)> = Vec::new();
+    for p in partition::parse(&dev) {
+        let sub: Arc<dyn BlockDevice> =
+            Arc::new(SubDevice::new(dev.clone(), p.start, p.length, "partition"));
+        if let Ok(k) = fs::detect_with(sub, opts) {
+            found.push((p.index, k));
+        }
+    }
+    if found.len() > 1 {
+        let list = found
+            .iter()
+            .map(|(i, k)| format!("partition {i}: {}", k.kind()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(PyRuntimeError::new_err(format!(
+            "multiple filesystems found ({list}); pass partition=N to choose one explicitly"
+        )));
+    }
+    if let Some((_, k)) = found.pop() {
+        return Ok(Filesystem { kind_name: k.kind().to_string(), fs: k });
+    }
+    let k = fs::detect_with(dev, opts).map_err(err)?;
+    Ok(Filesystem { kind_name: k.kind().to_string(), fs: k })
+}
+
+/// Replay the journal on a temporary copy so a read-only image is never
+/// touched. The copy is unlinked right after opening; the open file handle
+/// keeps it alive for the lifetime of the returned filesystem.
+fn replay_on_copy(
+    path: &str,
+    format: &str,
+    partition: Option<usize>,
+    opts: ExtOpenOptions,
+) -> PyResult<Filesystem> {
+    let src = std::path::Path::new(path);
+    if !src.is_file() {
+        return Err(PyRuntimeError::new_err(format!(
+            "journal replay on a copy needs a real image file, got {path:?}; \
+             open the image again with writable=True if you really want in-place replay"
+        )));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "qemu_fs_replay_{}_{}.img",
+        std::process::id(),
+        stamp
+    ));
+    std::fs::copy(src, &tmp).map_err(|e| {
+        PyRuntimeError::new_err(format!("cannot create replay copy of {path}: {e}"))
+    })?;
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| PyRuntimeError::new_err("cannot build a UTF-8 replay copy path"))?;
+    let opened = crate::format::open_ext_opts(tmp_str, Some(format), true, false);
+    let _ = std::fs::remove_file(&tmp);
+    let dev = opened.map_err(|e| {
+        PyRuntimeError::new_err(format!(
+            "cannot open the replay copy of {path} writable (backing files are not copied): {e}"
+        ))
+    })?;
+    fs_from_dev(dev, partition, opts)
+}
+
 #[pyfunction]
-#[pyo3(signature = (path, format=None, *, writable=false, allow_backing=false))]
+#[pyo3(signature = (path, format=None, *, writable=false, allow_backing=false, backup=false))]
 fn open(
     path: &str,
     format: Option<&str>,
     writable: bool,
     allow_backing: bool,
+    backup: bool,
 ) -> PyResult<Image> {
     let fmt_name = match format {
         Some(f) if f != "auto" => f.to_string(),
@@ -490,6 +596,17 @@ fn open(
         }
     };
     let dev = format::open_ext_opts(path, Some(&fmt_name), writable, allow_backing).map_err(err)?;
+    if writable && backup {
+        let bak = format!("{path}.bak");
+        if std::path::Path::new(&bak).exists() {
+            return Err(PyRuntimeError::new_err(format!(
+                "refusing to overwrite existing backup {bak}; move it away first"
+            )));
+        }
+        std::fs::copy(path, &bak).map_err(|e| {
+            PyRuntimeError::new_err(format!("cannot create backup {bak}: {e}"))
+        })?;
+    }
     Ok(Image {
         dev,
         path: path.to_string(),

@@ -33,12 +33,24 @@ def show(path):
         for p in parts:
             print(f"  #{p.index} {p.kind:<22} {fmt_size(p.start):>10} +{fmt_size(p.length)} {p.label}")
 
+    fs = None
+    label = None
     try:
         fs = img.filesystem()
+        label = fs.kind_name
     except RuntimeError as e:
-        print(f"文件系统: 无法打开 ({e})")
-        return
-    print(f"文件系统: {fs.kind_name}")
+        if parts:
+            for p in parts:
+                try:
+                    fs = p.filesystem()
+                    label = f"{fs.kind_name} (partition {p.index})"
+                    break
+                except RuntimeError:
+                    fs = None
+        if fs is None:
+            print(f"文件系统: 无法打开 ({e})")
+            return
+    print(f"文件系统: {label}")
     for e in fs.ls("/"):
         kind = "dir " if e.is_dir else ("link" if e.is_symlink else "file")
         print(f"  {kind} {fmt_size(e.size):>10}  {e.path}")

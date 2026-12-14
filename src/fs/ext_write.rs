@@ -1338,6 +1338,18 @@ impl Ext {
     }
 
     pub fn create_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.create_file_with(path, data, None, None)
+    }
+
+    /// Create/overwrite a file, optionally with an explicit mode (low 12
+    /// permission bits, e.g. 0o755) and mtime (Unix seconds).
+    pub fn create_file_with(
+        &self,
+        path: &str,
+        data: &[u8],
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> Result<()> {
         self.check_writable()?;
         let (parent, name) = Self::split(path);
         Self::check_name(&name)?;
@@ -1353,8 +1365,9 @@ impl Ext {
             }
             None => {
                 let i = self.alloc_inode(false)?;
-                let mut ino_raw = self.new_inode(S_IFREG | 0o644);
-                let t = now();
+                let perm = mode.unwrap_or(0o644) & 0o7777;
+                let mut ino_raw = self.new_inode(S_IFREG | perm);
+                let t = mtime.unwrap_or_else(now);
                 ino_raw[8..12].copy_from_slice(&t.to_le_bytes());
                 ino_raw[12..16].copy_from_slice(&t.to_le_bytes());
                 ino_raw[16..20].copy_from_slice(&t.to_le_bytes());
@@ -1365,6 +1378,17 @@ impl Ext {
             }
         };
         let mut raw = self.inode_raw(ino)?;
+        if existing.is_some() {
+            if let Some(perm) = mode {
+                let old = rd_le16(&raw, 0);
+                raw[0..2].copy_from_slice(&((old & !0o7777) | (perm & 0o7777)).to_le_bytes());
+            }
+            if let Some(t) = mtime {
+                raw[8..12].copy_from_slice(&t.to_le_bytes());
+                raw[12..16].copy_from_slice(&t.to_le_bytes());
+                raw[16..20].copy_from_slice(&t.to_le_bytes());
+            }
+        }
         if std::env::var_os("EXT_DEBUG").is_some() {
             eprintln!(
                 "[ext] create ino={} mode={:#x} flags={:#x} size={} off={}",
@@ -1376,10 +1400,21 @@ impl Ext {
             );
         }
         self.write_data(ino, &mut raw, data)?;
+        if let Some(t) = mtime {
+            let mut raw = self.inode_raw(ino)?;
+            raw[8..12].copy_from_slice(&t.to_le_bytes());
+            raw[12..16].copy_from_slice(&t.to_le_bytes());
+            raw[16..20].copy_from_slice(&t.to_le_bytes());
+            self.write_inode(ino, &mut raw)?;
+        }
         Ok(())
     }
 
     pub fn mkdir(&self, path: &str) -> Result<()> {
+        self.mkdir_with(path, None, None)
+    }
+
+    pub fn mkdir_with(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
         self.check_writable()?;
         let (parent, name) = Self::split(path);
         Self::check_name(&name)?;
@@ -1388,9 +1423,10 @@ impl Ext {
             return Err(Error::new(format!("ext: {path} already exists")));
         }
         let ino = self.alloc_inode(true)?;
-        let mut raw = self.new_inode(S_IFDIR | 0o755);
+        let perm = mode.unwrap_or(0o755) & 0o7777;
+        let mut raw = self.new_inode(S_IFDIR | perm);
         raw[26..28].copy_from_slice(&2u16.to_le_bytes());
-        let t = now();
+        let t = mtime.unwrap_or_else(now);
         raw[8..12].copy_from_slice(&t.to_le_bytes());
         raw[12..16].copy_from_slice(&t.to_le_bytes());
         raw[16..20].copy_from_slice(&t.to_le_bytes());
@@ -1414,6 +1450,13 @@ impl Ext {
             );
         }
         self.dir_insert(pino, &name, ino, 2)?;
+        if let Some(t) = mtime {
+            let mut raw = self.inode_raw(ino)?;
+            raw[8..12].copy_from_slice(&t.to_le_bytes());
+            raw[12..16].copy_from_slice(&t.to_le_bytes());
+            raw[16..20].copy_from_slice(&t.to_le_bytes());
+            self.write_inode(ino, &mut raw)?;
+        }
         // parent link count +1
         let mut prow = self.inode_raw(pino)?;
         let links = rd_le16(&prow, 26) + 1;

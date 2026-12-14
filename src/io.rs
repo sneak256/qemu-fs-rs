@@ -88,6 +88,37 @@ pub struct FileDevice {
     size: AtomicU64,
     path: PathBuf,
     rw: bool,
+    lock_key: Option<PathBuf>,
+}
+
+/// Files this process holds a writable flock on. Re-opening the same image
+/// inside one process must not trip over its own lock, while another qemu-fs
+/// process still gets refused.
+fn held_locks() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static HELD: std::sync::OnceLock<Mutex<HashMap<PathBuf, usize>>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Ask the kernel whether another process holds a traditional fcntl write
+/// lock - the kind QEMU and qemu-img take. F_GETLK is a query: it does not
+/// acquire anything, so it cannot leak a lock on filesystems with quirky
+/// lock handling (overlayfs in containers, for instance).
+#[cfg(unix)]
+fn foreign_write_lock(f: &File) -> Option<String> {
+    use std::os::unix::io::AsRawFd;
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETLK, &mut fl) };
+    if rc != 0 {
+        return None;
+    }
+    if fl.l_type == libc::F_UNLCK as libc::c_short || fl.l_pid == std::process::id() as libc::pid_t {
+        return None;
+    }
+    Some(format!("pid {} holds a write lock", fl.l_pid))
 }
 
 impl FileDevice {
@@ -110,11 +141,44 @@ impl FileDevice {
             .open(&path)
             .map_err(|e| Error::new(format!("cannot open {}: {e}", path.display())))?;
         let size = file.metadata()?.len();
+        let mut lock_key = None;
+        if writable {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                if let Some(holder) = foreign_write_lock(&file) {
+                    return Err(Error::new(format!(
+                        "cannot open {} writable: QEMU/qemu-img is using it ({holder}). \
+                         Close QEMU/qemu-img or open a copy, or use backup=True with a separate copy.",
+                        path.display()
+                    )));
+                }
+                let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let mut held = held_locks().lock().unwrap();
+                if let Some(n) = held.get_mut(&key) {
+                    *n += 1;
+                } else {
+                    let rc =
+                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                    if rc != 0 {
+                        let e = std::io::Error::last_os_error();
+                        return Err(Error::new(format!(
+                            "cannot open {} writable: the image is locked by another process ({e}). \
+                             Close QEMU/qemu-img or open a copy, or use backup=True with a separate copy.",
+                            path.display()
+                        )));
+                    }
+                    held.insert(key.clone(), 1);
+                }
+                lock_key = Some(key);
+            }
+        }
         Ok(FileDevice {
             file: Mutex::new(file),
             size: AtomicU64::new(size),
             path,
             rw: writable,
+            lock_key,
         })
     }
 
@@ -124,6 +188,20 @@ impl FileDevice {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for FileDevice {
+    fn drop(&mut self) {
+        if let Some(key) = &self.lock_key {
+            let mut held = held_locks().lock().unwrap();
+            if let Some(n) = held.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    held.remove(key);
+                }
+            }
+        }
     }
 }
 

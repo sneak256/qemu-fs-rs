@@ -244,7 +244,7 @@ def t_qcow2_backing_escape():
     if not os.path.exists(src):
         print("  SKIP qcow2 backing escape (no overlay.qcow2)")
         return
-    td = tempfile.mkdtemp(prefix="qfs_backing_", dir=IMG)
+    td = tempfile.mkdtemp(prefix="qfs_backing_", dir=tempfile.gettempdir())
     outer = os.path.dirname(td)
     secret = os.path.join(outer, "_qfs_backing_secret.qcow2")
     outside = os.path.join(outer, "_qfs_backing_outside.qcow2")
@@ -663,7 +663,7 @@ def t_extract_host_symlink():
     if not os.path.exists(src):
         print("  SKIP extract host symlink (no ext4.img)")
         return
-    td = tempfile.mkdtemp(prefix="qfs_extract_host_", dir=IMG)
+    td = tempfile.mkdtemp(prefix="qfs_extract_host_", dir=tempfile.gettempdir())
     work = os.path.join(td, "w.img")
     out = os.path.join(td, "out")
     outside = os.path.join(td, "outside")
@@ -731,7 +731,7 @@ def t_extract_no_overwrite():
     if not os.path.exists(src):
         print("  SKIP extract no overwrite (no ext4.img)")
         return
-    td = tempfile.mkdtemp(prefix="qfs_extract_over_", dir=IMG)
+    td = tempfile.mkdtemp(prefix="qfs_extract_over_", dir=tempfile.gettempdir())
     work = os.path.join(td, "w.img")
     out = os.path.join(td, "out")
     try:
@@ -762,7 +762,7 @@ def t_extract_image_symlink():
     if not (_which("mkfs.ext4") and _which("debugfs")):
         print("  SKIP extract image symlink (no e2fsprogs)")
         return
-    td = tempfile.mkdtemp(prefix="qfs_extract_link_", dir=IMG)
+    td = tempfile.mkdtemp(prefix="qfs_extract_link_", dir=tempfile.gettempdir())
     payload = os.path.join(td, "payload")
     try:
         with open(payload, "wb") as f:
@@ -1736,18 +1736,25 @@ def t_writable_guard():
           [e.name for e in fs.list("/")])
     raw = q.open(os.path.join(IMG, "ext4_inline.img")).filesystem()
     check("qcow2 ext content", fs.read_file("/small.txt") == raw.read_file("/small.txt"))
+    wimg = tempfile.mktemp(prefix="qfs_wguard_", suffix=".qcow2")
+    shutil.copyfile(img, wimg)
     check("qcow2 writable open allowed",
-          q.open(img, writable=True).filesystem().writable() is True)
+          q.open(wimg, writable=True).filesystem().writable() is True)
     vmdk = os.path.join(IMG, "disk.vmdk")
     if os.path.exists(vmdk):
+        wvmdk = tempfile.mktemp(prefix="qfs_wguard_", suffix=".vmdk")
+        shutil.copyfile(vmdk, wvmdk)
         try:
-            q.open(vmdk, writable=True)
+            q.open(wvmdk, writable=True)
             check("vmdk writable refused", False, "open went through")
         except Exception as exc:
             check("vmdk writable refused",
                   "writable open is not supported" in str(exc), str(exc)[:110])
+        os.unlink(wvmdk)
+    rimg = tempfile.mktemp(prefix="qfs_wguard_", suffix=".img")
+    shutil.copyfile(os.path.join(IMG, "ext4_inline.img"), rimg)
     check("raw writable still allowed",
-          q.open(os.path.join(IMG, "ext4_inline.img"), writable=True).filesystem().writable() is True)
+          q.open(rimg, writable=True).filesystem().writable() is True)
 
 
 def t_qcow2_write():
@@ -2425,6 +2432,112 @@ def t_erofs_nid64():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def t_api_contract():
+    print("api contract")
+    td = tempfile.mkdtemp(prefix="qfs_api_")
+    try:
+        src = os.path.join(td, "host")
+        os.mkdir(src)
+        script = os.path.join(src, "x.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\necho hi\n")
+        os.chmod(script, 0o755)
+        os.utime(script, (1700000000, 1700000000))
+        sub = os.path.join(src, "sub")
+        os.mkdir(sub)
+        os.utime(sub, (1700000100, 1700000100))
+
+        img_path = os.path.join(td, "ext4.img")
+        shutil.copyfile(os.path.join(IMG, "ext4_inline.img"), img_path)
+        img = q.open(img_path, writable=True)
+        fs = img.filesystem()
+        n = fs.import_tree(src)
+        check("import_tree count", n == 1, str(n))
+        st = fs.stat("/x.sh")
+        check("import keeps exec bit", (st.mode & 0o777) == 0o755, str(st.mode))
+        check("import keeps mtime", st.mtime == "2023-11-14 22:13:20 UTC", st.mtime)
+        check("import dir mtime", fs.stat("/sub").mtime == "2023-11-14 22:15:00 UTC",
+              fs.stat("/sub").mtime)
+
+        out = os.path.join(td, "out")
+        n = fs.extract(out)
+        check("extract count", n == 2, str(n))
+        hst = os.stat(os.path.join(out, "x.sh"))
+        check("extract restores mode", (hst.st_mode & 0o777) == 0o755, oct(hst.st_mode))
+        check("extract restores mtime", int(hst.st_mtime) == 1700000000, str(hst.st_mtime))
+        check("extract dir mtime", int(os.stat(os.path.join(out, "sub")).st_mtime) == 1700000100)
+
+        fs.create("/made.sh", b"#!/bin/sh\n", mode=0o755)
+        check("create mode", (fs.stat("/made.sh").mode & 0o777) == 0o755)
+        fs.mkdir("/made_dir", mode=0o700)
+        check("mkdir mode", (fs.stat("/made_dir").mode & 0o777) == 0o700)
+        fs.write_file("/made.sh", b"#!/bin/sh\necho bye\n", mode=0o700)
+        check("write_file mode update", (fs.stat("/made.sh").mode & 0o777) == 0o700)
+
+        size = img.info()["size"]
+        size = int(size) if not isinstance(size, int) else size
+        try:
+            img.read(size, 16)
+            check("read past eof raises", False)
+        except RuntimeError as e:
+            check("read past eof raises", "past the image size" in str(e), str(e))
+        padded = img.read(size, 16, allow_past_eof=True)
+        check("read past eof explicit pad", padded == b"\0" * 16)
+
+        try:
+            fs.walk("/", max_depth=0)
+            check("walk depth 0 raises", False)
+        except RuntimeError as e:
+            check("walk depth 0 raises", "between 1 and 32" in str(e), str(e))
+        try:
+            fs.walk("/", max_depth=33)
+            check("walk depth 33 raises", False)
+        except RuntimeError as e:
+            check("walk depth 33 raises", "between 1 and 32" in str(e), str(e))
+
+        dual_path = os.path.join(IMG, "dual.img")
+        if os.path.exists(dual_path):
+            dual = q.open(dual_path)
+            try:
+                dual.filesystem()
+                check("dual auto raises", False)
+            except RuntimeError as e:
+                check("dual auto raises", "multiple filesystems found" in str(e), str(e))
+            f1 = dual.filesystem(partition=1)
+            f2 = dual.filesystem(partition=2)
+            check("dual partition 1", f1.kind_name == "fat32", f1.kind_name)
+            check("dual partition 2", f2.kind_name == "ext4", f2.kind_name)
+        else:
+            print("  SKIP dual.img not built")
+
+        code = "import qemu_fs as q; q.open(%r, writable=True)" % img_path
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        check("flock blocks second process", proc.returncode != 0, proc.stderr.strip())
+
+        qc = os.path.join(IMG, "qcow2_ext4.img")
+        before = hashlib.sha256(open(qc, "rb").read()).hexdigest()
+        rfs = q.open(qc).filesystem(replay=True)
+        check("replay on read-only works on copy", rfs.kind_name == "ext4", rfs.kind_name)
+        after = hashlib.sha256(open(qc, "rb").read()).hexdigest()
+        check("replay copy leaves original", before == after)
+        try:
+            q.open(qc).filesystem(replay=True, replay_copy=False)
+            check("replay copy opt-out refuses", False)
+        except RuntimeError as e:
+            check("replay copy opt-out refuses", "read-only" in str(e), str(e))
+
+        bimg = os.path.join(td, "backup.img")
+        shutil.copyfile(os.path.join(IMG, "ext4_inline.img"), bimg)
+        bi = q.open(bimg, writable=True, backup=True)
+        bhash = hashlib.sha256(open(bimg + ".bak", "rb").read()).hexdigest()
+        check("backup created", os.path.exists(bimg + ".bak"))
+        bi.filesystem().create("/under_backup.txt", b"data")
+        check("backup keeps pre-write bytes",
+              hashlib.sha256(open(bimg + ".bak", "rb").read()).hexdigest() == bhash)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
     t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)
@@ -2500,6 +2613,7 @@ def main():
     t_ext4_name_limit()
     t_default_read_only()
     t_errors()
+    t_api_contract()
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     if FAILED:
         print("failures:")
