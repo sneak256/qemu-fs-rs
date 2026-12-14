@@ -105,6 +105,19 @@ impl Ext {
                     "ext: inline data shares an xattr block with other inodes; refusing to convert (run e2fsck first)",
                 ));
             }
+            // The block is normally owned by this inode alone, but it may also
+            // carry unrelated attributes (e.g. security.selinux). Those must
+            // not be dropped with the inline-data entry, so refuse instead of
+            // freeing the whole block behind the caller's back.
+            let others = Self::xattr_block_entries(&blk)?
+                .into_iter()
+                .filter(|(index, name, _)| !(*index == 7 && name.as_slice() == b"data"))
+                .count();
+            if others > 0 {
+                return Err(Error::new(
+                    "ext: inline data shares an xattr block with other attributes; refusing to convert and drop them",
+                ));
+            }
             self.free_blocks(&[acl])?;
             inode[104..108].fill(0);
         }
@@ -158,7 +171,11 @@ impl Ext {
         let mut cur = isz;
         let mut p = first;
         for (name_index, name, value) in &kept {
-            cur -= value.len();
+            // e2fsprogs/kernel place values with EXT4_XATTR_SIZE(), i.e. the
+            // size rounded up to 4; without the rounding e_value_offs lands on
+            // a 2-byte boundary and e2fsck reports an allocation collision.
+            let size = (value.len() + 3) & !3;
+            cur = cur.checked_sub(size).ok_or_else(|| Error::new("ext: xattrs do not fit in the inode"))?;
             let offs = cur - first;
             inode[p] = name.len() as u8;
             inode[p + 1] = *name_index;
@@ -169,9 +186,48 @@ impl Ext {
             inode[p + 16..p + 16 + name.len()].copy_from_slice(name);
             inode[cur..cur + value.len()].copy_from_slice(value);
             p += (16 + name.len() + 3) & !3;
+            if p > cur {
+                return Err(Error::new("ext: xattrs do not fit in the inode"));
+            }
         }
         // 4-byte zero terminator is already there thanks to the fill above
         Ok(())
+    }
+
+    /// Parse the entries of an external xattr block (32-byte header).
+    fn xattr_block_entries(blk: &[u8]) -> Result<Vec<(u8, Vec<u8>, Vec<u8>)>> {
+        const HDR: usize = 32;
+        let mut out = Vec::new();
+        let first = HDR;
+        let mut pos = first;
+        while pos + 16 <= blk.len() {
+            let name_len = blk[pos] as usize;
+            let name_index = blk[pos + 1];
+            if name_len == 0 && name_index == 0 && rd_le32(blk, pos) == 0 {
+                break;
+            }
+            if pos + 16 + name_len > blk.len() {
+                return Err(Error::new("ext: malformed xattr block entry"));
+            }
+            let value_offs = rd_le16(blk, pos + 2) as usize;
+            let value_inum = rd_le32(blk, pos + 4);
+            let value_size = rd_le32(blk, pos + 8) as usize;
+            if value_inum != 0 {
+                return Err(Error::new(
+                    "ext: xattr value stored in a separate inode is not supported",
+                ));
+            }
+            let name = blk[pos + 16..pos + 16 + name_len].to_vec();
+            let abs = first + value_offs;
+            let value = if value_size > 0 && abs + value_size <= blk.len() {
+                blk[abs..abs + value_size].to_vec()
+            } else {
+                Vec::new()
+            };
+            out.push((name_index, name, value));
+            pos += (16 + name_len + 3) & !3;
+        }
+        Ok(out)
     }
 
     fn block_off(&self, b: u64) -> u64 {

@@ -1412,6 +1412,9 @@ def t_ext4_hardlink_delete():
         _run(["debugfs", "-w", "-R", "ln /a.txt /b.txt", work])
         _run(["debugfs", "-w", "-R", f"sif <{ino}> links_count 2", work])
         fs = q.open(work, writable=True).filesystem()
+        a, b = fs.stat("/a.txt"), fs.stat("/b.txt")
+        check("ext4 hardlink same inode", a.inode == b.inode, f"{a.inode} vs {b.inode}")
+        check("ext4 hardlink reads through both", fs.read_file("/a.txt") == keep and fs.read_file("/b.txt") == keep)
         fs.remove("/a.txt")
         rc, out = _run(["e2fsck", "-fn", work], rc=True)
         check("ext4 hardlink fsck after one unlink", rc == 0, out[-200:])
@@ -1421,6 +1424,71 @@ def t_ext4_hardlink_delete():
         check("ext4 hardlink fsck after both", rc == 0, out[-200:])
     finally:
         for f in (work, os.path.join(IMG, "_link_payload")):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def t_ext4_xattr():
+    """ext4 xattrs (e.g. security.selinux) are not exposed by the API, but a
+    write must keep the ones already on the inode."""
+    print("ext4 xattr preserve")
+    src = os.path.join(IMG, "ext4_inline.img")
+    if not os.path.exists(src) or not _which("debugfs") or not _which("e2fsck"):
+        print("  SKIP ext4 xattr (no image/debugfs/e2fsck)")
+        return
+    label = "system_u:object_r:etc_t:s0"
+    work = os.path.join(IMG, "_ext4_xattr.img")
+    guard = os.path.join(IMG, "_ext4_xattr_guard.img")
+    try:
+        # inline_data inode: expanding it converts the tail into extents and
+        # has to repack the remaining xattrs into the inode body.
+        shutil.copyfile(src, work)
+        _run(["debugfs", "-w", "-R", f'ea_set /small.txt security.selinux "{label}"', work])
+        rc, out = _run(["debugfs", "-R", "ea_list /small.txt", work], rc=True)
+        check("ext4 xattr seeded", label in out, out[-120:])
+        fs = q.open(work, writable=True).filesystem()
+        long_text = "x" * 3000
+        fs.write_text("/small.txt", long_text)
+        check("ext4 xattr inline to extents", fs.read_text("/small.txt") == long_text)
+        fs = None
+        gc.collect()
+        rc, out = _run(["debugfs", "-R", "ea_list /small.txt", work], rc=True)
+        check("ext4 xattr survives inline conversion", label in out, out[-160:])
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("ext4 xattr inline fsck clean", rc == 0, out[-200:])
+
+        # Plain extent inode: overwriting the payload must leave the label.
+        shutil.copyfile(src, work)
+        _run(["debugfs", "-w", "-R", f'ea_set /small.txt security.selinux "{label}"', work])
+        fs = q.open(work, writable=True).filesystem()
+        fs.write_text("/small.txt", "short\n")
+        fs = None
+        gc.collect()
+        rc, out = _run(["debugfs", "-R", "ea_list /small.txt", work], rc=True)
+        check("ext4 xattr survives overwrite", label in out, out[-160:])
+        rc, out = _run(["e2fsck", "-fn", work], rc=True)
+        check("ext4 xattr overwrite fsck clean", rc == 0, out[-200:])
+
+        # system.data lives in an external block together with another attr:
+        # converting would have to drop that attr, so it must refuse instead.
+        shutil.copyfile(src, guard)
+        _run(["debugfs", "-w", "-R", f'ea_set /small.txt user.big "{"V" * 300}"', guard])
+        _, out = _run(["debugfs", "-R", "stat /small.txt", guard])
+        check("ext4 xattr block is external", "File ACL: 0" not in out, out[-160:])
+        fs = q.open(guard, writable=True).filesystem()
+        try:
+            fs.write_text("/small.txt", "y" * 3000)
+            check("ext4 xattr shared block refused", False, "converted and dropped user.big")
+        except RuntimeError as e:
+            check("ext4 xattr shared block refused", "refusing to convert" in str(e), str(e)[:110])
+        fs = None
+        gc.collect()
+        rc, out = _run(["debugfs", "-R", "ea_list /small.txt", guard], rc=True)
+        check("ext4 xattr guard keeps attrs", "user.big" in out, out[-160:])
+        rc, out = _run(["e2fsck", "-fn", guard], rc=True)
+        check("ext4 xattr guard fsck clean", rc == 0, out[-200:])
+    finally:
+        for f in (work, guard):
             if os.path.exists(f):
                 os.remove(f)
 
@@ -3229,6 +3297,7 @@ def main():
     t_ntfs_ads()
     t_ext4_uninit_groups()
     t_ext4_hardlink_delete()
+    t_ext4_xattr()
     t_qcow2_zero_cluster()
     t_fat12_subdir()
     t_fat_overwrite()

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1
+
+只修 ext4 扩展属性的两个数据安全问题，不扩大范围。xattr 仍没有读写 API。
+
+- 修复 ext4 inline_data 转 extent 时重打包 xattr 未按 4 字节对齐的问题：`e_value_offs` 落在 2 字节边界，`e2fsck` 报 `extended attribute is corrupt (allocation collision)` 并把该 inode 的 xattr 全部清掉。现在按 `EXT4_XATTR_SIZE()` 规则向上取整到 4 字节，并检查条目区与值区不重叠。
+- inline_data 转换遇到外置 xattr 块里还有别的属性（如 `security.selinux`）时改为明确拒绝（`refusing to convert and drop them`），不再整块释放、连带丢掉标签；只含 `system.data` 的独占块仍照旧释放。
+- 新增用例：inline 转换后标签保留且 `e2fsck` 干净、普通覆盖写保留标签、外置块拒绝且属性不动、硬链接同 inode 与双名读取。
+- 全量 **557 passed / 0 failed**，PATH 含 `fsck.fat` 时 **569/0**。
+
 ## 1.1.0
 
 新增从零格式化 ext4 和 FAT12/16/32，不依赖 e2fsprogs/dosfstools。
