@@ -245,7 +245,7 @@ qemu-fs-rs/
 │   ├── partition.rs     # MBR / GPT
 │   ├── fs/              # fat.rs、ext.rs、ext_write.rs、erofs.rs、squashfs.rs、ntfs.rs、mkfs.rs、mod.rs
 │   ├── py.rs            # PyO3 绑定
-│   ├── bin/qemu-fs.rs   # cargo 版 CLI
+│   ├── bin/qemu-fs.rs   # cargo 版 CLI，与 wheel 版同一套子命令（t_cli_bin 直接测它）
 │   └── lib.rs
 ├── python/qemu_fs/      # wheel 内 Python 包：__init__.py、cli.py、__main__.py
 ├── tests/
