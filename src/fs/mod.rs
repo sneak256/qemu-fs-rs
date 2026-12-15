@@ -7,6 +7,7 @@ pub mod ext_write;
 pub mod fat;
 pub mod mkfs;
 pub mod ntfs;
+pub mod squashfs;
 
 use crate::io::*;
 #[cfg(unix)]
@@ -19,6 +20,7 @@ pub enum FsKind {
     Ext(ext::Ext),
     Ntfs(ntfs::Ntfs),
     Erofs(erofs::Erofs),
+    Squashfs(squashfs::Squashfs),
 }
 
 #[derive(Clone)]
@@ -58,6 +60,14 @@ pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<
             probe_err = Some(e);
         }
     };
+    // squashfs: magic "hsqs" at offset 0
+    match read_vec(&*dev, 0, 4) {
+        Ok(m) if rd_le32(&m, 0) == 0x7371_7368 => {
+            return Ok(FsKind::Squashfs(squashfs::Squashfs::open(dev)?));
+        }
+        Ok(_) => {}
+        Err(e) => note(e),
+    }
     // erofs: magic 0xE0F5E1E2 at offset 1024
     match read_vec(&*dev, 1024, 4) {
         Ok(m) if rd_le32(&m, 0) == 0xE0F5_E1E2 => {
@@ -862,6 +872,7 @@ impl FsKind {
             }
             FsKind::Ntfs(_) => "ntfs",
             FsKind::Erofs(_) => "erofs",
+            FsKind::Squashfs(_) => "squashfs",
         }
     }
 
@@ -871,6 +882,7 @@ impl FsKind {
             FsKind::Ext(e) => e.info(),
             FsKind::Ntfs(n) => n.info(),
             FsKind::Erofs(e) => e.info(),
+            FsKind::Squashfs(e) => e.info(),
         }
     }
 
@@ -940,6 +952,7 @@ impl FsKind {
                     link_target: x.link_target,
                 })
                 .collect()),
+            FsKind::Squashfs(e) => e.list(p),
         }
     }
 
@@ -1020,6 +1033,7 @@ impl FsKind {
             FsKind::Ext(e) => e.read_range(&real, offset, length),
             FsKind::Ntfs(n) => n.read_range(&real, offset, length),
             FsKind::Erofs(e) => e.read_range(&real, offset, length),
+            FsKind::Squashfs(e) => e.read_range(&real, offset, length),
         }
     }
 
@@ -1030,6 +1044,7 @@ impl FsKind {
             FsKind::Ext(e) => e.read_file(&real),
             FsKind::Ntfs(n) => n.read_file(&real),
             FsKind::Erofs(e) => e.read_file(&real),
+            FsKind::Squashfs(e) => e.read_file(&real),
         }
     }
 
@@ -1074,6 +1089,7 @@ impl FsKind {
             // FAT has no symbolic links: reparse points do not exist there
             FsKind::Fat(_) => Ok(None),
             FsKind::Erofs(e) => Ok(e.stat(path)?.link_target.clone()),
+            FsKind::Squashfs(e) => Ok(e.stat_entry(path)?.link_target.clone()),
         }
     }
 
@@ -1141,6 +1157,7 @@ impl FsKind {
                     link_target: x.link_target,
                 })
             }
+            FsKind::Squashfs(e) => e.stat_entry(path),
         }
     }
 
@@ -1150,6 +1167,7 @@ impl FsKind {
             FsKind::Ext(e) => e.writable(),
             FsKind::Ntfs(n) => n.writable(),
             FsKind::Erofs(_) => false,
+            FsKind::Squashfs(_) => false,
         }
     }
 
@@ -1181,6 +1199,12 @@ impl FsKind {
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
                 ("remove", false), ("symlink", false), ("chmod", false),
                 ("mtime", false), ("rename", false),
+            ],
+            FsKind::Squashfs(_) => vec![
+                ("read", true), ("write", false), ("create", false), ("mkdir", false),
+                ("remove", false), ("symlink", false), ("chmod", false),
+                ("mtime", false), ("rename", false),
+                ("xattr", false), ("link", false),
             ],
         }
     }
@@ -1235,7 +1259,10 @@ impl FsKind {
             FsKind::Fat(f) => f.create_file(&real, data),
             FsKind::Ext(e) => e.create_file_with(&real, data, mode, mtime),
             FsKind::Ntfs(n) => n.create_file(&real, data),
-            FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
+            FsKind::Erofs(_) | FsKind::Squashfs(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
         }
     }
 
@@ -1251,7 +1278,10 @@ impl FsKind {
             FsKind::Fat(f) => f.mkdir(&real),
             FsKind::Ext(e) => e.mkdir_with(&real, mode, mtime),
             FsKind::Ntfs(n) => n.mkdir(&real),
-            FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
+            FsKind::Erofs(_) | FsKind::Squashfs(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
         }
     }
 
@@ -1259,7 +1289,7 @@ impl FsKind {
     pub fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.set_meta(path, mode, mtime),
-            FsKind::Fat(_) | FsKind::Ntfs(_) | FsKind::Erofs(_) => Ok(()),
+            FsKind::Fat(_) | FsKind::Ntfs(_) | FsKind::Erofs(_) | FsKind::Squashfs(_) => Ok(()),
         }
     }
 
@@ -1277,7 +1307,10 @@ impl FsKind {
             FsKind::Ext(e) => e.symlink_with(&real, target, mode, mtime),
             FsKind::Fat(_) => Err(Error::new("fat: symbolic links are not supported")),
             FsKind::Ntfs(_) => Err(Error::new("ntfs: symbolic links are not supported")),
-            FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
+            FsKind::Erofs(_) | FsKind::Squashfs(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
         }
     }
 
@@ -1288,7 +1321,10 @@ impl FsKind {
             FsKind::Fat(f) => f.remove(&real),
             FsKind::Ext(e) => e.remove(&real),
             FsKind::Ntfs(n) => n.remove(&real),
-            FsKind::Erofs(_) => Err(Error::new("erofs: filesystem is read-only")),
+            FsKind::Erofs(_) | FsKind::Squashfs(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
         }
     }
 

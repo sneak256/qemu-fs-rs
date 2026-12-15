@@ -8,6 +8,7 @@ import base64
 import os
 import shutil
 import subprocess
+import tempfile
 import struct
 import subprocess
 import zlib
@@ -594,6 +595,49 @@ def make_gpt(ext_img):
     w("gpt_ext4.img", bytes(img))
 
 
+def make_squashfs():
+    """SquashFS fixtures: gzip/xz/lz4/zstd, no-fragments and always-fragments.
+
+    Generated with mksquashfs when available; the committed images are used by
+    t_squashfs so the test suite does not need squashfs-tools installed.
+    """
+    mk = shutil.which("mksquashfs")
+    if not mk:
+        print("skip squashfs: mksquashfs not found")
+        return
+    root = tempfile.mkdtemp(prefix="qemu-fs-sqroot-")
+    os.makedirs(os.path.join(root, "sub"))
+    os.makedirs(os.path.join(root, "many"))
+    with open(os.path.join(root, "hello.txt"), "w") as f:
+        f.write("Hello from squashfs\n" * 8)
+    with open(os.path.join(root, "big.txt"), "wb") as f:
+        f.write(pattern(400000, b"SQFSBIG"))
+    open(os.path.join(root, "empty.txt"), "wb").close()
+    with open(os.path.join(root, "sub", "nested.bin"), "wb") as f:
+        f.write(pattern(100000, b"NESTED"))
+    with open(os.path.join(root, "sparse.bin"), "wb") as f:
+        f.write(b"A" * 1000)
+        f.seek(200000)
+        f.write(b"B" * 1000)
+    with open(os.path.join(root, "long_" + "n" * 180 + ".txt"), "wb") as f:
+        f.write(b"long name")
+    os.link(os.path.join(root, "hello.txt"), os.path.join(root, "hard.txt"))
+    os.symlink("hello.txt", os.path.join(root, "link"))
+    for i in range(300):
+        with open(os.path.join(root, "many", "f%03d.txt" % i), "w") as f:
+            f.write("file %d\n" % i)
+    for comp in ("gzip", "xz", "lz4", "zstd"):
+        out = p("sq_%s.img" % comp)
+        subprocess.run([mk, root, out, "-comp", comp, "-b", "65536", "-noappend", "-quiet"],
+                       check=True, stdout=subprocess.DEVNULL)
+        print(f"  sq_{comp}.img{'':13s} {os.path.getsize(out):9d} bytes (mksquashfs)")
+    out = p("sq_nofrag.img")
+    subprocess.run([mk, root, out, "-comp", "xz", "-b", "4096", "-no-fragments",
+                    "-noappend", "-quiet"], check=True, stdout=subprocess.DEVNULL)
+    print(f"  sq_nofrag.img{'':12s} {os.path.getsize(out):9d} bytes (mksquashfs)")
+    shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     print("building test images:")
     make_qcow2("disk.qcow2", 3)
@@ -629,6 +673,7 @@ def main():
     make_ntfs()
     make_ext4_inline()
     make_ntfs_extras()
+    make_squashfs()
     print("done ->", OUT)
 
 def make_ext4_inline():

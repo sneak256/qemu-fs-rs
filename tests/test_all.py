@@ -1800,6 +1800,47 @@ def t_stream_read():
                 os.remove(f)
 
 
+def t_squashfs():
+    """SquashFS 4.0 read-only: all four compressors, fragments/no fragments,
+    300-entry directory, long names, sparse blocks, hard/symbolic links."""
+    print("squashfs")
+    hello = b"Hello from squashfs\n" * 8
+    big = pattern(400000, b"SQFSBIG")
+    long_name = "/long_" + "n" * 180 + ".txt"
+    cases = [("sq_gzip.img", "gzip"), ("sq_xz.img", "xz"),
+             ("sq_lz4.img", "lz4"), ("sq_zstd.img", "zstd"),
+             ("sq_nofrag.img", "xz")]
+    for name, comp in cases:
+        try:
+            fs = q.open(os.path.join(IMG, name)).filesystem()
+        except RuntimeError as e:
+            check(name + " open", False, str(e))
+            continue
+        check(name + " kind", fs.kind_name == "squashfs", fs.kind_name)
+        check(name + " compression", comp in fs.info()["compression"],
+              fs.info()["compression"])
+        check(name + " hello", fs.read_file("/hello.txt") == hello)
+        check(name + " big", fs.read_file("/big.txt") == big)
+        check(name + " range", fs.read_range("/big.txt", 65530, 20) == big[65530:65550])
+        check(name + " nested", fs.read_file("/sub/nested.bin") == pattern(100000, b"NESTED"))
+        check(name + " empty", fs.read_file("/empty.txt") == b"")
+        sp = fs.read_file("/sparse.bin")
+        check(name + " sparse size", len(sp) == 201000, str(len(sp)))
+        check(name + " sparse zeros", sp[1000:200000] == b"\0" * 199000 and sp[200000:200100] == b"B" * 100)
+        check(name + " many", len(fs.ls("/many")) == 300, str(len(fs.ls("/many"))))
+        check(name + " long name", fs.read_file(long_name) == b"long name")
+        check(name + " symlink", fs.readlink("/link") == "hello.txt" and fs.stat("/link").is_symlink)
+        check(name + " hardlink", fs.read_file("/hard.txt") == hello)
+        check(name + " mode", fs.stat("/hello.txt").mode & 0o7777 == 0o644,
+              oct(fs.stat("/hello.txt").mode))
+        check(name + " readonly", fs.writable() is False)
+        try:
+            fs.write_file("/nope", b"x")
+        except RuntimeError:
+            pass
+        else:
+            check(name + " write rejected", False)
+
 def t_open_memory():
     """open_memory wraps bytes in a read-only device; corrupt input must raise,
     and the valid path must read exactly what open() reads."""
@@ -3640,6 +3681,7 @@ def main():
     t_ext4_xattr_backup_sb()
     t_stream_read()
     t_open_memory()
+    t_squashfs()
     t_qcow2_zero_cluster()
     t_fat12_subdir()
     t_fat_overwrite()

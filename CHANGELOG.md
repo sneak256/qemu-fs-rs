@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.0
+
+新增 SquashFS 4.0 只读支持（OpenWrt / 嵌入式 rootfs 常见格式），不改动已有写入路径。
+
+- 支持 gzip、xz、lz4、zstd 与未压缩块（`-noI -noD -noF`），块大小 4 KiB…1 MiB；basic / extended inode、fragment 表、稀疏块、符号链接、硬链接、256 字节长文件名、跨 metadata block 的大目录（实测 300 项）。
+- 新增只读文件系统接口：`kind_name == "squashfs"`，`ls` / `stat` / `read_file` / `read_range` / `readlink` 可用；`writable()` 为 False，任何写入按 read-only 报错，`capabilities()` 只声明 read。
+- `read_range` 只解压覆盖到的数据块；fragment 尾块按需解压后切出所需片断，不整文件进内存。
+- 明确不支持：SquashFS lzma（2）与 lzo（3）压缩、xattr 表（`list_xattr` 会报 ext-only）；遇到这些镜像给出明确错误而不是错误数据。
+- 新增 `tests/images/sq_{gzip,xz,lz4,zstd}.img` 与 `sq_nofrag.img` 五个 fixture（`tests/make_images.py` 在有 `mksquashfs` 时重建），新增 `t_squashfs` 覆盖四种压缩、无 fragment、稀疏块、300 项目录、长名、硬链接/符号链接与只读拒绝。
+- 新增依赖 `xz2`、`zstd`、`lz4_flex`（前两者走系统 liblzma/libzstd）。
+- 全量 **690 passed / 0 failed**，PATH 含 `fsck.fat` 时 **702/0**。
+
 ## 1.3.0
 
 新增流式读取，读写大文件（如 3.9 GB `vmlinux`）不再需要整文件进内存。
