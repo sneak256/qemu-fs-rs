@@ -1783,6 +1783,18 @@ def t_stream_read():
             check("stream file chunks", b"".join(f.chunks(1 << 20)) == payload)
         got = b"".join(fs.stream("/big.bin", chunk_size=3 << 20))
         check("stream api", got == payload, str(len(got)))
+        with fs.open("/big.bin") as f:
+            pass
+        propagated = False
+        try:
+            with fs.open("/big.bin") as f:
+                raise ValueError("boom")
+        except ValueError:
+            propagated = True
+        check("stream exit propagates exception", propagated)
+        f = fs.open("/big.bin")
+        f.seek(1 << 40)
+        check("stream read past eof", f.read() == b"" and f.read(-1) == b"")
         fs = None
         gc.collect()
 
@@ -1840,6 +1852,47 @@ def t_squashfs():
             pass
         else:
             check(name + " write rejected", False)
+
+def t_ext4_sparse():
+    """A legal sparse inode may be larger than the volume: stat and range reads
+    must agree, with zeros (not a short read) past the last allocated block."""
+    print("ext4 sparse beyond volume")
+    fs = q.open(os.path.join(IMG, "ext4_sparse.img")).filesystem()
+    st = fs.stat("/sparse.bin")
+    check("sparse stat size", st.size == 1000000000, str(st.size))
+    check("sparse head", fs.read_range("/sparse.bin", 0, 4) == b"HEAD")
+    r = fs.read_range("/sparse.bin", 60 << 20, 8 << 20)
+    check("sparse range length", len(r) == 8 << 20, str(len(r)))
+    check("sparse range zeros", r == b"\0" * (8 << 20))
+    tail = fs.read_range("/sparse.bin", 1000000000 - 8, 8)
+    check("sparse eof tail", tail == b"\0" * 8)
+    check("sparse past eof", fs.read_range("/sparse.bin", 1000000000, 8) == b"")
+    check("fast symlink 60", fs.readlink("/longlink") == "a" * 60)
+
+
+def t_squashfs_bigdir():
+    """6000 names (~1.2 MiB of directory stream) must not hit the old 1 MiB cap;
+    lzma/lzo images must fail at open, not on first read."""
+    print("squashfs big directory")
+    fs = q.open(os.path.join(IMG, "sq_bigdir.img")).filesystem()
+    ents = fs.ls("/huge")
+    check("bigdir count", len(ents) == 6000, str(len(ents)))
+    check("bigdir name", ents[0].name.startswith("file_0000_"), ents[0].name)
+    raw = bytearray(open(os.path.join(IMG, "sq_xz.img"), "rb").read())
+    raw[20:22] = (2).to_bytes(2, "little")
+    tmp = os.path.join(IMG, "_sq_lzma.img")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        try:
+            q.open(tmp).filesystem()
+        except RuntimeError as e:
+            check("squashfs lzma rejected at open", "lzma" in str(e), str(e))
+        else:
+            check("squashfs lzma rejected at open", False, "no error")
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 def t_open_memory():
     """open_memory wraps bytes in a read-only device; corrupt input must raise,
@@ -3682,6 +3735,8 @@ def main():
     t_stream_read()
     t_open_memory()
     t_squashfs()
+    t_ext4_sparse()
+    t_squashfs_bigdir()
     t_qcow2_zero_cluster()
     t_fat12_subdir()
     t_fat_overwrite()

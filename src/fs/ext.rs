@@ -328,18 +328,29 @@ impl Ext {
 
     pub(crate) fn inode_data(&self, inode: &[u8]) -> Result<Vec<u8>> {
         let mode = rd_le16(inode, 0) & S_IFMT;
-        // a crafted i_size must never allocate or read past the volume
-        let vol_bytes = self.blocks_count.saturating_mul(self.block_size as u64);
-        let size = (rd_le32(inode, 4) as u64 | ((rd_le32(inode, 108) as u64) << 32)).min(vol_bytes);
-        if mode == S_IFLNK && size < 60 && rd_le32(inode, 28) == 0 {
+        let size = self.inode_size(inode);
+        if size > (1 << 30) {
+            return Err(Error::new(
+                "ext: file is larger than 1 GiB; use read_range() instead of read_file()",
+            ));
+        }
+        if mode == S_IFLNK && size <= 60 && rd_le32(inode, 28) == 0 {
             return Ok(inode[40..40 + size as usize].to_vec());
         }
         if rd_le32(inode, 32) & 0x1000_0000 != 0 {
             return self.inline_payload(inode, size);
         }
         let nblocks = (size + self.block_size as u64 - 1) / self.block_size as u64;
+        let vol = self.volume_bytes();
         let mut out = Vec::with_capacity((size as usize).min(1 << 20));
         for b in 0..nblocks {
+            if b * self.block_size as u64 >= vol {
+                out.resize(out.len() + self.block_size as usize, 0);
+                if out.len() as u64 >= size {
+                    break;
+                }
+                continue;
+            }
             match self.block_map(inode, b)? {
                 Some(p) => {
                     let data = read_vec(&*self.dev, p * self.block_size as u64, self.block_size as usize)?;
@@ -525,11 +536,15 @@ impl Ext {
         Ok(out)
     }
 
-    /// Logical size of an inode, clamped to the volume so a crafted `i_size`
-    /// cannot drive reads past the device.
+    /// Logical size of an inode. It may exceed the volume (a legal sparse
+    /// file); reads past the last volume block return zeros instead of being
+    /// silently truncated, so `stat().size` and `read_range()` agree.
     pub(crate) fn inode_size(&self, inode: &[u8]) -> u64 {
-        let vol_bytes = self.blocks_count.saturating_mul(self.block_size as u64);
-        (rd_le32(inode, 4) as u64 | ((rd_le32(inode, 108) as u64) << 32)).min(vol_bytes)
+        rd_le32(inode, 4) as u64 | ((rd_le32(inode, 108) as u64) << 32)
+    }
+
+    fn volume_bytes(&self) -> u64 {
+        self.blocks_count.saturating_mul(self.block_size as u64)
     }
 
     /// Read `len` bytes at `offset` without materialising the whole file: only
@@ -541,7 +556,7 @@ impl Ext {
             return Ok(Vec::new());
         }
         let n = ((size - offset) as usize).min(len);
-        if mode == S_IFLNK && size < 60 && rd_le32(inode, 28) == 0 {
+        if mode == S_IFLNK && size <= 60 && rd_le32(inode, 28) == 0 {
             let start = 40 + offset as usize;
             return Ok(inode[start..start + n].to_vec());
         }
@@ -553,12 +568,18 @@ impl Ext {
         }
         let bs = self.block_size as u64;
         let end = offset + n as u64;
+        let vol = self.volume_bytes();
         let mut out = Vec::with_capacity(n);
         let mut pos = offset;
         while pos < end {
             let lb = pos / bs;
             let within = (pos % bs) as usize;
             let take = ((bs - within as u64).min(end - pos)) as usize;
+            if pos >= vol {
+                out.resize(out.len() + take, 0);
+                pos += take as u64;
+                continue;
+            }
             match self.block_map(inode, lb)? {
                 Some(p) => {
                     let data = read_vec(&*self.dev, p * bs + within as u64, take)?;

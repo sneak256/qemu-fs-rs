@@ -9,8 +9,14 @@
 - `read_range` 只解压覆盖到的数据块；fragment 尾块按需解压后切出所需片断，不整文件进内存。
 - 明确不支持：SquashFS lzma（2）与 lzo（3）压缩、xattr 表（`list_xattr` 会报 ext-only）；遇到这些镜像给出明确错误而不是错误数据。
 - 新增 `tests/images/sq_{gzip,xz,lz4,zstd}.img` 与 `sq_nofrag.img` 五个 fixture（`tests/make_images.py` 在有 `mksquashfs` 时重建），新增 `t_squashfs` 覆盖四种压缩、无 fragment、稀疏块、300 项目录、长名、硬链接/符号链接与只读拒绝。
-- 新增依赖 `xz2`、`zstd`、`lz4_flex`（前两者走系统 liblzma/libzstd）。
-- 全量 **690 passed / 0 failed**，PATH 含 `fsck.fat` 时 **702/0**。
+- 修复 `File.__exit__` 无条件返回 `True`：`with fs.open(...)` 内的异常被静默吞掉；现在正常退出关闭文件，异常照常向外传播（1.3.0 引入，发布阻断项）。
+- 修复 `File.read()` 在 `seek()` 越过 EOF 后做无符号减法：release 靠回绕返回空，debug 构建会 panic；改为 `saturating_sub`，越界读返回空。
+- 修复 ext4 稀疏文件逻辑大小被卷大小截断：`i_size` 大于卷时 `stat().size` 正确但 `read_range` 会静默短读；现在按逻辑大小返回，超出卷的块填零。`read_file()` 对超过 1 GiB 的文件明确报错并提示用 `read_range`。
+- 修复 ext4 fast symlink 判定用 `< 60`：恰好 60 字节的 fast symlink 被当成慢符号链接，`readlink` 返回 60 个 NUL；改为 `<= 60`。
+- SquashFS 目录 listing 上限从 1 MiB 提高到 64 MiB（6000 项、约 1.2 MiB 的 rootfs 目录可读）；lzma/lzo 在 `open()` 时直接报“不支持”，不再等到首次读 metadata。
+- 新增 `ext4_sparse.img`（16 MiB 卷，`i_size=1e9`，`e2fsck` 干净，附 60 字节 fast symlink）与 `sq_bigdir.img`（6000 项目录）；新增 `t_ext4_sparse`、`t_squashfs_bigdir`，并在 `t_stream_read` 补上下文异常传播与越界 `read` 两条回归。
+- 新增依赖 `xz2`（static 静态链接 liblzma）、`zstd`、`lz4_flex`。
+- 全量 **702 passed / 0 failed**，PATH 含 `fsck.fat` 时 **714/0**。
 
 ## 1.3.0
 

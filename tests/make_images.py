@@ -595,6 +595,36 @@ def make_gpt(ext_img):
     w("gpt_ext4.img", bytes(img))
 
 
+def make_ext4_sparse():
+    """64 MiB ext4 with a legal sparse file whose i_size is far beyond the
+    volume, plus a 60-byte fast symlink (the ext4 fast-symlink limit)."""
+    mkfs = shutil.which("mkfs.ext4")
+    dbg = shutil.which("debugfs")
+    if not mkfs or not dbg:
+        print("skip ext4 sparse: mkfs.ext4/debugfs not found")
+        return None
+    img = p("ext4_sparse.img")
+    if os.path.exists(img):
+        os.remove(img)
+    subprocess.run([mkfs, "-F", "-q", "-b", "4096", img, "1024"], check=True,
+                   stdout=subprocess.DEVNULL)
+    head = os.path.join(OUT, "_sparse_head.bin")
+    with open(head, "wb") as f:
+        f.write(b"HEAD" + b"\0" * 4092)
+    script = os.path.join(OUT, "_sparse.dbg")
+    with open(script, "w") as f:
+        f.write("write %s /sparse.bin\n" % head)
+        f.write("sif /sparse.bin size 1000000000\n")
+        f.write("sif /sparse.bin blocks 8\n")
+        f.write("symlink /longlink %s\n" % ("a" * 60))
+    subprocess.run([dbg, "-w", "-f", script, img], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.remove(head)
+    os.remove(script)
+    print(f"  ext4_sparse.img{'':10s} {os.path.getsize(img):9d} bytes (mkfs.ext4 + debugfs)")
+    return img
+
+
 def make_squashfs():
     """SquashFS fixtures: gzip/xz/lz4/zstd, no-fragments and always-fragments.
 
@@ -635,7 +665,18 @@ def make_squashfs():
     subprocess.run([mk, root, out, "-comp", "xz", "-b", "4096", "-no-fragments",
                     "-noappend", "-quiet"], check=True, stdout=subprocess.DEVNULL)
     print(f"  sq_nofrag.img{'':12s} {os.path.getsize(out):9d} bytes (mksquashfs)")
+    # separate image with a 6000-entry directory (~1.2 MiB of names)
+    big = tempfile.mkdtemp(prefix="qemu-fs-sqbig-")
+    os.makedirs(os.path.join(big, "huge"))
+    for i in range(6000):
+        name = "file_%04d_" % i + "x" * 170
+        open(os.path.join(big, "huge", name), "wb").close()
+    out = p("sq_bigdir.img")
+    subprocess.run([mk, big, out, "-comp", "xz", "-b", "65536", "-noappend", "-quiet"],
+                   check=True, stdout=subprocess.DEVNULL)
+    print(f"  sq_bigdir.img{'':11s} {os.path.getsize(out):9d} bytes (mksquashfs)")
     shutil.rmtree(root, ignore_errors=True)
+    shutil.rmtree(big, ignore_errors=True)
 
 
 def main():
@@ -674,6 +715,7 @@ def main():
     make_ext4_inline()
     make_ntfs_extras()
     make_squashfs()
+    make_ext4_sparse()
     print("done ->", OUT)
 
 def make_ext4_inline():

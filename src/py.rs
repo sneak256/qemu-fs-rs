@@ -245,7 +245,7 @@ impl File {
     /// re-creates the memory problem the streaming API exists to avoid).
     #[pyo3(signature = (size=1048576))]
     fn read(&mut self, size: i64) -> PyResult<Vec<u8>> {
-        let remaining = (self.size - self.pos) as usize;
+        let remaining = self.size.saturating_sub(self.pos) as usize;
         let want = if size < 0 { remaining } else { (size as usize).min(remaining) };
         let mut out = Vec::with_capacity(want.min(8 << 20));
         let mut left = want;
@@ -313,7 +313,7 @@ impl File {
         _tb: Option<&Bound<'_, PyAny>>,
     ) -> bool {
         self.pos = self.size;
-        true
+        false
     }
 
     fn close(&mut self) {

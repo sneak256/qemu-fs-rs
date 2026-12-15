@@ -83,7 +83,13 @@ impl Squashfs {
         if block_size < 4096 || block_size > (1 << 20) || !block_size.is_power_of_two() {
             return Err(Error::new(format!("squashfs: invalid block size {block_size}")));
         }
-        if compression == 0 || compression > 6 {
+        if compression == 2 {
+            return Err(Error::new("squashfs: legacy lzma compression is not supported"));
+        }
+        if compression == 3 {
+            return Err(Error::new("squashfs: lzo compression is not supported"));
+        }
+        if !matches!(compression, 1 | 4 | 5 | 6) {
             return Err(Error::new(format!(
                 "squashfs: unknown compression id {compression}"
             )));
@@ -320,8 +326,10 @@ impl Squashfs {
         if d.size == 0 {
             return Ok(Vec::new());
         }
-        if d.size > 1 << 20 {
-            return Err(Error::new("squashfs: directory listing too large"));
+        // 64 MiB: a 6000-entry rootfs directory is ~1.2 MiB; anything larger
+        // is almost certainly a corrupted size field.
+        if d.size > 64 << 20 {
+            return Err(Error::new("squashfs: directory listing too large (64 MiB limit)"));
         }
         let raw = self.meta_read(
             self.dir_table,
