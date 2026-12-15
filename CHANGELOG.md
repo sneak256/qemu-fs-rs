@@ -16,6 +16,7 @@
 - SquashFS 目录 listing 上限从 1 MiB 提高到 64 MiB（6000 项、约 1.2 MiB 的 rootfs 目录可读）；lzma/lzo 在 `open()` 时直接报“不支持”，不再等到首次读 metadata。
 - 新增 `ext4_sparse.img`（16 MiB 卷，`i_size=1e9`，`e2fsck` 干净，附 60 字节 fast symlink）与 `sq_bigdir.img`（6000 项目录）；新增 `t_ext4_sparse`、`t_squashfs_bigdir`，并在 `t_stream_read` 补上下文异常传播与越界 `read` 两条回归。
 - 新增依赖 `xz2`（static 静态链接 liblzma）、`zstd`、`lz4_flex`。
+- 定位澄清（不改包名）：PyPI Summary、`Cargo.toml` 描述、CLI `--help` 与 README 首屏统一改成“磁盘镜像文件系统工具”，明确“不是 virtiofs/9p、不是 libguestfs 绑定、不是 qemu-nbd、不是 QEMU 官方子项目”；README 补 `keywords`、`project.urls` 与一组对比表。
 - 全量 **702 passed / 0 failed**，PATH 含 `fsck.fat` 时 **714/0**。
 
 ## 1.3.0

@@ -2,7 +2,13 @@
 name = "qemu-fs"
 version = "1.4.0"
 edition = "2021"
-description = "Pure-Rust readers for QEMU block-layer disk image formats (qcow2, vmdk, vdi, vhd, qed, ...) with Python bindings"
+description = "Disk image filesystem tool: read, write and format ext4, FAT, NTFS, EROFS and SquashFS inside qcow2, raw, vmdk and vhdx images - no root, no mount, no FUSE"
+documentation = "https://github.com/sneak256/qemu-fs-rs#readme"
+homepage = "https://github.com/sneak256/qemu-fs-rs"
+repository = "https://github.com/sneak256/qemu-fs-rs"
+readme = "README.md"
+keywords = ["qcow2", "disk-image", "ext4", "filesystem", "forensics"]
+categories = ["filesystem", "command-line-utilities"]
 license = "GPL-2.0-or-later"
 
 [lib]

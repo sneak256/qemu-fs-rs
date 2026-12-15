@@ -195,7 +195,7 @@ def _cmd_mkdir(args):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="qemu-fs", description="Read and edit QEMU disk images without root/FUSE")
+    p = argparse.ArgumentParser(prog="qemu-fs", description="Read, write and format disk images (qcow2/raw/vmdk) and the ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - no root, no mount, no FUSE")
     p.add_argument("--version", action="version", version=f"%(prog)s {_version()}")
     p.add_argument("--json", action="store_true", help="machine readable output")
     p.add_argument("--allow-backing", action="store_true", help="open qcow2 backing files")

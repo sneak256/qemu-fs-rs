@@ -5,14 +5,31 @@ build-backend = "maturin"
 [project]
 name = "qemu-fs"
 version = "1.4.0"
-description = "Pure-Rust readers for QEMU block-layer disk image formats (qcow2, qcow, vmdk, vdi, vhd, vhdx, qed, bochs, cloop, dmg, parallels) with FAT/ext filesystem browsing"
+description = "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - no root, no mount, no FUSE."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "GPL-2.0-or-later" }
+keywords = [
+  "qcow2", "disk-image", "ext4", "fat32", "ntfs", "erofs", "squashfs",
+  "android", "termux", "no-root", "fuse", "forensics",
+]
 classifiers = [
   "Programming Language :: Rust",
   "Programming Language :: Python :: Implementation :: CPython",
+  "Intended Audience :: Developers",
+  "Environment :: Console",
+  "Topic :: System :: Filesystems",
+  "Topic :: Utilities",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sneak256/qemu-fs-rs"
+Repository = "https://github.com/sneak256/qemu-fs-rs"
+Changelog = "https://github.com/sneak256/qemu-fs-rs/blob/main/CHANGELOG.md"
+Issues = "https://github.com/sneak256/qemu-fs-rs/issues"
 
 [project.scripts]
 qemu-fs = "qemu_fs.cli:main"

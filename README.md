@@ -1,6 +1,24 @@
 # qemu-fs
 
-把 QEMU 磁盘镜像（block 层）的格式解析移植成 **纯 Rust 库**，并提供 **Python 扩展**（PyO3）和命令行工具。不依赖 QEMU、qemu-img 或任何 C 库，可以直接在 Python 里打开 qcow2 / vmdk / vdi / vpc / vhdx 等镜像，浏览分区和文件系统，并在 raw / qcow2 上原地写入。
+**A disk image filesystem tool** — read, write and format ext4/FAT/NTFS/EROFS/SquashFS *inside* qcow2, raw, vmdk and vhdx images, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
+
+**磁盘镜像文件系统工具**：直接读写和格式化镜像**内部**的文件系统——ext4、FAT、NTFS、EROFS、SquashFS——支持 qcow2 / raw / vmdk / vhdx 等容器。**不需要 root，不需要 mount，不需要 FUSE，也不需要 qemu-img。**
+
+>>> from qemu_fs import open as qopen
+>>> fs = qopen("sdcard.img").filesystem()
+>>> fs.read_file("/build.prop")[:40]
+b'ro.product.model=Pixel'
+
+名字里的 `qemu-` 指的是**能解析 QEMU 生态的镜像格式**，不是 QEMU 的虚拟文件系统。容易混淆的几个东西我都不是：
+
+| 可能会被当成 | 实际是 |
+|---|---|
+| virtiofs / 9p 共享目录 | 不挂载、不走内核，纯用户态解析镜像字节 |
+| libguestfs 的绑定 | 不启动 appliance VM，不依赖 libguestfs |
+| qemu-nbd + mount | 不建 NBD 设备、不 echo 到 /dev |
+| QEMU 官方子项目 | 第三方 Rust + PyO3 实现（仓库 `sneak256/qemu-fs-rs`），与 QEMU 项目无隶属关系 |
+
+把 QEMU 磁盘镜像（block 层）的格式解析移植成 **纯 Rust 库**，并提供 **Python 扩展**（PyO3）和命令行工具。不依赖 QEMU、qemu-img 或任何 C 库，可以直接在 Python 里打开 qcow2 / vmdk / vdi / vpc / vhdx 等镜像，浏览分区和文件系统，并在 raw / qcow2 上原地写入、从零格式化。
 
 参考实现为 `qemu-src/`（`git clone --depth 1` 的 QEMU master），逐格式对照 `block/*.c` 移植，见 [docs/qemu-mapping.md](docs/qemu-mapping.md)。版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
