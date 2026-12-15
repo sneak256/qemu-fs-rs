@@ -611,6 +611,7 @@ fn unified(i: &Inode) -> UnifiedEntry {
             .target
             .as_ref()
             .map(|t| String::from_utf8_lossy(t).into_owned()),
+        nlink: None,
     }
 }
 

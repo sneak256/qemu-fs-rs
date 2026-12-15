@@ -36,6 +36,9 @@ pub struct UnifiedEntry {
     pub inode: u32,
     pub mtime: u64,
     pub link_target: Option<String>,
+    /// Hard link count.  Only ext exposes it; FAT has no hard links and the
+    /// NTFS/EROFS/SquashFS parsers do not read the field yet.
+    pub nlink: Option<u32>,
 }
 
 fn mbr_fat_ok(b: &[u8]) -> bool {
@@ -902,6 +905,7 @@ impl FsKind {
                     inode: e.start_cluster,
                     mtime: 0,
                     link_target: None,
+                    nlink: None,
                 })
                 .collect()),
             FsKind::Ext(e) => Ok(e
@@ -917,6 +921,7 @@ impl FsKind {
                     inode: e.inode,
                     mtime: e.mtime as u64,
                     link_target: e.link_target,
+                    nlink: Some(e.nlink),
                 })
                 .collect()),
             FsKind::Ntfs(n) => {
@@ -933,6 +938,7 @@ impl FsKind {
                         inode: it.mft_ref as u32,
                         mtime: 0,
                         link_target: None,
+                        nlink: None,
                     });
                 }
                 Ok(v)
@@ -950,6 +956,7 @@ impl FsKind {
                     inode: x.inode,
                     mtime: x.mtime,
                     link_target: x.link_target,
+                    nlink: None,
                 })
                 .collect()),
             FsKind::Squashfs(e) => e.list(p),
@@ -1112,6 +1119,7 @@ impl FsKind {
                     inode: e.start_cluster,
                     mtime: 0,
                     link_target: None,
+                    nlink: None,
                 })
             }
             FsKind::Ext(e) => {
@@ -1126,6 +1134,7 @@ impl FsKind {
                     inode: e.inode,
                     mtime: e.mtime as u64,
                     link_target: e.link_target,
+                    nlink: Some(e.nlink),
                 })
             }
             FsKind::Ntfs(n) => {
@@ -1141,6 +1150,7 @@ impl FsKind {
                     inode: m.mft_ref as u32,
                     mtime: m.mtime as u64,
                     link_target: None,
+                    nlink: None,
                 })
             }
             FsKind::Erofs(e) => {
@@ -1155,6 +1165,7 @@ impl FsKind {
                     inode: x.inode,
                     mtime: x.mtime,
                     link_target: x.link_target,
+                    nlink: None,
                 })
             }
             FsKind::Squashfs(e) => e.stat_entry(path),
@@ -1406,6 +1417,13 @@ impl FsKind {
     /// links. Directory and root metadata are applied after their contents so
     /// creating children cannot overwrite the source timestamps.
     pub fn import_tree(&self, src: &std::path::Path) -> Result<usize> {
+        self.import_tree_to(src, "")
+    }
+
+    /// Same as [`Self::import_tree`] but places the tree under `base`
+    /// (`""` is the image root).  The root inode metadata of the image is only
+    /// applied when importing into the root.
+    pub fn import_tree_to(&self, src: &std::path::Path, base: &str) -> Result<usize> {
         fn meta(md: &std::fs::Metadata) -> (Option<u16>, Option<u32>) {
             #[cfg(unix)]
             let mode = {
@@ -1452,11 +1470,18 @@ impl FsKind {
             }
             Ok(())
         }
+        let base = base.trim_end_matches('/');
         let mut n = 0usize;
-        walk(self, src, "", &mut n)?;
-        let root_md = std::fs::metadata(src)?;
-        let (mode, mtime) = meta(&root_md);
-        self.set_meta("/", mode, mtime)?;
+        walk(self, src, base, &mut n)?;
+        if base.is_empty() {
+            let root_md = std::fs::metadata(src)?;
+            let (mode, mtime) = meta(&root_md);
+            self.set_meta("/", mode, mtime)?;
+        } else {
+            let root_md = std::fs::metadata(src)?;
+            let (mode, mtime) = meta(&root_md);
+            self.set_meta(base, mode, mtime)?;
+        }
         Ok(n)
     }
 

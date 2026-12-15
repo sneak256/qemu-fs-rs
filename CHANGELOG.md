@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.1
+
+命令行与 API 对齐：Python API 早就有的硬链接、xattr、目录树导入，CLI 现在都有对应命令。
+
+- 新增子命令 `stat`（inode / nlink / mode / mtime / 符号链接目标 / xattr 列表）、`rm`（文件、符号链接、空目录）、`link`（硬链接）、`import-tree`（导入宿主目录树，可指定镜像内目标目录）、`xattr` / `getxattr` / `setxattr` / `rmxattr`。
+- 所有带路径的命令同时接受 `image path` 与 `image:/path`（guestfish 风格）；两种写法同时给出视为歧义直接报错。Windows 盘符 `C:/x` 不会被误切。
+- `put` 明确扩展属性语义：默认不复制宿主 xattr，源文件带 xattr 时在 stderr 提示；新增 `--preserve-xattr` 复制宿主属性、`--xattr NAME=VALUE` 显式设置、`--no-xattr-note` 关闭提示。
+- `setxattr` 支持 `--nul`（SELinux 标签需要尾随 NUL）与 `--hex`（非 UTF-8 值）。
+- `Entry` 新增 `.nlink`（硬链接数）。只有 ext 解析 `i_links_count`，FAT/NTFS/EROFS/SquashFS 返回 `None`，不猜测。
+- `Filesystem.import_tree(src, dest=None)` 支持导入到镜像内已有子目录；Rust 侧新增 `FsKind::import_tree_to`，只有在导入根目录时才改写 `/` 的 mode/mtime。
+- 新增 `stat` 的 JSON 输出（`--json`），含 `nlink`、`xattrs`、`xattr_supported`。
+- 修正 `--help` 与包描述不一致：两处现在都写 `qcow2, raw, vmdk, vhdx` 与 `ext4/FAT/NTFS/EROFS/SquashFS`。
+- 新增 `t_cli`（24 项）：两种路径写法一致性与歧义拒绝、`stat` 的 `nlink` 随 `link` 从 1 变 2 且 inode 相同、`rm` 与只读镜像拒绝、xattr 增删查与尾随 NUL、`import-tree` 到子目录并保留 0755、`put` 的 xattr 提示与 `--preserve-xattr`、`--help` 文案。
+- 全量 **726 passed / 0 failed**（PATH 含 `fsck.fat` 时 **738/0**）。
+
 ## 1.4.0
 
 新增 SquashFS 4.0 只读支持（OpenWrt / 嵌入式 rootfs 常见格式），不改动已有写入路径。

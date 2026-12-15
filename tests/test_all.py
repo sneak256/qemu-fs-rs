@@ -3653,6 +3653,114 @@ def t_api_contract():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def t_cli():
+    """The shipped CLI must expose stat/rm/link/xattr/import-tree, accept both
+    `image path` and `image:/path`, and keep its first-glance text consistent
+    with the package metadata (vhdx included)."""
+    print("cli")
+    import contextlib
+    import io
+    import shutil as _sh
+    import tempfile
+    from qemu_fs import cli as climod
+
+    tmp = tempfile.mkdtemp(prefix="qfscli")
+    img = os.path.join(tmp, "t.img")
+    _sh.copyfile(os.path.join(IMG, "ext4.img"), img)
+
+    def cli(*a):
+        return _run([sys.executable, "-m", "qemu_fs.cli", *a], rc=True)
+
+    code, out = cli("--help")
+    flat = " ".join(out.split())  # argparse wraps the description
+    check("cli help mentions vhdx", "vhdx" in flat, flat[:80])
+    check("cli help mentions no FUSE", "no FUSE" in flat, flat[:120])
+    check("cli help lists new commands",
+          all(x in out for x in ("stat", "rm", "link", "setxattr", "import-tree")))
+
+    # both spellings of a target must behave the same, and asking for both is an error
+    c1, a = cli("ls", f"{img}:/")
+    c2, b = cli("ls", img, "/")
+    check("cli ls image:/path == image path", c1 == 0 and a == b and a.strip() != "", a[:40])
+    c, out = cli("ls", img, "/", "/etc")
+    check("cli rejects both spellings", c != 0 and "not both" in out, out.strip()[:70])
+
+    # stat / link / nlink
+    c, out = cli("stat", f"{img}:/hello.txt")
+    check("cli stat nlink 1", "nlink: 1" in out, out[:90])
+    check("cli stat inode line", "inode: " in out, out[:90])
+    c, out = cli("link", f"{img}:/hello.txt", "/hello2")
+    check("cli link ok", c == 0, out.strip())
+    c, out = cli("stat", f"{img}:/hello2")
+    check("cli stat nlink 2", "nlink: 2" in out, out[:90])
+    fs = q.open(img).filesystem()
+    check("cli link shares inode", fs.stat("/hello.txt").inode == fs.stat("/hello2").inode)
+
+    # rm
+    c, out = cli("rm", f"{img}:/hello2")
+    check("cli rm ok", c == 0 and not q.open(img).filesystem().exists("/hello2"), out.strip())
+    c, out = cli("rm", "images/sq_gzip.img:/hello.txt".replace("images/", IMG + "/"))
+    check("cli rm on read-only fs errors", c != 0 and "read-only" in out, out.strip()[:70])
+
+    # xattr round trip through the CLI
+    c, out = cli("setxattr", f"{img}:/hello.txt", "security.selinux",
+                 "u:object_r:system_file:s0", "--nul")
+    check("cli setxattr ok", c == 0, out.strip())
+    fs = q.open(img).filesystem()
+    check("cli setxattr wrote NUL",
+          fs.getxattr("/hello.txt", "security.selinux") == b"u:object_r:system_file:s0\x00")
+    c, out = cli("xattr", f"{img}:/hello.txt")
+    check("cli xattr lists value", "security.selinux" in out and "system_file" in out, out.strip())
+    c, out = cli("getxattr", f"{img}:/hello.txt", "security.selinux")
+    check("cli getxattr raw", c == 0 and out.startswith("u:object_r:system_file:s0"), out[:40])
+    c, out = cli("rmxattr", f"{img}:/hello.txt", "security.selinux")
+    check("cli rmxattr ok",
+          c == 0 and q.open(img).filesystem().listxattr("/hello.txt") == [], out.strip())
+    check("cli xattr round trip keeps other files",
+          q.open(img).filesystem().read_file("/hello.txt").startswith(b"Hello"))
+
+    # import-tree into a subdirectory
+    host = os.path.join(tmp, "root")
+    os.makedirs(os.path.join(host, "bin"))
+    with open(os.path.join(host, "bin", "sh"), "wb") as f:
+        f.write(b"#!/bin/sh\n")
+    os.chmod(os.path.join(host, "bin", "sh"), 0o755)
+    c, out = cli("mkdir", f"{img}:/system")
+    check("cli mkdir ok", c == 0, out.strip())
+    c, out = cli("import-tree", f"{img}:/system", host)
+    check("cli import-tree ok", c == 0 and "imported 1" in out, out.strip())
+    e = q.open(img).filesystem().stat("/system/bin/sh")
+    check("cli import-tree mode", e.mode & 0o7777 == 0o755, oct(e.mode))
+    c, out = cli("import-tree", f"{img}:/nope", host)
+    check("cli import-tree missing dest", c != 0 and "does not exist" in out, out.strip()[:60])
+
+    # put: xattrs are not copied unless asked, and that is announced
+    src = os.path.join(tmp, "h.txt")
+    with open(src, "wb") as f:
+        f.write(b"hi")
+    original = climod._host_xattrs
+    climod._host_xattrs = lambda p: [("security.selinux", b"u:object_r:vendor_file:s0\x00")]
+    try:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            climod.main(["put", img, src, "/hx.txt"])
+        check("cli put warns about dropped xattr",
+              "not copied" in err.getvalue() and "--preserve-xattr" in err.getvalue(),
+              err.getvalue().strip()[:80])
+        with contextlib.redirect_stdout(io.StringIO()):
+            climod.main(["put", img, src, "/hx2.txt", "--preserve-xattr"])
+        fs = q.open(img).filesystem()
+        check("cli put --preserve-xattr copies",
+              fs.getxattr("/hx2.txt", "security.selinux") == b"u:object_r:vendor_file:s0\x00")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            climod.main(["put", "images/sq_gzip.img".replace("images/", IMG + "/"),
+                         src, "/x.txt"])
+    finally:
+        climod._host_xattrs = original
+
+    _sh.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
     t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)
@@ -3747,6 +3855,7 @@ def main():
     t_symlink_dotdot()
     t_ext4_name_limit()
     t_default_read_only()
+    t_cli()
     t_errors()
     t_api_contract()
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")

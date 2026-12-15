@@ -170,8 +170,8 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 | | `.writable()` `.capabilities()` `.supports(op)` | `writable()` 表示当前打开方式可写；`capabilities()` 是格式级逐项支持（`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/xattr/link`）外加 `open_writable`，`supports(op)` 返回单项布尔值 |
 | | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | 创建/覆盖；mode/mtime 仅 ext4 持久化，FAT/NTFS 忽略 |
 | | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4；NTFS 报不支持） |
-| | `.import_tree(src_dir)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原文件、目录、根目录的 mode/mtime，并保留符号链接（FAT/NTFS 无符号链接）。返回值是文件与符号链接数，目录会创建但不计数 |
-| `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.mtime` `.link_target` `.to_dict()` | `mode` 是含类型位的整数；`mtime` 是 UTC 字符串 |
+| | `.import_tree(src_dir, dest=None)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原文件、目录、根目录的 mode/mtime，并保留符号链接（FAT/NTFS 无符号链接）。返回值是文件与符号链接数，目录会创建但不计数 |
+| `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.nlink` `.mtime` `.link_target` `.to_dict()` | `mode` 是含类型位的整数；`mtime` 是 UTC 字符串；`nlink` 是硬链接数，只有 ext 提供，FAT/NTFS/EROFS/SquashFS 返回 `None` |
 
 ## 命令行
 
@@ -182,16 +182,27 @@ qemu-fs info disk.qcow2
 qemu-fs --allow-backing info overlay.qcow2
 qemu-fs partitions disk.img
 qemu-fs ls disk.img /etc
+qemu-fs ls disk.img:/etc            # same thing, guestfish style
 qemu-fs cat disk.img /etc/hostname
 qemu-fs walk disk.img / --depth 3
 qemu-fs fsinfo disk.img --partition 2
+qemu-fs stat disk.img:/init          # inode, nlink, mode, xattrs
 qemu-fs extract disk.img ./rootfs
 qemu-fs extract disk.img ./rootfs-chroot --allow-symlinks --allow-absolute-symlinks
 qemu-fs put disk.img ./host.conf /etc/host.conf --mode 600 --backup
 qemu-fs mkdir disk.img /etc/qemu-fs-demo --mode 755
+qemu-fs link disk.img:/bin/sh /bin/sh.orig
+qemu-fs rm disk.img:/etc/qemu-fs-demo
+qemu-fs setxattr disk.img:/init security.selinux "u:object_r:init_exec:s0" --nul
+qemu-fs getxattr disk.img:/init security.selinux | xxd
+qemu-fs import-tree disk.img ./system /system
 qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs --json ls disk.img /
 ```
+
+每个带路径的命令都接受两种写法：`image path` 与 `image:/path`，两种同时给会直接报错。`stat`/`xattr`/`getxattr` 只读；`put`/`import-tree`/`mkdir`/`rm`/`link`/`setxattr`/`rmxattr` 以可写方式打开镜像。
+
+`put` **默认不复制宿主文件的扩展属性**：源文件带 xattr 时会在 stderr 提示 `not copied`，需要保留（例如 `security.selinux`）就加 `--preserve-xattr`，或用 `--xattr NAME=VALUE` 显式指定。镜像侧的 xattr 只有 ext 支持，FAT/NTFS 会报错。
 
 `mkdir` 不是幂等的：目标已存在会报 `ext already exists`；示例路径请换成镜像里不存在的目录。全局选项 `--json`、`--allow-backing`、`-f/--format` 放在子命令前；`put` / `mkdir` 会以可写方式打开镜像，`extract` 只读。`--backup` 是“一次生成”的语义：`.bak` 已存在时会拒绝再次写入，第二次操作请换一个副本或先移走 `.bak`。`put` 支持 `--mode`（如 `755`）与 `--mtime`（Unix 秒）。
 

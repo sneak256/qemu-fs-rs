@@ -20,6 +20,8 @@ pub struct Entry {
     pub mode: u16,
     pub inode: u32,
     pub mtime: u32,
+    /// `i_links_count`: 1 for a plain file, higher when hard linked.
+    pub nlink: u32,
     pub uid: u32,
     pub gid: u32,
     pub link_target: Option<String>,
@@ -497,6 +499,7 @@ impl Ext {
             mode,
             inode: ino,
             mtime: rd_le32(&raw, 16),
+            nlink: rd_le16(&raw, 26) as u32,
             uid: rd_le16(&raw, 2) as u32 | ((rd_le16(&raw, 120) as u32) << 16),
             gid: rd_le16(&raw, 24) as u32 | ((rd_le16(&raw, 122) as u32) << 16),
             link_target,

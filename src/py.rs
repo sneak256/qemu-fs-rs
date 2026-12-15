@@ -82,6 +82,10 @@ pub struct Entry {
     pub mtime: String,
     #[pyo3(get)]
     pub link_target: Option<String>,
+    /// Hard link count; `None` when the filesystem does not report one
+    /// (only ext currently does).
+    #[pyo3(get)]
+    pub nlink: Option<u32>,
 }
 
 #[pymethods]
@@ -119,6 +123,7 @@ impl Entry {
         d.set_item("inode", self.inode)?;
         d.set_item("mtime", &self.mtime)?;
         d.set_item("link_target", &self.link_target)?;
+        d.set_item("nlink", self.nlink)?;
         Ok(d.unbind())
     }
 }
@@ -135,6 +140,7 @@ impl From<fs::UnifiedEntry> for Entry {
             inode: e.inode,
             mtime: fmt_ts(e.mtime),
             link_target: e.link_target,
+            nlink: e.nlink,
         }
     }
 }
@@ -306,6 +312,7 @@ impl File {
         slf
     }
 
+    #[pyo3(signature = (_t=None, _v=None, _tb=None))]
     fn __exit__(
         &mut self,
         _t: Option<&Bound<'_, PyAny>>,
@@ -627,8 +634,15 @@ impl Filesystem {
 
     /// Copy a host directory tree into the filesystem. Returns the file and
     /// symlink count; directories are created but not counted.
-    fn import_tree(&self, src: &str) -> PyResult<usize> {
-        self.fs.import_tree(std::path::Path::new(src)).map_err(err)
+    ///
+    /// `dest` places the tree under an existing directory of the image
+    /// (default: the image root).
+    #[pyo3(signature = (src, dest=None))]
+    fn import_tree(&self, src: &str, dest: Option<&str>) -> PyResult<usize> {
+        let base = dest.unwrap_or("");
+        self.fs
+            .import_tree_to(std::path::Path::new(src), base)
+            .map_err(err)
     }
 
     /// Recursively walk a directory tree.

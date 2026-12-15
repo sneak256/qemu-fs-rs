@@ -1,14 +1,26 @@
 """Command line front-end shipped inside the wheel.
 
 The Rust binary under src/bin is for cargo installs; this module mirrors the
-read/query operations on top of the Python extension so `pip install` gives a
-working `qemu-fs` command with no extra build step.
+same commands on top of the Python extension so `pip install` gives a working
+`qemu-fs` command with no extra build step.
+
+Every path-taking command accepts two spellings:
+
+    qemu-fs ls disk.qcow2 /etc
+    qemu-fs ls disk.qcow2:/etc
 """
 import argparse
 import json
+import os
 import sys
 
 import qemu_fs
+
+SUMMARY = (
+    "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the "
+    "ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - "
+    "no root, no mount, no FUSE."
+)
 
 
 def _version():
@@ -35,6 +47,7 @@ def _entry(e):
         "size": e.size,
         "mode": e.mode,
         "inode": e.inode,
+        "nlink": getattr(e, "nlink", None),
         "mtime": e.mtime,
         "link_target": getattr(e, "link_target", None),
     }
@@ -45,15 +58,65 @@ def _print_json(obj):
 
 
 def _norm(path):
+    if path is None or path == "":
+        return "/"
     return path if path.startswith("/") else "/" + path
 
 
-def _open_read(path, allow_backing, format=None):
-    return qemu_fs.open(path, format=format, allow_backing=allow_backing)
+def _split_target(text):
+    """Split `image:/path` into ("image", "/path").
+
+    A single-letter left side followed by a separator is a Windows drive
+    letter, not a path separator.  Anything without a colon is all image.
+    """
+    i = text.find(":")
+    if i > 0:
+        left, right = text[:i], text[i + 1:]
+        drive = len(left) == 1 and left.isalpha() and right[:1] in ("/", "\\")
+        if not drive:
+            return left, right
+    return text, None
+
+
+def _target(args, rest, minimum=0, maximum=1):
+    """Resolve (image, [in-image paths]) from `image[:/path]` plus rest args.
+
+    Returns (image, paths) where paths has at least `minimum` and at most
+    `maximum` entries; the embedded `:/path` counts as one.
+    """
+    image, embedded = _split_target(args.image)
+    paths = ([embedded] if embedded is not None else []) + list(rest)
+    if len(paths) < minimum:
+        raise SystemExit(f"qemu-fs: error: {args.cmd}: missing path argument")
+    if len(paths) > maximum:
+        raise SystemExit(
+            f"qemu-fs: error: {args.cmd}: too many path arguments "
+            f"(give either image:/path or image and path, not both)"
+        )
+    return image, paths
+
+
+def _open(args, writable=False, backup=False):
+    image, _ = _split_target(args.image)
+    return qemu_fs.open(
+        image,
+        format=args.format,
+        writable=writable,
+        backup=backup,
+        allow_backing=args.allow_backing,
+    )
+
+
+def _fs(args, writable=False, backup=False):
+    img = _open(args, writable=writable, backup=backup)
+    return img.filesystem(partition=getattr(args, "partition", None))
+
+
+# ---------------------------------------------------------------- read side
 
 
 def _cmd_info(args):
-    img = _open_read(args.image, args.allow_backing, args.format)
+    img = _open(args)
     info = img.info()
     if args.json:
         _print_json(info)
@@ -65,7 +128,7 @@ def _cmd_info(args):
 
 
 def _cmd_partitions(args):
-    img = _open_read(args.image, args.allow_backing, args.format)
+    img = _open(args)
     parts = [
         {
             "index": p.index,
@@ -85,9 +148,9 @@ def _cmd_partitions(args):
 
 
 def _cmd_ls(args):
-    img = _open_read(args.image, args.allow_backing, args.format)
-    fs = img.filesystem(partition=args.partition)
-    entries = [_entry(e) for e in fs.ls(_norm(args.path))]
+    _, paths = _target(args, args.rest)
+    fs = _fs(args)
+    entries = [_entry(e) for e in fs.ls(_norm(paths[0] if paths else "/"))]
     if args.json:
         _print_json(entries)
     else:
@@ -97,9 +160,9 @@ def _cmd_ls(args):
 
 
 def _cmd_cat(args):
-    img = _open_read(args.image, args.allow_backing, args.format)
-    fs = img.filesystem(partition=args.partition)
-    data = fs.read_file(_norm(args.path))
+    _, paths = _target(args, args.rest, minimum=1, maximum=1)
+    fs = _fs(args)
+    data = fs.read_file(_norm(paths[0]))
     if args.text:
         sys.stdout.write(data.decode("utf-8", "replace"))
     else:
@@ -107,8 +170,7 @@ def _cmd_cat(args):
 
 
 def _cmd_extract(args):
-    img = _open_read(args.image, args.allow_backing, args.format)
-    fs = img.filesystem(partition=args.partition)
+    fs = _fs(args)
     n = fs.extract(args.dest, overwrite=args.overwrite,
                    allow_symlinks=args.allow_symlinks,
                    allow_absolute_symlinks=args.allow_absolute_symlinks,
@@ -117,7 +179,8 @@ def _cmd_extract(args):
 
 
 def _cmd_probe(args):
-    cands = qemu_fs.probe(args.image)
+    image, _ = _split_target(args.image)
+    cands = qemu_fs.probe(image)
     if args.json:
         _print_json(cands)
     else:
@@ -126,9 +189,10 @@ def _cmd_probe(args):
 
 
 def _cmd_walk(args):
-    img = _open_read(args.image, args.allow_backing, args.format)
-    fs = img.filesystem(partition=args.partition)
-    entries = [_entry(e) for e in fs.walk(_norm(args.path), max_depth=args.depth)]
+    _, paths = _target(args, args.rest)
+    fs = _fs(args)
+    entries = [_entry(e) for e in fs.walk(_norm(paths[0] if paths else "/"),
+                                          max_depth=args.depth)]
     if args.json:
         _print_json(entries)
     else:
@@ -137,8 +201,7 @@ def _cmd_walk(args):
 
 
 def _cmd_fsinfo(args):
-    img = _open_read(args.image, args.allow_backing, args.format)
-    fs = img.filesystem(partition=args.partition)
+    fs = _fs(args)
     info = fs.info()
     caps = fs.capabilities()
     if args.json:
@@ -153,13 +216,218 @@ def _cmd_fsinfo(args):
             print(f"  {k}: {v}")
 
 
+def _fmt_value(raw):
+    """Readable form of an xattr value: quoted text, or hex when binary."""
+    body = raw.rstrip(b"\x00")
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"0x{raw.hex()}"
+    if all(0x20 <= ord(c) < 0x7F for c in text):
+        return json.dumps(text)
+    return f"0x{raw.hex()}"
+
+
+def _xattrs(fs, path):
+    """(values, supported) for `path`; supported is False when the fs has none."""
+    try:
+        names = fs.listxattr(path)
+    except Exception:
+        return {}, False
+    out = {}
+    for n in names:
+        try:
+            out[n] = fs.getxattr(path, n)
+        except Exception:
+            out[n] = b""
+    return out, True
+
+
+def _cmd_stat(args):
+    _, paths = _target(args, args.rest, minimum=1, maximum=1)
+    fs = _fs(args)
+    p = _norm(paths[0])
+    d = _entry(fs.stat(p, follow=not args.no_follow))
+    xa, supported = _xattrs(fs, p)
+    if args.json:
+        d["xattrs"] = {n: "0x" + v.hex() for n, v in xa.items()}
+        d["xattr_supported"] = supported
+        _print_json(d)
+        return
+    kind = "dir" if d["is_dir"] else ("symlink" if d["is_symlink"] else "file")
+    print(f"path:  {d['path']}")
+    print(f"type:  {kind}")
+    print(f"inode: {d['inode']}")
+    nlink = d["nlink"]
+    print(f"nlink: {nlink if nlink is not None else 'n/a'}")
+    print(f"mode:  {d['mode'] & 0o7777:04o}")
+    print(f"size:  {d['size']}")
+    print(f"mtime: {d['mtime']}")
+    if d["link_target"] is not None:
+        print(f"link:  -> {d['link_target']}")
+    if not supported:
+        print("xattr: n/a (filesystem has no extended attributes)")
+    elif not xa:
+        print("xattr: none")
+    else:
+        for n, v in xa.items():
+            print(f"xattr: {n} = {_fmt_value(v)}")
+
+
+# --------------------------------------------------------------- write side
+
+
+def _host_xattrs(path):
+    """Extended attributes of a host file; [] where the platform lacks them."""
+    if not hasattr(os, "listxattr"):
+        return []
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        try:
+            out.append((n, os.getxattr(path, n, follow_symlinks=False)))
+        except OSError:
+            continue
+    return out
+
+
 def _cmd_put(args):
-    img = qemu_fs.open(args.image, format=args.format, writable=True, backup=args.backup,
-                       allow_backing=args.allow_backing)
-    fs = img.filesystem(partition=args.partition)
-    with open(args.source, "rb") as f:
-        fs.write_file(_norm(args.dest), f.read(), mode=args.mode, mtime=args.mtime)
-    print(f"wrote {args.source} to {args.dest}")
+    image, embedded = _split_target(args.image)
+    rest = list(args.rest)
+    if embedded is not None:
+        if len(rest) != 1:
+            raise SystemExit("qemu-fs: error: put: give either image:/dest source or image source dest")
+        source, dest = rest[0], embedded
+    else:
+        if len(rest) != 2:
+            raise SystemExit("qemu-fs: error: put: give either image:/dest source or image source dest")
+        source, dest = rest
+    fs = _fs(args, writable=True, backup=args.backup)
+    with open(source, "rb") as f:
+        data = f.read()
+    fs.write_file(_norm(dest), data, mode=args.mode, mtime=args.mtime)
+    host = _host_xattrs(source)
+    if args.preserve_xattr:
+        for name, value in host:
+            fs.setxattr(_norm(dest), name, value)
+    for item in args.xattr or []:
+        if "=" not in item:
+            raise SystemExit("qemu-fs: error: --xattr expects NAME=VALUE")
+        name, value = item.split("=", 1)
+        fs.setxattr(_norm(dest), name, value.encode())
+    if host and not args.preserve_xattr and not args.xattr and not args.no_xattr_note:
+        names = ", ".join(n for n, _ in host)
+        print(
+            f"qemu-fs: note: source has xattr ({names}); not copied "
+            f"(pass --preserve-xattr to copy it)",
+            file=sys.stderr,
+        )
+    print(f"wrote {source} to {dest}")
+
+
+def _cmd_mkdir(args):
+    _, paths = _target(args, args.rest, minimum=1, maximum=1)
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.mkdir(_norm(paths[0]), mode=args.mode)
+    print(f"created {paths[0]}")
+
+
+def _cmd_rm(args):
+    _, paths = _target(args, args.rest, minimum=1, maximum=1)
+    p = _norm(paths[0])
+    if p == "/":
+        raise SystemExit("qemu-fs: error: refusing to remove /")
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.remove(p)
+    print(f"removed {paths[0]}")
+
+
+def _cmd_link(args):
+    _, embedded = _split_target(args.image)
+    rest = list(args.rest)
+    if embedded is not None:
+        if len(rest) != 1:
+            raise SystemExit("qemu-fs: error: link: give either image:/src dst or image src dst")
+        src, dst = embedded, rest[0]
+    else:
+        if len(rest) != 2:
+            raise SystemExit("qemu-fs: error: link: give either image:/src dst or image src dst")
+        src, dst = rest
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.link(_norm(src), _norm(dst))
+    print(f"linked {src} -> {dst}")
+
+
+def _cmd_import(args):
+    _, embedded = _split_target(args.image)
+    rest = list(args.rest)
+    if embedded is not None:
+        if len(rest) != 1:
+            raise SystemExit(
+                "qemu-fs: error: import-tree: give either image:/dest source or image source [dest]")
+        source, dest = rest[0], embedded
+    elif len(rest) == 2:
+        source, dest = rest
+    elif len(rest) == 1:
+        source, dest = rest[0], "/"
+    else:
+        raise SystemExit(
+            "qemu-fs: error: import-tree: give either image:/dest source or image source [dest]")
+    fs = _fs(args, writable=True, backup=args.backup)
+    base = "" if _norm(dest) == "/" else _norm(dest).rstrip("/")
+    if base and not fs.exists(base):
+        raise SystemExit(f"qemu-fs: error: {base} does not exist in the image")
+    n = fs.import_tree(source, base or None)
+    print(f"imported {n} files/symlinks from {source} into {dest}")
+
+
+def _cmd_xattr(args):
+    _, paths = _target(args, args.rest, minimum=1, maximum=1)
+    fs = _fs(args)
+    p = _norm(paths[0])
+    xa, supported = _xattrs(fs, p)
+    if args.json:
+        _print_json({n: "0x" + v.hex() for n, v in xa.items()})
+        return
+    if not supported:
+        print(f"{p}: filesystem has no extended attributes")
+        return
+    if not xa:
+        print(f"{p}: no extended attributes")
+        return
+    for n, v in xa.items():
+        print(f"{n} = {_fmt_value(v)}")
+
+
+def _cmd_getxattr(args):
+    _, paths = _target(args, args.rest, minimum=2, maximum=2)
+    fs = _fs(args)
+    sys.stdout.buffer.write(fs.getxattr(_norm(paths[0]), paths[1]))
+
+
+def _cmd_setxattr(args):
+    _, paths = _target(args, args.rest, minimum=3, maximum=3)
+    p, name, text = paths
+    if args.hex:
+        value = bytes.fromhex(text)
+    else:
+        value = text.encode()
+        if args.nul:
+            value += b"\x00"
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.setxattr(_norm(p), name, value)
+    print(f"set {name} on {p} ({len(value)} bytes)")
+
+
+def _cmd_rmxattr(args):
+    _, paths = _target(args, args.rest, minimum=2, maximum=2)
+    p, name = paths
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.removexattr(_norm(p), name)
+    print(f"removed {name} from {p}")
 
 
 def _size(text):
@@ -172,8 +440,9 @@ def _size(text):
 
 
 def _cmd_mkfs(args):
+    image, _ = _split_target(args.image)
     img = qemu_fs.mkfs(
-        args.image,
+        image,
         args.fstype,
         size=_size(args.size) if args.size else None,
         label=args.label,
@@ -183,45 +452,92 @@ def _cmd_mkfs(args):
         backup=args.backup,
     )
     fs = img.filesystem()
-    print(f"formatted {args.image}: {fs.kind_name}")
-
-
-def _cmd_mkdir(args):
-    img = qemu_fs.open(args.image, format=args.format, writable=True, backup=args.backup,
-                       allow_backing=args.allow_backing)
-    fs = img.filesystem(partition=args.partition)
-    fs.mkdir(_norm(args.path), mode=args.mode)
-    print(f"created {args.path}")
+    print(f"formatted {image}: {fs.kind_name}")
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="qemu-fs", description="Read, write and format disk images (qcow2/raw/vmdk) and the ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - no root, no mount, no FUSE")
+    p = argparse.ArgumentParser(prog="qemu-fs", description=SUMMARY)
     p.add_argument("--version", action="version", version=f"%(prog)s {_version()}")
     p.add_argument("--json", action="store_true", help="machine readable output")
     p.add_argument("--allow-backing", action="store_true", help="open qcow2 backing files")
     p.add_argument("-f", "--format", default=None, help="force image format instead of probing")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    q = sub.add_parser("info", help="show format metadata")
-    q.add_argument("image")
-    q.set_defaults(func=_cmd_info)
+    def cmd(name, help, fn, paths=True):
+        q = sub.add_parser(name, help=help)
+        q.add_argument("image", help="image or image:/path")
+        if paths:
+            q.add_argument("rest", nargs="*", metavar="path")
+        q.set_defaults(func=fn)
+        return q
 
-    q = sub.add_parser("partitions", help="list partitions")
-    q.add_argument("image")
-    q.set_defaults(func=_cmd_partitions)
+    q = cmd("info", "show format metadata", _cmd_info, paths=False)
+    q = cmd("partitions", "list partitions", _cmd_partitions, paths=False)
+    q = cmd("probe", "show candidate formats", _cmd_probe, paths=False)
 
-    q = sub.add_parser("ls", help="list a directory")
-    q.add_argument("image")
-    q.add_argument("path", nargs="?", default="/")
+    q = cmd("ls", "list a directory", _cmd_ls)
     q.add_argument("--partition", type=int, default=None)
-    q.set_defaults(func=_cmd_ls)
 
-    q = sub.add_parser("cat", help="print a file")
-    q.add_argument("image")
-    q.add_argument("path")
+    q = cmd("cat", "print a file", _cmd_cat)
     q.add_argument("--partition", type=int, default=None)
     q.add_argument("--text", action="store_true", help="decode UTF-8 instead of raw bytes")
-    q.set_defaults(func=_cmd_cat)
+
+    q = cmd("stat", "inode, hard link count and xattrs of one path", _cmd_stat)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--no-follow", action="store_true", help="stat the symlink itself")
+
+    q = cmd("walk", "walk a tree", _cmd_walk)
+    q.add_argument("--depth", type=int, default=2)
+    q.add_argument("--partition", type=int, default=None)
+
+    q = cmd("fsinfo", "show filesystem metadata", _cmd_fsinfo, paths=False)
+    q.add_argument("--partition", type=int, default=None)
+
+    q = cmd("xattr", "list extended attributes", _cmd_xattr)
+    q.add_argument("--partition", type=int, default=None)
+
+    q = cmd("getxattr", "print one extended attribute's raw value", _cmd_getxattr)
+    q.add_argument("--partition", type=int, default=None)
+
+    q = cmd("setxattr", "set an extended attribute (e.g. security.selinux)", _cmd_setxattr)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--hex", action="store_true", help="value is hex, e.g. 753a6f...")
+    q.add_argument("--nul", action="store_true", help="append a trailing NUL (SELinux labels)")
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("rmxattr", "remove an extended attribute", _cmd_rmxattr)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("put", "write a host file into the image", _cmd_put)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--mode", type=lambda s: int(s, 8), default=None, help="permission bits, e.g. 755")
+    q.add_argument("--mtime", type=int, default=None, help="mtime in Unix seconds")
+    q.add_argument("--xattr", action="append", metavar="NAME=VALUE",
+                   help="set an extended attribute (repeatable)")
+    q.add_argument("--preserve-xattr", action="store_true",
+                   help="copy the source file's host xattrs (e.g. security.selinux); "
+                        "off by default")
+    q.add_argument("--no-xattr-note", action="store_true",
+                   help="do not warn when the source has xattrs that are not copied")
+    q.add_argument("--backup", action="store_true", help="write image.bak before modifying")
+
+    q = cmd("import-tree", "copy a host directory tree into the image", _cmd_import)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("mkdir", "create a directory", _cmd_mkdir)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--mode", type=lambda s: int(s, 8), default=0o755)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("rm", "remove a file, symlink or empty directory", _cmd_rm)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("link", "create a hard link", _cmd_link)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
 
     q = sub.add_parser("extract", help="extract a tree, preserving mode/mtime")
     q.add_argument("image")
@@ -235,32 +551,6 @@ def main(argv=None):
     q.add_argument("--no-preserve", action="store_true", help="do not restore mode/mtime")
     q.set_defaults(func=_cmd_extract)
 
-    q = sub.add_parser("probe", help="show candidate formats")
-    q.add_argument("image")
-    q.set_defaults(func=_cmd_probe)
-
-    q = sub.add_parser("walk", help="walk a tree")
-    q.add_argument("image")
-    q.add_argument("path", nargs="?", default="/")
-    q.add_argument("--depth", type=int, default=2)
-    q.add_argument("--partition", type=int, default=None)
-    q.set_defaults(func=_cmd_walk)
-
-    q = sub.add_parser("fsinfo", help="show filesystem metadata")
-    q.add_argument("image")
-    q.add_argument("--partition", type=int, default=None)
-    q.set_defaults(func=_cmd_fsinfo)
-
-    q = sub.add_parser("put", help="write a host file into the image")
-    q.add_argument("image")
-    q.add_argument("source")
-    q.add_argument("dest")
-    q.add_argument("--partition", type=int, default=None)
-    q.add_argument("--mode", type=lambda s: int(s, 8), default=None, help="permission bits, e.g. 755")
-    q.add_argument("--mtime", type=int, default=None, help="mtime in Unix seconds")
-    q.add_argument("--backup", action="store_true", help="write image.bak before modifying")
-    q.set_defaults(func=_cmd_put)
-
     q = sub.add_parser("mkfs", help="format a raw disk image as ext4 or FAT")
     q.add_argument("image")
     q.add_argument("fstype", choices=["ext4", "fat", "fat12", "fat16", "fat32"])
@@ -271,14 +561,6 @@ def main(argv=None):
     q.add_argument("--force", action="store_true", help="overwrite an existing filesystem/partition table")
     q.add_argument("--backup", action="store_true", help="copy image.bak before the first write")
     q.set_defaults(func=_cmd_mkfs)
-
-    q = sub.add_parser("mkdir", help="create a directory")
-    q.add_argument("image")
-    q.add_argument("path")
-    q.add_argument("--partition", type=int, default=None)
-    q.add_argument("--mode", type=lambda s: int(s, 8), default=0o755)
-    q.add_argument("--backup", action="store_true")
-    q.set_defaults(func=_cmd_mkdir)
 
     args = p.parse_args(argv)
     try:
