@@ -1204,12 +1204,14 @@ impl FsKind {
             FsKind::Ntfs(_) => vec![
                 ("read", true), ("write", true), ("create", true), ("mkdir", true),
                 ("remove", false), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", false), ("xattr", false), ("link", false), ("xattr", false), ("link", false),
+                ("mtime", false), ("rename", false),
+                ("xattr", false), ("link", false),
             ],
             FsKind::Erofs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
                 ("remove", false), ("symlink", false), ("chmod", false),
                 ("mtime", false), ("rename", false),
+                ("xattr", false), ("link", false),
             ],
             FsKind::Squashfs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
@@ -1539,7 +1541,7 @@ impl FsKind {
                 msg.push_str(&format!("  ... and {} more\n", total - 20));
             }
             msg.push_str(
-                "Resolve the paths above, or pass overwrite=True / allow_symlinks=True                  as appropriate.",
+                "Resolve the paths above, or pass overwrite=True / allow_symlinks=True as appropriate.",
             );
             return Err(Error::new(msg));
         }

@@ -5,9 +5,11 @@
 //! Examples:
 //!   qemu-fs probe disk.qcow2
 //!   qemu-fs ls disk.qcow2:/etc
+//!   qemu-fs ls disk.qcow2 /etc          # same thing
 //!   qemu-fs stat disk.qcow2:/etc/hostname
+//!   qemu-fs stat --json disk.qcow2:/init
 //!   qemu-fs setxattr disk.qcow2:/init security.selinux u:object_r:init_exec:s0 --nul
-//!   qemu-fs import-tree disk.qcow2 ./rootfs /system
+//!   qemu-fs import-tree disk.qcow2:/system ./rootfs
 
 use qemu_fs::format;
 use qemu_fs::fs;
@@ -15,6 +17,8 @@ use qemu_fs::io::SubDevice;
 use qemu_fs::partition;
 use std::process::ExitCode;
 use std::sync::Arc;
+
+const SUMMARY: &str = "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - no root, no mount, no FUSE.";
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -41,7 +45,7 @@ fn usage() -> ExitCode {
          write:\n\
          \x20 put <file:/dest> <hostfile>      write a host file\n\
          \x20 import-tree <file:/dest> <dir>   copy a host directory tree\n\
-         \x20 mkdir <file:/path>               create a directory\n\
+         \x20 mkdir <file:/path> [--mode 755]  create a directory\n\
          \x20 rm <file:/path>                  remove a file or empty directory\n\
          \x20 link <file:/src> <dst>           create a hard link\n\
          \x20 setxattr <file:/path> <name> <value>   set an xattr (--nul, --hex)\n\
@@ -54,9 +58,14 @@ fn usage() -> ExitCode {
          \x20   --force                           overwrite existing filesystem/data\n\
          \n\
          options:\n\
+         \x20 --json           machine readable output (ls/stat/xattr/fsinfo)\n\
+         \x20 --version        print the version\n\
          \x20 --format F       force image format\n\
          \x20 --partition N    operate inside partition N\n\
+         \x20 --no-follow      stat the symlink itself\n\
+         \x20 --xattr NAME=VALUE  set an xattr on put (repeatable)\n\
          \x20 --preserve-xattr copy the source file's host xattrs on put\n\
+         \x20 --no-xattr-note  do not warn when put drops host xattrs\n\
          \x20 --backup         create image.bak before the first write\n\
          \x20 --replay-journal replay committed jbd2 blocks\n\
          \x20 --force-replay   replay even if journal checksums fail\n\
@@ -65,19 +74,72 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Split `image:/path` into (image, "/path"); a Windows drive letter is not
-/// treated as a separator.
-fn split_target(s: &str) -> (String, String) {
-    if let Some(i) = s.find(':') {
-        let (left, right) = (&s[..i], &s[i + 1..]);
+/// Split `image:/path` into (image, "/path").
+///
+/// Only `:/` separates: a bare colon is legal in file names (`disk:1.img`,
+/// ISO timestamps) and a Windows drive letter is not a separator either.
+fn split_target(s: &str) -> (String, Option<String>) {
+    if let Some(i) = s.find(":/") {
+        let left = &s[..i];
+        let right = &s[i + 1..];
         let drive = left.len() == 1
-            && left.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
-            && (right.starts_with('/') || right.starts_with('\\'));
+            && left.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false);
         if !drive {
-            return (left.to_string(), right.to_string());
+            return (left.to_string(), Some(right.to_string()));
         }
     }
-    (s.to_string(), "/".to_string())
+    (s.to_string(), None)
+}
+
+/// `image:/path` plus trailing positionals, with the embedded path first.
+fn resolve(target: &str, rest: &[String]) -> (String, Vec<String>) {
+    let (img, embedded) = split_target(target);
+    let mut v = Vec::new();
+    if let Some(p) = embedded {
+        v.push(p);
+    }
+    v.extend(rest.iter().cloned());
+    (img, v)
+}
+
+/// `put` / `import-tree`: the embedded path is the destination in the image,
+/// so `image:/dest hostfile` has one trailing argument.
+fn resolve_put(target: &str, rest: &[String]) -> std::result::Result<(String, String, String), String> {
+    let (img, embedded) = split_target(target);
+    match embedded {
+        Some(p) => {
+            if rest.len() != 1 {
+                return Err("give either image:/dest src or image src dest".to_string());
+            }
+            Ok((img, rest[0].clone(), p))
+        }
+        None => {
+            if rest.len() != 2 {
+                return Err("give either image:/dest src or image src dest".to_string());
+            }
+            Ok((img, rest[0].clone(), rest[1].clone()))
+        }
+    }
+}
+
+/// `link`: the embedded path is the source, so `image:/src dst` has one
+/// trailing argument.
+fn resolve_link(target: &str, rest: &[String]) -> std::result::Result<(String, String, String), String> {
+    let (img, embedded) = split_target(target);
+    match embedded {
+        Some(p) => {
+            if rest.len() != 1 {
+                return Err("give either image:/src dst or image src dst".to_string());
+            }
+            Ok((img, p, rest[0].clone()))
+        }
+        None => {
+            if rest.len() != 2 {
+                return Err("give either image:/src dst or image src dst".to_string());
+            }
+            Ok((img, rest[0].clone(), rest[1].clone()))
+        }
+    }
 }
 
 /// Open the image and pick the filesystem: the whole device first, then the
@@ -139,10 +201,201 @@ fn show_xattr(name: &str, value: &[u8]) {
     }
 }
 
+/// Same rendering as [`show_xattr`] but as a JSON string value.
+fn xattr_json(value: &[u8]) -> String {
+    let mut end = value.len();
+    while end > 0 && value[end - 1] == 0 {
+        end -= 1;
+    }
+    let body = &value[..end];
+    match std::str::from_utf8(body) {
+        Ok(t) if t.chars().all(|c| c.is_ascii_graphic() || c == ' ') => js(t),
+        _ => {
+            let hex: String = value.iter().map(|b| format!("{b:02x}")).collect();
+            js(&format!("0x{hex}"))
+        }
+    }
+}
+
+fn js(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn entry_json(e: &fs::UnifiedEntry) -> String {
+    let link = match &e.link_target {
+        Some(t) => js(t),
+        None => "null".to_string(),
+    };
+    let nlink = match e.nlink {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"inode\":{},\"nlink\":{},\"mtime\":{},\"link_target\":{}}}",
+        js(&e.name),
+        js(&e.path),
+        e.is_dir,
+        e.is_symlink,
+        e.size,
+        e.mode,
+        e.inode,
+        nlink,
+        js(&fmt_ts(e.mtime)),
+        link
+    )
+}
+
+fn decode_hex(text: &str) -> std::result::Result<Vec<u8>, String> {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if t.len() % 2 != 0 {
+        return Err("--hex value has an odd number of digits".to_string());
+    }
+    let mut out = Vec::with_capacity(t.len() / 2);
+    let b = t.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let s = std::str::from_utf8(&b[i..i + 2]).map_err(|e| e.to_string())?;
+        out.push(u8::from_str_radix(s, 16).map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+fn host_has_xattrs(src: &str) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let Ok(c) = CString::new(src) else {
+            return Vec::new();
+        };
+        let len = unsafe { libc::listxattr(c.as_ptr(), std::ptr::null_mut(), 0) };
+        if len <= 0 {
+            return Vec::new();
+        }
+        let mut names = vec![0u8; len as usize];
+        let len = unsafe {
+            libc::listxattr(
+                c.as_ptr(),
+                names.as_mut_ptr() as *mut libc::c_char,
+                names.len(),
+            )
+        };
+        if len <= 0 {
+            return Vec::new();
+        }
+        names.truncate(len as usize);
+        return names
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = src;
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
+fn copy_host_xattrs(fsk: &fs::FsKind, src: &str, dest: &str) -> std::result::Result<usize, String> {
+    use std::ffi::CString;
+    let c = CString::new(src).map_err(|e| e.to_string())?;
+    let mut n = 0usize;
+    for name in host_has_xattrs(src) {
+        let Ok(cname) = CString::new(name.clone()) else {
+            continue;
+        };
+        let need = unsafe { libc::getxattr(c.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+        if need < 0 {
+            continue;
+        }
+        let mut val = vec![0u8; need as usize];
+        let got = unsafe {
+            libc::getxattr(
+                c.as_ptr(),
+                cname.as_ptr(),
+                val.as_mut_ptr() as *mut libc::c_void,
+                val.len(),
+            )
+        };
+        if got < 0 {
+            continue;
+        }
+        val.truncate(got as usize);
+        fsk.set_xattr(dest, &name, &val).map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[cfg(not(unix))]
+fn copy_host_xattrs(_fsk: &fs::FsKind, _src: &str, _dest: &str) -> std::result::Result<usize, String> {
+    Err("--preserve-xattr is only supported on unix hosts".to_string())
+}
+
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num, mult) = match s.as_bytes().last().copied() {
+        Some(b'k') => (&s[..s.len() - 1], 1u64 << 10),
+        Some(b'm') => (&s[..s.len() - 1], 1u64 << 20),
+        Some(b'g') => (&s[..s.len() - 1], 1u64 << 30),
+        _ => (s.as_str(), 1),
+    };
+    num.parse::<u64>().ok().map(|n| n * mult)
+}
+
+/// Epoch seconds as `YYYY-MM-DD HH:MM:SS UTC`, matching the Python CLI.
+fn fmt_ts(ts: u64) -> String {
+    let secs = ts as i64;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant's days-from-civil, inverted.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         return usage();
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        println!("qemu-fs {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
     }
     let cmd = args[0].as_str();
     let mut fmt: Option<String> = None;
@@ -157,13 +410,29 @@ fn main() -> ExitCode {
     let mut block_size_arg: Option<u32> = None;
     let mut mode_arg: Option<u16> = None;
     let mut preserve_xattr = false;
+    let mut no_xattr_note = false;
+    let mut set_xattrs: Vec<String> = Vec::new();
     let mut nul = false;
     let mut hex = false;
+    let mut json = false;
+    let mut no_follow = false;
     let mut backup = false;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--version" => {
+                println!("qemu-fs {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--no-follow" => {
+                no_follow = true;
+                i += 1;
+            }
             "--format" if i + 1 < args.len() => {
                 fmt = Some(args[i + 1].clone());
                 i += 2;
@@ -205,8 +474,16 @@ fn main() -> ExitCode {
                 mode_arg = u16::from_str_radix(args[i + 1].trim_start_matches("0o"), 8).ok();
                 i += 2;
             }
+            "--xattr" if i + 1 < args.len() => {
+                set_xattrs.push(args[i + 1].clone());
+                i += 2;
+            }
             "--preserve-xattr" => {
                 preserve_xattr = true;
+                i += 1;
+            }
+            "--no-xattr-note" => {
+                no_xattr_note = true;
                 i += 1;
             }
             "--nul" => {
@@ -234,123 +511,262 @@ fn main() -> ExitCode {
     if pos.is_empty() {
         return usage();
     }
-    let target = &pos[0];
+    let target = pos[0].clone();
+    let rest: Vec<String> = pos[1..].to_vec();
 
     let result: std::result::Result<(), String> = (|| {
         match cmd {
             "probe" => {
-                for r in format::probe(target).map_err(|e| e.to_string())? {
+                let (file, _) = split_target(&target);
+                for r in format::probe(&file).map_err(|e| e.to_string())? {
                     println!("{}\tconfidence={}", r.format, r.confidence);
                 }
             }
             "info" => {
-                let (file, _) = split_target(target);
+                let (file, _) = split_target(&target);
                 let dev = format::open_ext_opts(&file, fmt.as_deref(), false, allow_backing)
                     .map_err(|e| e.to_string())?;
-                println!("file:   {file}");
-                println!("format: {}", dev.format_name());
-                println!("size:   {} bytes ({} MiB)", dev.size(), dev.size() / 1048576);
-                for (k, v) in dev.describe() {
-                    println!("{:<24} {}", format!("{k}:"), v);
+                if json {
+                    let details: Vec<String> = dev
+                        .describe()
+                        .iter()
+                        .map(|(k, v)| format!("{}:{}", js(k), js(v)))
+                        .collect();
+                    println!(
+                        "{{\"file\":{},\"format\":{},\"size\":{},\"details\":{{{}}}}}",
+                        js(&file),
+                        js(dev.format_name()),
+                        dev.size(),
+                        details.join(",")
+                    );
+                } else {
+                    println!("file:   {file}");
+                    println!("format: {}", dev.format_name());
+                    println!("size:   {} bytes ({} MiB)", dev.size(), dev.size() / 1048576);
+                    for (k, v) in dev.describe() {
+                        println!("{:<24} {}", format!("{k}:"), v);
+                    }
                 }
             }
             "partitions" => {
-                let (file, _) = split_target(target);
+                let (file, _) = split_target(&target);
                 let dev = format::open_ext_opts(&file, fmt.as_deref(), false, allow_backing)
                     .map_err(|e| e.to_string())?;
                 let parts = partition::parse(&dev);
-                if parts.is_empty() {
+                if parts.is_empty() && !json {
                     println!("no partition table found");
                 }
-                for p in parts {
-                    println!(
-                        "{:>2} {:<4} {:<28} start={:<12} len={:<12} {} {}",
-                        p.index, p.scheme, p.kind, p.start, p.length, p.label, p.uuid
-                    );
+                if json {
+                    let rows: Vec<String> = parts
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{{\"index\":{},\"scheme\":{},\"kind\":{},\"start\":{},\"length\":{},\"label\":{},\"uuid\":{}}}",
+                                p.index,
+                                js(p.scheme),
+                                js(&p.kind),
+                                p.start,
+                                p.length,
+                                js(&p.label),
+                                js(&p.uuid)
+                            )
+                        })
+                        .collect();
+                    println!("[{}]", rows.join(","));
+                } else {
+                    for p in parts {
+                        println!(
+                            "{:>2} {:<4} {:<28} start={:<12} len={:<12} {} {}",
+                            p.index, p.scheme, p.kind, p.start, p.length, p.label, p.uuid
+                        );
+                    }
                 }
             }
             "ls" | "stat" | "cat" | "walk" | "fsinfo" | "xattr" | "getxattr" => {
-                let (file, path) = split_target(target);
+                let (file, paths) = resolve(&target, &rest);
+                if cmd != "fsinfo" && paths.is_empty() {
+                    return Err(format!("{cmd} needs a path inside the image"));
+                }
+                let path = paths.first().cloned().unwrap_or_else(|| "/".to_string());
                 let fsk = open_fs(&file, fmt.as_deref(), part, replay, force, false, allow_backing)?;
                 match cmd {
                     "fsinfo" => {
-                        for (k, v) in fsk.info() {
-                            println!("{:<24} {}", format!("{k}:"), v);
+                        if json {
+                            let info: Vec<String> = fsk
+                                .info()
+                                .iter()
+                                .map(|(k, v)| format!("{}:{}", js(k), js(v)))
+                                .collect();
+                            let caps: Vec<String> = fsk
+                                .capabilities()
+                                .iter()
+                                .map(|(k, v)| format!("{}:{}", js(k), v))
+                                .collect();
+                            println!(
+                                "{{\"kind\":{},\"info\":{{{}}},\"capabilities\":{{{}}}}}",
+                                js(fsk.kind()),
+                                info.join(","),
+                                caps.join(",")
+                            );
+                        } else {
+                            println!("kind: {}", fsk.kind());
+                            for (k, v) in fsk.info() {
+                                println!("{:<24} {}", format!("{k}:"), v);
+                            }
+                            println!("capabilities:");
+                            for (k, v) in fsk.capabilities() {
+                                println!("  {k}: {v}");
+                            }
                         }
                     }
                     "ls" => {
-                        for e in fsk.list(&path).map_err(|e| e.to_string())? {
-                            println!(
-                                "{:>10} {:<10} {}",
-                                if e.is_dir { "-".to_string() } else { e.size.to_string() },
-                                if e.is_dir {
-                                    "dir"
-                                } else if e.is_symlink {
-                                    "link"
-                                } else {
-                                    "file"
-                                },
-                                e.path
-                            );
+                        let entries = fsk.list(&path).map_err(|e| e.to_string())?;
+                        if json {
+                            let rows: Vec<String> = entries.iter().map(entry_json).collect();
+                            println!("[{}]", rows.join(","));
+                        } else {
+                            for e in entries {
+                                println!(
+                                    "{} {:04o} {:>12} {}",
+                                    if e.is_dir {
+                                        "d"
+                                    } else if e.is_symlink {
+                                        "l"
+                                    } else {
+                                        "-"
+                                    },
+                                    e.mode & 0o7777,
+                                    e.size,
+                                    e.path
+                                );
+                            }
                         }
                     }
                     "walk" => {
                         for e in fsk.walk(&path, depth).map_err(|e| e.to_string())? {
-                            println!("{}", e.path);
+                            if json {
+                                println!("{}", entry_json(&e));
+                            } else {
+                                println!("{}", e.path);
+                            }
                         }
                     }
                     "stat" => {
-                        let e = fsk.stat_follow(&path, true).map_err(|x| x.to_string())?;
-                        println!("path:  {}", e.path);
-                        println!(
-                            "type:  {}",
-                            if e.is_dir {
-                                "dir"
-                            } else if e.is_symlink {
-                                "symlink"
-                            } else {
-                                "file"
+                        let e = fsk
+                            .stat_follow(&path, !no_follow)
+                            .map_err(|x| x.to_string())?;
+                        let mut names = fsk.list_xattr(&path).unwrap_or_default();
+                        names.sort();
+                        if json {
+                            let mut xa = Vec::new();
+                            for n in &names {
+                                if let Ok(v) = fsk.get_xattr(&path, n) {
+                                    xa.push(format!("{}:{}", js(n), xattr_json(&v)));
+                                }
                             }
-                        );
-                        println!("inode: {}", e.inode);
-                        match e.nlink {
-                            Some(n) => println!("nlink: {n}"),
-                            None => println!("nlink: n/a"),
+                            let nlink = match e.nlink {
+                                Some(n) => n.to_string(),
+                                None => "null".to_string(),
+                            };
+                            let link = match &e.link_target {
+                                Some(t) => js(t),
+                                None => "null".to_string(),
+                            };
+                            println!(
+                                "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"inode\":{},\"nlink\":{},\"mtime\":{},\"link_target\":{},\"xattr_supported\":{},\"xattrs\":{{{}}}}}",
+                                js(&e.name),
+                                js(&e.path),
+                                e.is_dir,
+                                e.is_symlink,
+                                e.size,
+                                e.mode,
+                                e.inode,
+                                nlink,
+                                js(&fmt_ts(e.mtime)),
+                                link,
+                                fsk.list_xattr(&path).is_ok(),
+                                xa.join(",")
+                            );
+                        } else {
+                            println!("path:  {}", e.path);
+                            println!(
+                                "type:  {}",
+                                if e.is_dir {
+                                    "dir"
+                                } else if e.is_symlink {
+                                    "symlink"
+                                } else {
+                                    "file"
+                                }
+                            );
+                            println!("inode: {}", e.inode);
+                            match e.nlink {
+                                Some(n) => println!("nlink: {n}"),
+                                None => println!("nlink: n/a"),
+                            }
+                            println!("mode:  {:04o}", e.mode & 0o7777);
+                            println!("size:  {}", e.size);
+                            println!("mtime: {}", fmt_ts(e.mtime));
+                            if let Some(t) = e.link_target {
+                                println!("link:  -> {t}");
+                            }
+                            if fsk.list_xattr(&path).is_err() {
+                                println!("xattr: n/a (filesystem has no extended attributes)");
+                            } else if names.is_empty() {
+                                println!("xattr: none");
+                            } else {
+                                for n in &names {
+                                    if let Ok(v) = fsk.get_xattr(&path, n) {
+                                        show_xattr(n, &v);
+                                    }
+                                }
+                            }
                         }
-                        println!("mode:  {:04o}", e.mode & 0o7777);
-                        println!("size:  {}", e.size);
-                        println!("mtime: {}", e.mtime);
-                        if let Some(t) = e.link_target {
-                            println!("link:  -> {t}");
-                        }
+                    }
+                    "xattr" => {
+                        fsk.stat_follow(&path, true).map_err(|e| e.to_string())?;
                         match fsk.list_xattr(&path) {
-                            Ok(names) if !names.is_empty() => {
+                        Ok(names) => {
+                            if json {
+                                let mut xa = Vec::new();
+                                for n in &names {
+                                    if let Ok(v) = fsk.get_xattr(&path, n) {
+                                        xa.push(format!("{}:{}", js(n), xattr_json(&v)));
+                                    }
+                                }
+                                println!("{{{}}}", xa.join(","));
+                            } else if names.is_empty() {
+                                println!("{path}: no extended attributes");
+                            } else {
                                 for n in names {
                                     if let Ok(v) = fsk.get_xattr(&path, &n) {
                                         show_xattr(&n, &v);
                                     }
                                 }
                             }
-                            Ok(_) => println!("xattr: none"),
-                            Err(_) => println!("xattr: n/a (filesystem has no extended attributes)"),
                         }
-                    }
-                    "xattr" => match fsk.list_xattr(&path) {
-                        Ok(names) if names.is_empty() => println!("{path}: no extended attributes"),
-                        Ok(names) => {
-                            for n in names {
-                                if let Ok(v) = fsk.get_xattr(&path, &n) {
-                                    show_xattr(&n, &v);
-                                }
+                        Err(_) => {
+                            if json {
+                                println!("{{}}");
+                            } else {
+                                println!("{path}: filesystem has no extended attributes");
                             }
                         }
-                        Err(_) => println!("{path}: filesystem has no extended attributes"),
-                    },
+                        }
+                    }
                     "getxattr" => {
-                        let name = pos.get(1).ok_or("getxattr needs an attribute name")?;
+                        let name = paths
+                            .get(1)
+                            .ok_or("getxattr needs an attribute name".to_string())?;
                         let v = fsk.get_xattr(&path, name).map_err(|e| e.to_string())?;
                         use std::io::Write;
-                        std::io::stdout().write_all(&v).map_err(|e| e.to_string())?;
+                        let mut out = std::io::stdout();
+                        out.write_all(&v).map_err(|e| e.to_string())?;
+                        // Keep piped output byte exact, but do not glue the value
+                        // to the next prompt when a terminal is reading.
+                        if std::io::IsTerminal::is_terminal(&out) {
+                            let _ = out.write_all(b"\n");
+                        }
                     }
                     _ => {
                         let data = fsk.read_file(&path).map_err(|e| e.to_string())?;
@@ -361,24 +777,45 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            "setxattr" | "rmxattr" | "rm" | "link" | "mkdir" | "put" | "import-tree" | "extract" => {
-                let (file, path) = split_target(target);
+            "setxattr" | "rmxattr" | "rm" | "mkdir" | "put" | "link" | "import-tree" => {
+                let (file, paths) = if cmd == "put" || cmd == "import-tree" {
+                    let (f, a, b) = resolve_put(&target, &rest)?;
+                    (f, vec![a, b])
+                } else if cmd == "link" {
+                    let (f, a, b) = resolve_link(&target, &rest)?;
+                    (f, vec![a, b])
+                } else {
+                    resolve(&target, &rest)
+                };
+                if paths.is_empty() && cmd != "import-tree" {
+                    return Err(format!("{cmd} needs a path inside the image"));
+                }
                 let fsk = open_fs(&file, fmt.as_deref(), part, replay, force, true, allow_backing)?;
                 match cmd {
-                    "mkdir" => fsk.mkdir(&path).map_err(|e| e.to_string())?,
+                    "mkdir" => {
+                        fsk.mkdir(&paths[0]).map_err(|e| e.to_string())?;
+                        if let Some(m) = mode_arg {
+                            fsk.set_meta(&paths[0], Some(m), None)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        println!("created {}", paths[0]);
+                    }
                     "rm" => {
-                        if path == "/" {
+                        if paths[0] == "/" {
                             return Err("refusing to remove /".to_string());
                         }
-                        fsk.remove(&path).map_err(|e| e.to_string())?
+                        fsk.remove(&paths[0]).map_err(|e| e.to_string())?;
+                        println!("removed {}", paths[0]);
                     }
                     "link" => {
-                        let dst = pos.get(1).ok_or("link needs a destination")?;
-                        fsk.link(&path, dst).map_err(|e| e.to_string())?
+                        fsk.link(&paths[0], &paths[1]).map_err(|e| e.to_string())?;
+                        println!("linked {} -> {}", paths[0], paths[1]);
                     }
                     "setxattr" => {
-                        let name = pos.get(1).ok_or("setxattr needs a name and a value")?;
-                        let text = pos.get(2).ok_or("setxattr needs a name and a value")?;
+                        if paths.len() < 3 {
+                            return Err("setxattr needs <path> <name> <value>".to_string());
+                        }
+                        let (name, text) = (&paths[1], &paths[2]);
                         let mut value = if hex {
                             decode_hex(text)?
                         } else {
@@ -387,46 +824,67 @@ fn main() -> ExitCode {
                         if nul {
                             value.push(0);
                         }
-                        fsk.set_xattr(&path, name, &value).map_err(|e| e.to_string())?;
-                        println!("set {name} on {path} ({} bytes)", value.len());
+                        fsk.set_xattr(&paths[0], name, &value)
+                            .map_err(|e| e.to_string())?;
+                        println!("set {name} on {} ({} bytes)", paths[0], value.len());
                     }
                     "rmxattr" => {
-                        let name = pos.get(1).ok_or("rmxattr needs a name")?;
-                        fsk.remove_xattr(&path, name).map_err(|e| e.to_string())?;
-                        println!("removed {name} from {path}");
+                        let name = paths.get(1).ok_or("rmxattr needs a name".to_string())?;
+                        fsk.remove_xattr(&paths[0], name).map_err(|e| e.to_string())?;
+                        println!("removed {name} from {}", paths[0]);
                     }
                     "put" => {
-                        let src = pos.get(1).ok_or("put needs a host file")?;
+                        let (src, dest) = (&paths[0], &paths[1]);
                         let data = std::fs::read(src).map_err(|e| e.to_string())?;
-                        fsk.write_file(&path, &data).map_err(|e| e.to_string())?;
-                        if preserve_xattr {
-                            copy_host_xattrs(&fsk, src, &path)?;
+                        fsk.write_file(dest, &data).map_err(|e| e.to_string())?;
+                        if let Some(m) = mode_arg {
+                            fsk.set_meta(dest, Some(m), None).map_err(|e| e.to_string())?;
                         }
-                        println!("wrote {src} to {path}");
+                        let host = host_has_xattrs(src);
+                        if preserve_xattr {
+                            copy_host_xattrs(&fsk, src, dest)?;
+                        }
+                        for item in &set_xattrs {
+                            let (name, value) = item
+                                .split_once('=')
+                                .ok_or("--xattr expects NAME=VALUE".to_string())?;
+                            fsk.set_xattr(dest, name, value.as_bytes())
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if !host.is_empty() && !preserve_xattr && set_xattrs.is_empty() && !no_xattr_note
+                        {
+                            eprintln!(
+                                "qemu-fs: note: source has xattr ({}); not copied (pass --preserve-xattr to copy it)",
+                                host.join(", ")
+                            );
+                        }
+                        println!("wrote {src} to {dest}");
                     }
-                    "import-tree" => {
-                        let src = pos.get(1).ok_or("import-tree needs a host directory")?;
-                        let base = if path == "/" { "" } else { path.as_str() };
+                    _ => {
+                        let (src, dest) = (&paths[0], &paths[1]);
+                        let base = if dest == "/" { "" } else { dest.as_str() };
                         let n = fsk
                             .import_tree_to(std::path::Path::new(src), base)
                             .map_err(|e| e.to_string())?;
-                        println!("imported {n} files/symlinks from {src} into {path}");
-                    }
-                    _ => {
-                        let dest = pos.get(1).ok_or("extract needs a host directory")?;
-                        let n = fsk
-                            .extract(std::path::Path::new(dest))
-                            .map_err(|e| e.to_string())?;
-                        println!("extracted {n} entries to {dest}");
+                        println!("imported {n} files/symlinks from {src} into {dest}");
                     }
                 }
             }
+            "extract" => {
+                let (file, paths) = resolve(&target, &rest);
+                let dest = paths.get(1).ok_or("extract needs a host directory".to_string())?;
+                let fsk = open_fs(&file, fmt.as_deref(), part, replay, force, false, allow_backing)?;
+                let n = fsk
+                    .extract(std::path::Path::new(dest))
+                    .map_err(|e| e.to_string())?;
+                println!("extracted {n} entries to {dest}");
+            }
             "mkfs" => {
-                if pos.len() < 2 {
+                if rest.len() < 1 {
                     return Err("mkfs needs <file> <ext4|fat|fat12|fat16|fat32>".to_string());
                 }
-                let path = &pos[0];
-                let fstype = &pos[1];
+                let path = &target;
+                let fstype = &rest[0];
                 let mut created = false;
                 if !std::path::Path::new(path).exists() {
                     let size = match size_arg.as_deref().and_then(parse_size) {
@@ -457,7 +915,9 @@ fn main() -> ExitCode {
                     .map_err(|e| e.to_string())?;
                 if !force {
                     if !partition::parse(&dev).is_empty() {
-                        return Err("image has a partition table; pass --force to overwrite".to_string());
+                        return Err(
+                            "image has a partition table; pass --force to overwrite".to_string()
+                        );
                     }
                     if let Ok(k) = fs::detect(dev.clone()) {
                         return Err(format!(
@@ -467,7 +927,9 @@ fn main() -> ExitCode {
                     }
                     let mut head = [0u8; 4096];
                     if dev.read_at(&mut head, 0).is_ok() && head.iter().any(|&b| b != 0) {
-                        return Err("image contains non-zero data; pass --force to overwrite".to_string());
+                        return Err(
+                            "image contains non-zero data; pass --force to overwrite".to_string()
+                        );
                     }
                 }
                 let dev: Arc<dyn qemu_fs::BlockDevice> = if backup {
@@ -491,7 +953,6 @@ fn main() -> ExitCode {
             }
             _ => return Err(format!("unknown command: {cmd}")),
         }
-        let _ = mode_arg;
         Ok(())
     })();
 
@@ -502,89 +963,4 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
-}
-
-fn decode_hex(text: &str) -> std::result::Result<Vec<u8>, String> {
-    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if t.len() % 2 != 0 {
-        return Err("--hex value has an odd number of digits".to_string());
-    }
-    let mut out = Vec::with_capacity(t.len() / 2);
-    let b = t.as_bytes();
-    for i in (0..b.len()).step_by(2) {
-        let s = std::str::from_utf8(&b[i..i + 2]).map_err(|e| e.to_string())?;
-        out.push(u8::from_str_radix(s, 16).map_err(|e| e.to_string())?);
-    }
-    Ok(out)
-}
-
-#[cfg(unix)]
-fn copy_host_xattrs(
-    fsk: &fs::FsKind,
-    src: &str,
-    dest: &str,
-) -> std::result::Result<usize, String> {
-    use std::ffi::CString;
-    let c = CString::new(src).map_err(|e| e.to_string())?;
-    let len = unsafe { libc::listxattr(c.as_ptr(), std::ptr::null_mut(), 0) };
-    if len <= 0 {
-        return Ok(0);
-    }
-    let mut names = vec![0u8; len as usize];
-    let len = unsafe {
-        libc::listxattr(
-            c.as_ptr(),
-            names.as_mut_ptr() as *mut libc::c_char,
-            names.len(),
-        )
-    };
-    if len <= 0 {
-        return Ok(0);
-    }
-    names.truncate(len as usize);
-    let mut n = 0usize;
-    for raw in names.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let Ok(cname) = CString::new(raw) else { continue };
-        let need = unsafe { libc::getxattr(c.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
-        if need < 0 {
-            continue;
-        }
-        let mut val = vec![0u8; need as usize];
-        let got = unsafe {
-            libc::getxattr(
-                c.as_ptr(),
-                cname.as_ptr(),
-                val.as_mut_ptr() as *mut libc::c_void,
-                val.len(),
-            )
-        };
-        if got < 0 {
-            continue;
-        }
-        val.truncate(got as usize);
-        let name = String::from_utf8_lossy(raw).into_owned();
-        fsk.set_xattr(dest, &name, &val).map_err(|e| e.to_string())?;
-        n += 1;
-    }
-    Ok(n)
-}
-
-#[cfg(not(unix))]
-fn copy_host_xattrs(
-    _fsk: &fs::FsKind,
-    _src: &str,
-    _dest: &str,
-) -> std::result::Result<(), String> {
-    Err("--preserve-xattr is only supported on unix hosts".to_string())
-}
-
-fn parse_size(s: &str) -> Option<u64> {
-    let s = s.trim().to_ascii_lowercase();
-    let (num, mult) = match s.as_bytes().last().copied() {
-        Some(b'k') => (&s[..s.len() - 1], 1u64 << 10),
-        Some(b'm') => (&s[..s.len() - 1], 1u64 << 20),
-        Some(b'g') => (&s[..s.len() - 1], 1u64 << 30),
-        _ => (s.as_str(), 1),
-    };
-    num.parse::<u64>().ok().map(|n| n * mult)
 }

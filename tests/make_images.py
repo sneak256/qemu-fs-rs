@@ -596,7 +596,7 @@ def make_gpt(ext_img):
 
 
 def make_ext4_sparse():
-    """64 MiB ext4 with a legal sparse file whose i_size is far beyond the
+    """4 MiB ext4 with a legal sparse file whose i_size is far beyond the
     volume, plus a 60-byte fast symlink (the ext4 fast-symlink limit)."""
     mkfs = shutil.which("mkfs.ext4")
     dbg = shutil.which("debugfs")

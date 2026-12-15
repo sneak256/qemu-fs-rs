@@ -378,8 +378,9 @@ impl FileDevice {
                 use std::os::unix::io::AsRawFd;
                 if let Some(holder) = foreign_write_lock(&file) {
                     return Err(Error::new(format!(
-                        "cannot open {} writable: QEMU/qemu-img is using it ({holder}). \
-                         Close QEMU/qemu-img or open a copy, or use backup=True with a separate copy.",
+                        "cannot open {} writable: another process holds a write lock ({holder}). \
+                         Close that process (QEMU/qemu-img and a second qemu-fs both take it) \
+                         or work on a copy, or use backup=True with a separate copy.",
                         path.display()
                     )));
                 }

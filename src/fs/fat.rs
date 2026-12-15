@@ -455,7 +455,17 @@ impl Fat {
         let data_sectors = self
             .total_sectors
             .saturating_sub(self.reserved as u64 + self.num_fats as u64 * self.fat_size as u64);
-        (data_sectors / self.sectors_per_cluster as u64) as u32 + 1
+        let by_fat = (data_sectors / self.sectors_per_cluster as u64) as u32 + 1;
+        // A header may claim more clusters than the image can hold (truncated
+        // or malformed images).  Never hand out a cluster whose data would run
+        // past the end of the device: that is how a failed write used to leave
+        // the volume pointing past its own last sector.
+        if self.cluster_size == 0 {
+            return by_fat;
+        }
+        let avail = self.dev.size().saturating_sub(self.cluster_base_offset);
+        let by_size = (avail / self.cluster_size as u64) as u32 + 1;
+        by_fat.min(by_size.max(1))
     }
 
     fn set_fat_entry(&self, cluster: u32, value: u32) -> Result<()> {
@@ -533,9 +543,22 @@ impl Fat {
         let first = self.alloc_cluster()?;
         let mut prev = first;
         for _ in 1..count {
-            let c = self.alloc_cluster()?;
-            self.set_fat_entry(prev, c)?;
-            prev = c;
+            match self.alloc_cluster() {
+                Ok(c) => {
+                    if let Err(e) = self.set_fat_entry(prev, c) {
+                        let _ = self.free_chain(first);
+                        return Err(e);
+                    }
+                    prev = c;
+                }
+                // Out of clusters: release what was taken.  Leaking the partial
+                // chain marks the rest of the volume used and every later write
+                // fails, which is worse than the ENOSPC itself.
+                Err(e) => {
+                    let _ = self.free_chain(first);
+                    return Err(e);
+                }
+            }
         }
         Ok(first)
     }
@@ -966,8 +989,14 @@ impl Fat {
         }
         let clusters = (data.len() as u64 + self.cluster_size as u64 - 1) / self.cluster_size as u64;
         let first = self.alloc_chain(clusters)?;
-        self.write_chain(first, data)?;
-        self.insert_entry(pdir, &name, 0x20, first, data.len() as u32)
+        let staged = self
+            .write_chain(first, data)
+            .and_then(|_| self.insert_entry(pdir, &name, 0x20, first, data.len() as u32));
+        if let Err(e) = staged {
+            let _ = self.free_chain(first);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn write_chain(&self, start: u32, data: &[u8]) -> Result<()> {

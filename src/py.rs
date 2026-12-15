@@ -530,6 +530,14 @@ impl Filesystem {
         self.fs.remove_xattr(path, name).map_err(err)
     }
 
+    /// Create a symbolic link at `path` pointing at `target`.  Only ext
+    /// implements it; FAT/NTFS report "not supported" and the read-only
+    /// filesystems report read-only, matching `capabilities()["symlink"]`.
+    #[pyo3(signature = (path, target, mode=None, mtime=None))]
+    fn symlink(&self, path: &str, target: &str, mode: Option<u16>, mtime: Option<u32>) -> PyResult<()> {
+        self.fs.symlink_with(path, target, mode, mtime).map_err(err)
+    }
+
     /// Create a hard link: `dst` becomes another name for `src`.
     #[pyo3(signature = (src, dst))]
     fn link(&self, src: &str, dst: &str) -> PyResult<()> {

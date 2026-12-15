@@ -589,7 +589,9 @@ impl Ext {
             // roll back: the bitmap already marks these as used, so leaving them
             // behind would leak blocks that no inode points at
             if !got.is_empty() {
-                self.free_blocks(&got)?;
+                // the superblock was never decremented on this path, so the
+                // rollback must leave it alone or the free count doubles
+                self.free_blocks_opts(&got, false)?;
             }
             return Err(Error::new(format!(
                 "ext: not enough free blocks (wanted {count}, got {})",
@@ -602,7 +604,10 @@ impl Ext {
         // zero the freshly allocated blocks
         let zeros = vec![0u8; self.block_size as usize];
         for b in &got {
-            self.write_block(*b, &zeros)?;
+            if let Err(e) = self.write_block(*b, &zeros) {
+                let _ = self.free_blocks_opts(&got, false);
+                return Err(e);
+            }
         }
         self.sb_set_free_blocks(&mut sb, free_total);
         self.save_sb(&mut sb)?;
@@ -610,6 +615,15 @@ impl Ext {
     }
 
     fn free_blocks(&self, blocks: &[u64]) -> Result<()> {
+        self.free_blocks_opts(blocks, true)
+    }
+
+    /// Release `blocks` back to the bitmaps.
+    ///
+    /// `update_sb` must be false when undoing an allocation that never reached
+    /// `sb_set_free_blocks`: the superblock still holds the pre-allocation
+    /// count, so adding to it would count the blocks twice.
+    fn free_blocks_opts(&self, blocks: &[u64], update_sb: bool) -> Result<()> {
         if blocks.is_empty() {
             return Ok(());
         }
@@ -642,8 +656,10 @@ impl Ext {
             self.gd_set_free_blocks(&mut gd, free_here);
             self.save_block_bitmap(g, &mut gd, &bmp)?;
         }
-        self.sb_set_free_blocks(&mut sb, free_total);
-        self.save_sb(&mut sb)?;
+        if update_sb {
+            self.sb_set_free_blocks(&mut sb, free_total);
+            self.save_sb(&mut sb)?;
+        }
         Ok(())
     }
 

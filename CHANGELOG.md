@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.2
+
+写失败的路径不再损坏镜像，cargo 版 CLI 与 wheel 版 CLI 终于一致。
+
+- **FAT 超限写会报废整个卷**（必修）：8 MiB 的 FAT16 写 20 MiB 时，`alloc_chain` 在簇用尽后直接返回错误，已经分配的簇没有释放，全卷被标成占用；同时 `max_cluster()` 只按头部字段推算，可能给出越过卷尾的簇号，之后任何写入都报 `raw: write past end of image`，重开镜像也无济于事。现在分配失败回收已分配的链，`max_cluster()` 取头部推算与设备实际大小的较小值，`create_file` 在写数据或插入目录项失败时也回收。
+- **ext4 写满后 superblock 空闲块翻倍**：`alloc_blocks` 只在全部成功后才 `sb_set_free_blocks`，失败回滚调用的 `free_blocks` 又从没扣减过的 sb 上加了一遍，于是块组描述符是 1003、superblock 是 2006。回滚路径改为只回位图与 GDT（`free_blocks_opts(blocks, false)`），清零失败也一并回滚。
+- **`image:/path` 只在 `:/` 处切分**：此前按第一个冒号切，`weird:name.img`、`d:1/x.img`、`disk-2026-12-15T14:00:00.qcow2` 全被截断成打不开的路径。单字母盘符（`C:/x.img`）仍不切分。
+- **cargo 版 CLI 与 wheel 版对齐**：`image path` 与 `image:/path` 两种写法都支持（此前 `ls img /etc` 实际列的是 `/`，`rm img /hello.txt` 报 `refusing to remove /`）；新增 `--version`、`--json`（`ls`/`stat`/`xattr`/`fsinfo`/`info`/`partitions`）、`--mode`（此前解析后丢弃，`mkdir` 恒为 0755）、`--no-follow`、`--xattr`、`--preserve-xattr`、`--no-xattr-note`。
+- CLI 修复：`xattr` 对不存在的路径返回非零而不是“文件系统没有扩展属性”；`stat --json` 的 xattr 值可读文本就用文本、二进制才用 hex；`getxattr` 在终端补换行、管道里保持字节精确；`fsinfo --json` 的数值字段是 int 而不是 `"4096"`。
+- `capabilities()`：NTFS 的 `("xattr", false)` / `("link", false)` 重复项删除，EROFS 与 SquashFS 补上这两项（此前缺失，`supports()` 与字典遍历结果不一致）。
+- 新增 `Filesystem.symlink(path, target, mode=None, mtime=None)`：`capabilities()["symlink"]` 早就对 ext 报 true，但一直没有对应方法，`hasattr(fs, "symlink")` 为 False。
+- 锁冲突报错不再只甩锅 QEMU：`another process holds a write lock (pid ...)`，并说明第二个 `qemu-fs` 也会占锁。
+- 修复 `extract` 预检报错模板里硬编码的续行空格（`allow_symlinks=True                  as appropriate.`）。
+- 测试：缺 fixture（`disk.qcow2` 等需要 `qemu-img` 生成的文件）从 Traceback 崩溃改为 `SKIP`；新增 `t_write_rollback`（FAT/ext4 超限写后的可写性与 `fsck`/`e2fsck` 干净）与 `t_target_forms`（`:/` 切分、含冒号文件名、`xattr` 缺路径非零退出）；`t_cli_bin` 直接驱动 `target/release/qemu-fs`（未编译则 SKIP），cargo 版 CLI 不再只靠 `python -m qemu_fs.cli` 的用例背书。
+- 文档：README 测试数、`Entry.nlink` 的自相矛盾表述、`ext4_sparse.img` 的实际大小（4 MiB，不是 16/64 MiB）。
+- 全量 **751 passed / 0 failed**（PATH 含 `fsck.fat` 时 **764/0**）。
+
 ## 1.4.1
 
 命令行与 API 对齐：Python API 早就有的硬链接、xattr、目录树导入，CLI 现在都有对应命令。
@@ -29,7 +46,7 @@
 - 修复 ext4 稀疏文件逻辑大小被卷大小截断：`i_size` 大于卷时 `stat().size` 正确但 `read_range` 会静默短读；现在按逻辑大小返回，超出卷的块填零。`read_file()` 对超过 1 GiB 的文件明确报错并提示用 `read_range`。
 - 修复 ext4 fast symlink 判定用 `< 60`：恰好 60 字节的 fast symlink 被当成慢符号链接，`readlink` 返回 60 个 NUL；改为 `<= 60`。
 - SquashFS 目录 listing 上限从 1 MiB 提高到 64 MiB（6000 项、约 1.2 MiB 的 rootfs 目录可读）；lzma/lzo 在 `open()` 时直接报“不支持”，不再等到首次读 metadata。
-- 新增 `ext4_sparse.img`（16 MiB 卷，`i_size=1e9`，`e2fsck` 干净，附 60 字节 fast symlink）与 `sq_bigdir.img`（6000 项目录）；新增 `t_ext4_sparse`、`t_squashfs_bigdir`，并在 `t_stream_read` 补上下文异常传播与越界 `read` 两条回归。
+- 新增 `ext4_sparse.img`（4 MiB 卷，`i_size=1e9`，`e2fsck` 干净，附 60 字节 fast symlink）与 `sq_bigdir.img`（6000 项目录）；新增 `t_ext4_sparse`、`t_squashfs_bigdir`，并在 `t_stream_read` 补上下文异常传播与越界 `read` 两条回归。
 - 新增依赖 `xz2`（static 静态链接 liblzma）、`zstd`、`lz4_flex`。
 - 定位澄清（不改包名）：PyPI Summary、`Cargo.toml` 描述、CLI `--help` 与 README 首屏统一改成“磁盘镜像文件系统工具”，明确“不是 virtiofs/9p、不是 libguestfs 绑定、不是 qemu-nbd、不是 QEMU 官方子项目”；README 补 `keywords`、`project.urls` 与一组对比表。
 - 全量 **702 passed / 0 failed**，PATH 含 `fsck.fat` 时 **714/0**。

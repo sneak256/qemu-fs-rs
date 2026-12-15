@@ -66,15 +66,17 @@ def _norm(path):
 def _split_target(text):
     """Split `image:/path` into ("image", "/path").
 
-    A single-letter left side followed by a separator is a Windows drive
-    letter, not a path separator.  Anything without a colon is all image.
+    Only the exact sequence `:/` separates.  A bare colon is legal in file
+    names (`disk-2026-12-15T14:00:00.qcow2`, `weird:name.img`) and must not be
+    treated as a separator, and a single-letter left side is a Windows drive
+    letter rather than a path.
     """
-    i = text.find(":")
+    i = text.find(":/")
     if i > 0:
-        left, right = text[:i], text[i + 1:]
-        drive = len(left) == 1 and left.isalpha() and right[:1] in ("/", "\\")
+        left = text[:i]
+        drive = len(left) == 1 and left.isalpha()
         if not drive:
-            return left, right
+            return left, text[i + 1:]
     return text, None
 
 
@@ -202,7 +204,7 @@ def _cmd_walk(args):
 
 def _cmd_fsinfo(args):
     fs = _fs(args)
-    info = fs.info()
+    info = {k: _as_number(v) for k, v in fs.info().items()}
     caps = fs.capabilities()
     if args.json:
         info["capabilities"] = caps
@@ -214,6 +216,14 @@ def _cmd_fsinfo(args):
         print("capabilities:")
         for k, v in caps.items():
             print(f"  {k}: {v}")
+
+
+def _as_number(value):
+    """Turn the decimal strings fs.info() returns into numbers for --json."""
+    text = str(value).strip()
+    if text.isdigit():
+        return int(text)
+    return value
 
 
 def _fmt_value(raw):
@@ -243,6 +253,18 @@ def _xattrs(fs, path):
     return out, True
 
 
+def _json_xattr(raw):
+    """Text when the value is printable, hex otherwise."""
+    body = raw.rstrip(b"\x00")
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return "0x" + raw.hex()
+    if all(0x20 <= ord(c) < 0x7F for c in text):
+        return text
+    return "0x" + raw.hex()
+
+
 def _cmd_stat(args):
     _, paths = _target(args, args.rest, minimum=1, maximum=1)
     fs = _fs(args)
@@ -250,7 +272,7 @@ def _cmd_stat(args):
     d = _entry(fs.stat(p, follow=not args.no_follow))
     xa, supported = _xattrs(fs, p)
     if args.json:
-        d["xattrs"] = {n: "0x" + v.hex() for n, v in xa.items()}
+        d["xattrs"] = {n: _json_xattr(v) for n, v in xa.items()}
         d["xattr_supported"] = supported
         _print_json(d)
         return
@@ -388,9 +410,12 @@ def _cmd_xattr(args):
     _, paths = _target(args, args.rest, minimum=1, maximum=1)
     fs = _fs(args)
     p = _norm(paths[0])
+    # stat first: a missing path is an error, not "this filesystem has no
+    # extended attributes"
+    fs.stat(p, follow=True)
     xa, supported = _xattrs(fs, p)
     if args.json:
-        _print_json({n: "0x" + v.hex() for n, v in xa.items()})
+        _print_json({n: _json_xattr(v) for n, v in xa.items()})
         return
     if not supported:
         print(f"{p}: filesystem has no extended attributes")
@@ -406,6 +431,11 @@ def _cmd_getxattr(args):
     _, paths = _target(args, args.rest, minimum=2, maximum=2)
     fs = _fs(args)
     sys.stdout.buffer.write(fs.getxattr(_norm(paths[0]), paths[1]))
+    # Keep piped output byte exact, but do not glue the value to the next
+    # prompt when a terminal is reading.
+    if sys.stdout.isatty():
+        sys.stdout.buffer.write(b"\n")
+    sys.stdout.flush()
 
 
 def _cmd_setxattr(args):
@@ -456,6 +486,12 @@ def _cmd_mkfs(args):
 
 
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    # --json is a global switch, but people type it after the subcommand.
+    argv = list(argv)
+    if "--json" in argv:
+        argv = ["--json"] + [a for a in argv if a != "--json"]
     p = argparse.ArgumentParser(prog="qemu-fs", description=SUMMARY)
     p.add_argument("--version", action="version", version=f"%(prog)s {_version()}")
     p.add_argument("--json", action="store_true", help="machine readable output")

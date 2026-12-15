@@ -3599,7 +3599,9 @@ def t_api_contract():
                 q.open(lock_img, writable=True)
                 check("fcntl lock detected", False, "open went through")
             except RuntimeError as e:
-                check("fcntl lock detected", "QEMU/qemu-img is using it" in str(e), str(e)[:100])
+                msg = str(e)
+                check("fcntl lock detected",
+                      "holds a write lock" in msg and "QEMU/qemu-img" in msg, msg[:100])
         finally:
             holder.terminate()
             holder.wait(timeout=10)
@@ -3761,103 +3763,256 @@ def t_cli():
     _sh.rmtree(tmp, ignore_errors=True)
 
 
+def t_write_rollback():
+    """A write that does not fit must not take the volume with it.
+
+    FAT used to leak the partial cluster chain and hand out a cluster past the
+    end of the image; ext4 used to add the blocks back to a superblock counter
+    it had never decremented.  Both are silent corruption with no crash.
+    """
+    print("write rollback")
+    import shutil as _sh
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="qfsroll")
+    try:
+        # FAT16: 8 MiB volume, 20 MiB file
+        fat = os.path.join(tmp, "f16.img")
+        q.mkfs(fat, "fat16", size=8 << 20, force=True)
+        fs = q.open(fat, writable=True).filesystem()
+        try:
+            fs.write_file("/big", b"x" * (20 << 20))
+            check("fat oversize write fails", False, "no error raised")
+        except Exception as e:
+            check("fat oversize write fails", "space" in str(e).lower() or "past end" in str(e),
+                  str(e))
+        check("fat no stray /big", not fs.exists("/big"))
+        reopened = q.open(fat, writable=True).filesystem()
+        try:
+            reopened.write_file("/small", b"hello")
+            check("fat volume still writable after ENOSPC", True)
+        except Exception as e:
+            check("fat volume still writable after ENOSPC", False, str(e))
+        check("fat small file readable", q.open(fat).filesystem().read_file("/small") == b"hello")
+        if _which("fsck.fat"):
+            rc, out = _run(["fsck.fat", "-n", fat], rc=True)
+            check("fat fsck clean after ENOSPC", rc == 0, out.strip()[:120])
+
+        # ext4: 4 MiB volume, 8 MiB file
+        ext = os.path.join(tmp, "e4.img")
+        q.mkfs(ext, "ext4", size=4 << 20, force=True)
+        fs = q.open(ext, writable=True).filesystem()
+        try:
+            fs.write_file("/big", b"y" * (8 << 20))
+            check("ext4 oversize write fails", False, "no error raised")
+        except Exception as e:
+            check("ext4 oversize write fails", "not enough free blocks" in str(e), str(e))
+        fs2 = q.open(ext, writable=True).filesystem()
+        try:
+            fs2.write_file("/small", b"hello")
+            check("ext4 volume still writable after ENOSPC", True)
+        except Exception as e:
+            check("ext4 volume still writable after ENOSPC", False, str(e))
+        if _which("e2fsck"):
+            rc, out = _run(["e2fsck", "-fn", ext], rc=True)
+            check("ext4 free count not doubled after ENOSPC", rc == 0, out.strip()[-160:])
+    finally:
+        _sh.rmtree(tmp, ignore_errors=True)
+
+
+def t_target_forms():
+    """`image:/path` must split only on `:/`; a bare colon belongs to the
+    file name.  `image path` and `image:/path` must agree."""
+    print("cli target forms")
+    import shutil as _sh
+    import tempfile
+    from qemu_fs.cli import _split_target
+
+    check("split on :/", _split_target("a.img:/etc") == ("a.img", "/etc"))
+    check("bare colon kept", _split_target("weird:name.img") == ("weird:name.img", None))
+    check("iso timestamp kept",
+          _split_target("disk-2026-12-15T14:00:00.qcow2")
+          == ("disk-2026-12-15T14:00:00.qcow2", None))
+    check("d:1/ kept", _split_target("d:1/x.img") == ("d:1/x.img", None))
+    check("drive letter kept", _split_target("C:/x.img") == ("C:/x.img", None))
+
+    tmp = tempfile.mkdtemp(prefix="qfscolon")
+    try:
+        odd = os.path.join(tmp, "weird:name.img")
+        _sh.copyfile(os.path.join(IMG, "ext4.img"), odd)
+
+        def cli(*a):
+            return _run([sys.executable, "-m", "qemu_fs.cli", *a], rc=True)
+
+        c, out = cli("info", odd)
+        check("cli info opens colon file name", c == 0 and "format: raw" in out, out.strip()[:80])
+        c, out = cli("ls", odd + ":/")
+        check("cli ls from colon file name", c == 0 and "/hello.txt" in out, out.strip()[:80])
+        c, out = cli("xattr", odd + ":/nope")
+        check("cli xattr missing path is an error", c != 0 and "nope" in out, out.strip()[:70])
+    finally:
+        _sh.rmtree(tmp, ignore_errors=True)
+
+
+def t_cli_bin():
+    """The cargo binary must behave like the wheel CLI: same path forms, same
+    --version, same --json and --mode handling.  Skipped when src/bin was never
+    built (pip users only get the wheel)."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    binp = os.path.join(root, "target", "release", "qemu-fs")
+    if not os.path.exists(binp):
+        print("  SKIP cli_bin (target/release/qemu-fs not built)")
+        return
+    print("cli (cargo binary)")
+    import json as _json
+    import shutil as _sh
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="qfsbin")
+    img = os.path.join(tmp, "t.img")
+    _sh.copyfile(os.path.join(IMG, "ext4.img"), img)
+    try:
+        def cli(*a):
+            return _run([binp, *a], rc=True)
+
+        c, out = cli("--version")
+        check("bin --version", c == 0 and q.version() in out, out.strip())
+        c1, a = cli("ls", img, "/")
+        c2, b = cli("ls", img + ":/")
+        check("bin two path forms agree", c1 == 0 and a == b and "/hello.txt" in a, a[:60])
+        c, out = cli("stat", img, "/hello.txt")
+        check("bin stat two args", c == 0 and "nlink: 1" in out, out.strip()[:70])
+        c, out = cli("link", img + ":/hello.txt", "/h2")
+        check("bin link", c == 0, out.strip())
+        c, out = cli("stat", "--json", img + ":/h2")
+        try:
+            d = _json.loads(out)
+            ok = d["nlink"] == 2 and isinstance(d["mode"], int) and isinstance(d["size"], int)
+        except Exception:
+            ok = False
+        check("bin stat --json typed", ok, out.strip()[:90])
+        c, out = cli("mkdir", "--mode", "700", img + ":/d700")
+        check("bin mkdir --mode", c == 0, out.strip())
+        c, out = cli("stat", img + ":/d700")
+        check("bin mkdir mode applied", "mode:  0700" in out, out.strip()[:80])
+        c, out = cli("put", img + ":/p1", "/dev/null")
+        check("bin put dest-first form", c == 0, out.strip())
+        c, out = cli("rm", img, "/p1")
+        check("bin rm two args", c == 0, out.strip())
+        c, out = cli("xattr", img + ":/nope")
+        check("bin xattr missing path errors", c != 0, out.strip()[:60])
+    finally:
+        _sh.rmtree(tmp, ignore_errors=True)
+
+
 def main():
-    t_qcow2(os.path.join(IMG, "disk.qcow2"), 3)
-    t_qcow2(os.path.join(IMG, "disk_v2.qcow2"), 2)
-    t_qcow()
-    t_vdi()
-    t_vpc(os.path.join(IMG, "disk.vpc"), "vpc dynamic", False)
-    t_vpc(os.path.join(IMG, "disk_fixed.vpc"), "vpc fixed", True)
-    t_qed()
-    t_bochs()
-    t_cloop()
-    t_vmdk()
-    t_parallels()
-    t_dmg()
-    t_vhdx()
-    t_extl2()
-    t_vmdk_stream()
-    t_dmg_zlib()
-    t_backing()
-    t_qcow2_backing_escape()
-    t_fat32()
-    t_ext4()
-    t_partitions(os.path.join(IMG, "mbr_ext4.img"), "mbr", "mbr")
-    t_partitions(os.path.join(IMG, "gpt_ext4.img"), "gpt", "gpt")
-    t_probe()
-    t_ntfs()
-    t_erofs()
-    t_erofs_chunk()
-    t_writable_guard()
-    t_qcow2_write()
-    t_qcow2_snapshot_l2()
-    t_qcow2_snapshot_multi()
-    t_qcow2_sparse_l1()
-    t_qcow2_cross_refblock()
-    t_qcow2_multi_l1()
-    t_erofs_compressed()
-    t_erofs_compressed_full()
-    t_erofs_lz4_no0pad()
-    t_erofs_lz4_no0pad_over()
-    t_erofs_lz4_0pad_over()
-    t_erofs_compact_14bit()
-    t_erofs_extended()
-    t_erofs_hardening()
-    t_erofs_chunk_paths()
-    t_erofs_nid64()
-    t_erofs_alloc_limit()
-    t_write_fat()
-    t_write_ext4()
-    t_write_ntfs()
-    t_ext4_inline()
-    t_write_ext4_dirs()
-    t_write_ext4_htree()
-    t_ext4_journal_replay()
-    t_ext4_journal_valid_csum()
-    t_ext4_journal_csum_gate()
-    t_extract_traversal()
-    t_extract_host_symlink()
-    t_extract_no_overwrite()
-    t_extract_image_symlink()
-    t_extract_replace_host_symlink()
-    t_extract_write_error_cleanup()
-    t_extract_space_preflight()
-    t_backup_lazy_sparse()
-    t_mkfs_ext4()
-    t_mkfs_ext4_groups()
-    t_mkfs_fat()
-    t_mkfs_force()
-    t_mkfs_cross_format()
-    t_mkfs_geometry()
-    t_write_ext4_fragmented()
-    t_ntfs_compressed_read()
-    t_ntfs_lznt1()
-    t_ntfs_ads()
-    t_ext4_uninit_groups()
-    t_ext4_hardlink_delete()
-    t_ext4_xattr()
-    t_ext4_xattr_api()
-    t_ext4_link_api()
-    t_ext4_xattr_lifecycle()
-    t_ext4_xattr_backup_sb()
-    t_stream_read()
-    t_open_memory()
-    t_squashfs()
-    t_ext4_sparse()
-    t_squashfs_bigdir()
-    t_qcow2_zero_cluster()
-    t_fat12_subdir()
-    t_fat_overwrite()
-    t_ext4_uninit_flags()
-    t_ext4_write_gates()
-    t_fat_lfn_overwrite()
-    t_fat_lfn_long()
-    t_symlink_dotdot()
-    t_ext4_name_limit()
-    t_default_read_only()
-    t_cli()
-    t_errors()
-    t_api_contract()
+    def run(fn, *a, **kw):
+        """A fixture that needs qemu-img/mkfs/find is not a code failure:
+        report it as a skip instead of a traceback."""
+        try:
+            fn(*a, **kw)
+        except FileNotFoundError as e:
+            print(f"  SKIP {fn.__name__} (missing fixture: {e.filename or e})")
+
+    run(t_qcow2, os.path.join(IMG, "disk.qcow2"), 3)
+    run(t_qcow2, os.path.join(IMG, "disk_v2.qcow2"), 2)
+    run(t_qcow)
+    run(t_vdi)
+    run(t_vpc, os.path.join(IMG, "disk.vpc"), "vpc dynamic", False)
+    run(t_vpc, os.path.join(IMG, "disk_fixed.vpc"), "vpc fixed", True)
+    run(t_qed)
+    run(t_bochs)
+    run(t_cloop)
+    run(t_vmdk)
+    run(t_parallels)
+    run(t_dmg)
+    run(t_vhdx)
+    run(t_extl2)
+    run(t_vmdk_stream)
+    run(t_dmg_zlib)
+    run(t_backing)
+    run(t_qcow2_backing_escape)
+    run(t_fat32)
+    run(t_ext4)
+    run(t_partitions, os.path.join(IMG, "mbr_ext4.img"), "mbr", "mbr")
+    run(t_partitions, os.path.join(IMG, "gpt_ext4.img"), "gpt", "gpt")
+    run(t_probe)
+    run(t_ntfs)
+    run(t_erofs)
+    run(t_erofs_chunk)
+    run(t_writable_guard)
+    run(t_qcow2_write)
+    run(t_qcow2_snapshot_l2)
+    run(t_qcow2_snapshot_multi)
+    run(t_qcow2_sparse_l1)
+    run(t_qcow2_cross_refblock)
+    run(t_qcow2_multi_l1)
+    run(t_erofs_compressed)
+    run(t_erofs_compressed_full)
+    run(t_erofs_lz4_no0pad)
+    run(t_erofs_lz4_no0pad_over)
+    run(t_erofs_lz4_0pad_over)
+    run(t_erofs_compact_14bit)
+    run(t_erofs_extended)
+    run(t_erofs_hardening)
+    run(t_erofs_chunk_paths)
+    run(t_erofs_nid64)
+    run(t_erofs_alloc_limit)
+    run(t_write_fat)
+    run(t_write_ext4)
+    run(t_write_ntfs)
+    run(t_ext4_inline)
+    run(t_write_ext4_dirs)
+    run(t_write_ext4_htree)
+    run(t_ext4_journal_replay)
+    run(t_ext4_journal_valid_csum)
+    run(t_ext4_journal_csum_gate)
+    run(t_extract_traversal)
+    run(t_extract_host_symlink)
+    run(t_extract_no_overwrite)
+    run(t_extract_image_symlink)
+    run(t_extract_replace_host_symlink)
+    run(t_extract_write_error_cleanup)
+    run(t_extract_space_preflight)
+    run(t_backup_lazy_sparse)
+    run(t_mkfs_ext4)
+    run(t_mkfs_ext4_groups)
+    run(t_mkfs_fat)
+    run(t_mkfs_force)
+    run(t_mkfs_cross_format)
+    run(t_mkfs_geometry)
+    run(t_write_ext4_fragmented)
+    run(t_ntfs_compressed_read)
+    run(t_ntfs_lznt1)
+    run(t_ntfs_ads)
+    run(t_ext4_uninit_groups)
+    run(t_ext4_hardlink_delete)
+    run(t_ext4_xattr)
+    run(t_ext4_xattr_api)
+    run(t_ext4_link_api)
+    run(t_ext4_xattr_lifecycle)
+    run(t_ext4_xattr_backup_sb)
+    run(t_stream_read)
+    run(t_open_memory)
+    run(t_squashfs)
+    run(t_ext4_sparse)
+    run(t_squashfs_bigdir)
+    run(t_qcow2_zero_cluster)
+    run(t_fat12_subdir)
+    run(t_fat_overwrite)
+    run(t_ext4_uninit_flags)
+    run(t_ext4_write_gates)
+    run(t_fat_lfn_overwrite)
+    run(t_fat_lfn_long)
+    run(t_symlink_dotdot)
+    run(t_ext4_name_limit)
+    run(t_default_read_only)
+    run(t_cli)
+    run(t_cli_bin)
+    run(t_target_forms)
+    run(t_write_rollback)
+    run(t_errors)
+    run(t_api_contract)
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     if FAILED:
         print("failures:")
