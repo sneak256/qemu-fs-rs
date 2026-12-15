@@ -13,6 +13,7 @@
 !/tests/images/qcow2_sparse_l1.img
 !/tests/images/qcow2_full_512.img
 !/tests/images/qcow2_multi_l1.img
+!/tests/images/sq_*.img
 /tests/images/*.qcow2
 /tests/images/*.vmdk
 /tests/images/*.vdi
