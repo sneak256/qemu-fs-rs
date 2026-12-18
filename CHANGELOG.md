@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1
+
+Small follow-up to the 1.5.0 split; nothing changes for existing commands.
+
+- `qemu-fs-cli` now installs **two** console scripts: `qemu-fs` and the `qemu-fs-cli` alias, so `qemu-fs-cli --version` works too. The module is still `qemu_fs_cli` — `python -m qemu-fs-cli` is not a valid module name, and `python -m qemu_fs` now says so explicitly.
+- Build warnings cleaned up: `package.homepage` no longer duplicates `package.repository` (Cargo `redundant_homepage`), and an unused `bs` in `ext_write.rs` and an unused `SUMMARY` in the cargo CLI are gone. `pip install qemu-fs` on Termux no longer prints them.
+- README: Termux/Android section (`pkg install rust binutils`, ~70 s source build, no prebuilt Android wheel).
+
 ## 1.5.0
 
 Packaging change: the CLI is now its own distribution that depends on the library.

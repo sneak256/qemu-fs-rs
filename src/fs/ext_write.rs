@@ -1923,7 +1923,6 @@ impl Ext {
     /// recovery tool may later pick up would still advertise the old feature
     /// set. Rewrite every location that already holds a copy of this sb.
     fn sync_backup_superblocks(&self, sb: &[u8]) -> Result<()> {
-        let bs = self.block_size as u64;
         let bpg = self.blocks_per_group as u64;
         let first = self.first_data_block as u64;
         let mut blocks = self.blocks_count;

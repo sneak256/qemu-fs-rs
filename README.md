@@ -54,6 +54,18 @@ python3 -m maturin develop --release
 
 The wheel is currently built for `manylinux_2_34 x86_64` only; Debian 11 / RHEL 8, macOS, Windows and arm64 need a build from source. Installing `qemu-fs` gives you the Python library only — no console script. The command-line tool lives in its own package, `qemu-fs-cli` (`pip install qemu-fs-cli`), which depends on `qemu-fs` and installs the `qemu-fs` command (also `python3 -m qemu_fs_cli`). The Rust binary under `src/bin` mirrors the same commands for cargo builds.
 
+## Termux / Android
+
+There is no prebuilt Android wheel, so `pip install qemu-fs` builds the extension from source on the device — about 70 seconds on a modern phone:
+
+```bash
+pkg install rust binutils
+pip install qemu-fs-cli      # pulls in qemu-fs and compiles it
+qemu-fs --help
+```
+
+The CLI module is `qemu_fs_cli` (underscores); `python -m qemu-fs-cli` is not a valid module name.
+
 ## Quick start
 
 ```python

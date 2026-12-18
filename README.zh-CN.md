@@ -54,6 +54,18 @@ python3 -m maturin develop --release
 
 wheel 目前只构建 `manylinux_2_34 x86_64`；Debian 11 / RHEL 8、macOS、Windows、arm64 需要自行从源码构建。`pip install qemu-fs` 只装 Python 库，不带命令行脚本；命令行工具在独立分发包 `qemu-fs-cli` 里（`pip install qemu-fs-cli`，依赖 `qemu-fs`），提供 `qemu-fs` 命令与 `python3 -m qemu_fs_cli`。`src/bin` 下的 Rust 二进制提供同一套命令。
 
+## Termux / Android
+
+没有预编译的 Android wheel，`pip install qemu-fs` 会在手机上从源码编译，现代手机大约 70 秒：
+
+```bash
+pkg install rust binutils
+pip install qemu-fs-cli      # 会拉取 qemu-fs 并编译
+qemu-fs --help
+```
+
+命令行模块名是 `qemu_fs_cli`（下划线），`python -m qemu-fs-cli` 不是合法的模块名。
+
 ## 快速开始
 
 ```python

@@ -18,8 +18,6 @@ use qemu_fs::partition;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const SUMMARY: &str = "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - no root, no mount, no FUSE.";
-
 fn usage() -> ExitCode {
     eprintln!(
         "qemu-fs - read, write and format the filesystems inside disk images\n\

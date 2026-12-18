@@ -3925,13 +3925,15 @@ def t_split_packages():
     dist_ep = [ep.name for ep in im.distribution("qemu-fs").entry_points
                if ep.group == "console_scripts"]
     check("qemu-fs distribution has no console script", "qemu-fs" not in dist_ep, str(dist_ep))
-    cli_ep = [ep for ep in im.distribution("qemu-fs-cli").entry_points
-              if ep.group == "console_scripts" and ep.name == "qemu-fs"]
-    check("qemu-fs-cli provides qemu-fs script", len(cli_ep) == 1)
+    scripts = {ep.name for ep in im.distribution("qemu-fs-cli").entry_points
+               if ep.group == "console_scripts"}
+    check("qemu-fs-cli provides qemu-fs script", "qemu-fs" in scripts, str(scripts))
+    check("qemu-fs-cli provides qemu-fs-cli alias", "qemu-fs-cli" in scripts, str(scripts))
     req = [r for r in (im.requires("qemu-fs-cli") or []) if r.lower().startswith("qemu-fs")]
     check("qemu-fs-cli depends on qemu-fs", bool(req), str(req))
     c, out = _run([sys.executable, "-m", "qemu_fs"], rc=True)
-    check("python -m qemu_fs points to qemu-fs-cli", c != 0 and "qemu-fs-cli" in out, out.strip()[:90])
+    check("python -m qemu_fs points to qemu-fs-cli",
+          c != 0 and "qemu-fs-cli" in out and "qemu_fs_cli" in out, out.strip()[:120])
 
 
 def main():
