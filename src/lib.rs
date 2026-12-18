@@ -22,6 +22,12 @@ pub use partition::Partition;
 
 /// Version of the ported format set, aligned with the QEMU tree used as the
 /// reference implementation (see `docs/qemu-mapping.md`).
+/// Package version shown by `qemu_fs.version()`, `qemu_fs.__version__` and `qemu-fs --version`.
+/// Cargo requires strict semver (MAJOR.MINOR.PATCH), while the Python package
+/// uses a PEP 440 four-part patch release (1.4.2.1), so this is kept separate
+/// from CARGO_PKG_VERSION.
+pub const VERSION: &str = "1.4.2.1";
+
 pub const QEMU_REFERENCE: &str = "qemu master (block/*.c)";
 
 pub fn supported_formats() -> &'static [&'static str] {

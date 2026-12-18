@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.2.1
+
+Documentation only; no code changes from 1.4.2.
+
+- `README.md` is now English — the PyPI project page and the GitHub landing page show the English text. The Chinese original is kept as `README.zh-CN.md`; both files link to each other.
+- The install example no longer references a stale `1.1.0` wheel filename (`qemu_fs-*.whl`).
+- `qemu-fs --version`, `qemu_fs.version()` and `__version__` report `1.4.2.1`. The Cargo crate stays at `1.4.2` because Cargo requires three-part semver; the version string now lives in one `VERSION` constant shared by the library, Python bindings and both CLIs.
+
 ## 1.4.2
 
 写失败的路径不再损坏镜像，cargo 版 CLI 与 wheel 版 CLI 终于一致。
