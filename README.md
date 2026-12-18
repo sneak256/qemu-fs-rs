@@ -1,55 +1,57 @@
 # qemu-fs
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 **A disk image filesystem tool** — read, write and format ext4/FAT/NTFS/EROFS/SquashFS *inside* qcow2, raw, vmdk and vhdx images, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
 
-**磁盘镜像文件系统工具**：直接读写和格式化镜像**内部**的文件系统——ext4、FAT、NTFS、EROFS、SquashFS——支持 qcow2 / raw / vmdk / vhdx 等容器。**不需要 root，不需要 mount，不需要 FUSE，也不需要 qemu-img。**
-
+```python
 >>> from qemu_fs import open as qopen
 >>> fs = qopen("sdcard.img").filesystem()
 >>> fs.read_file("/build.prop")[:40]
 b'ro.product.model=Pixel'
+```
 
-名字里的 `qemu-` 指的是**能解析 QEMU 生态的镜像格式**，不是 QEMU 的虚拟文件系统。容易混淆的几个东西我都不是：
+The `qemu-` in the name means **it knows the image formats of the QEMU ecosystem** — it is not a virtual filesystem for QEMU. Things it is often mistaken for:
 
-| 可能会被当成 | 实际是 |
+| Might be mistaken for | What it actually is |
 |---|---|
-| virtiofs / 9p 共享目录 | 不挂载、不走内核，纯用户态解析镜像字节 |
-| libguestfs 的绑定 | 不启动 appliance VM，不依赖 libguestfs |
-| qemu-nbd + mount | 不建 NBD 设备、不 echo 到 /dev |
-| QEMU 官方子项目 | 第三方 Rust + PyO3 实现（仓库 `sneak256/qemu-fs-rs`），与 QEMU 项目无隶属关系 |
+| virtiofs / 9p shared directory | No mounting, no kernel involvement: pure user-space parsing of image bytes |
+| libguestfs bindings | Does not boot an appliance VM, does not depend on libguestfs |
+| qemu-nbd + mount | Does not create NBD devices or echo to /dev |
+| An official QEMU subproject | A third-party Rust + PyO3 implementation (`sneak256/qemu-fs-rs`), not affiliated with the QEMU project |
 
-把 QEMU 磁盘镜像（block 层）的格式解析移植成 **纯 Rust 库**，并提供 **Python 扩展**（PyO3）和命令行工具。不依赖 QEMU、qemu-img 或任何 C 库，可以直接在 Python 里打开 qcow2 / vmdk / vdi / vpc / vhdx 等镜像，浏览分区和文件系统，并在 raw / qcow2 上原地写入、从零格式化。
+The block-layer format parsing of QEMU disk images is ported into a **pure Rust library**, with a **Python extension** (PyO3) and a command-line tool. There is no dependency on QEMU, qemu-img or any C library: open qcow2 / vmdk / vdi / vpc / vhdx images straight from Python, browse partitions and filesystems, write in place on raw / qcow2, and format volumes from scratch.
 
-参考实现为 `qemu-src/`（`git clone --depth 1` 的 QEMU master），逐格式对照 `block/*.c` 移植，见 [docs/qemu-mapping.md](docs/qemu-mapping.md)。版本历史见 [CHANGELOG.md](CHANGELOG.md)。
+The reference implementation is `qemu-src/` (a `git clone --depth 1` of QEMU master); every format was ported against `block/*.c` — see [docs/qemu-mapping.md](docs/qemu-mapping.md). Version history lives in [CHANGELOG.md](CHANGELOG.md).
 
-## 特性
+## Features
 
-- **12 种镜像格式**：raw、qcow2(v2/v3，压缩簇、扩展 L2、backing 链、快照元数据、簇分配 + 引用计数 + COW 写)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
-- **分区表**：MBR（含扩展分区链）、GPT（类型名、分区名、GUID）
-- **文件系统读**：FAT12/16/32、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、SquashFS 4.0（gzip/xz/lz4/zstd、fragment、稀疏块、符号链接，只读）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）
-- **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除（NTFS 删除除外）；`import_tree` / `extract` 整目录搬运，ext4 透传权限、mtime 与符号链接，不需要 root、不需要 FUSE
-- **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 在首次写入时生成稀疏、原子的 `.bak`；只读镜像回放日志自动在临时副本上做
-- **Python 原生 API + 随 wheel 安装的 CLI**；**可从零格式化 ext4 / FAT12 / FAT16 / FAT32**
-- 纯 Rust 核心，无运行时依赖
+- **12 image formats**: raw, qcow2 (v2/v3 — compressed clusters, extended L2, backing chains, snapshot metadata, cluster allocation + refcounts + COW writes), qcow (v1), vmdk (monolithicSparse / streamOptimized / flat), vdi, vpc (VHD fixed/dynamic), qed, bochs, cloop, dmg (UDIF), parallels, vhdx
+- **Partition tables**: MBR (including extended partition chains), GPT (type names, partition names, GUIDs)
+- **Filesystem read**: FAT12/16/32, ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks)
+- **Filesystem write**: FAT, ext4, NTFS create file, mkdir, overwrite, delete (NTFS delete excluded); `import_tree` / `extract` move whole directory trees, preserving mode, mtime and symlinks on ext4 — no root, no FUSE
+- **Write protection**: writable opens use `flock` to keep out concurrent qemu-fs processes and `fcntl(F_GETLK)` to detect QEMU / qemu-img write locks; `backup=True` creates a sparse, atomic `.bak` on first write; journal replay on a read-only image happens on a temporary copy
+- **Native Python API + a CLI installed with the wheel**; **format ext4 / FAT12 / FAT16 / FAT32 from scratch**
+- Pure Rust core, no runtime dependencies
 
-## 安装
+## Installation
 
 ```bash
-# 从源码构建 wheel（需要 Rust 1.75+）
+# Build a wheel from source (Rust 1.75+)
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
-python3 -m pip install dist/qemu_fs-1.1.0-cp38-abi3-manylinux_2_34_x86_64.whl
+python3 -m pip install dist/qemu_fs-*.whl
 
-# 开发模式（先建 venv，maturin develop 需要虚拟环境）
+# Development mode (create a venv first; maturin develop needs one)
 python3 -m venv .venv && . .venv/bin/activate
 python3 -m pip install maturin
 python3 -m maturin develop --release
 ```
 
-wheel 目前只构建 `manylinux_2_34 x86_64`；Debian 11 / RHEL 8、macOS、Windows、arm64 需要自行从源码构建。安装后 `qemu-fs` 和 `python3 -m qemu_fs` 都可用。
+The wheel is currently built for `manylinux_2_34 x86_64` only; Debian 11 / RHEL 8, macOS, Windows and arm64 need a build from source. After installation both `qemu-fs` and `python3 -m qemu_fs` are available.
 
-## 快速开始
+## Quick start
 
 ```python
 import qemu_fs
@@ -58,12 +60,12 @@ img = qemu_fs.open("disk.qcow2")
 print(img.format, img.size)          # qcow2 42949672960
 print(img.info()["details"])         # cluster_size / backing_file / snapshots ...
 
-mbr = img.read(0, 512)               # 第一个扇区；越界默认报错
+mbr = img.read(0, 512)               # first sector; out-of-bounds raises by default
 
 for p in img.partitions():
     print(p.index, p.kind, p.start, p.length, p.label)
 
-fs = img.filesystem()                # 单文件系统，或唯一一个带文件系统的分区
+fs = img.filesystem()                # the single filesystem, or the only partition that has one
 print(fs.kind_name)                  # ext4 / fat32 / ntfs ...
 for e in fs.ls("/etc"):
     print(e.name, e.size, e.is_dir)
@@ -75,15 +77,15 @@ tree = fs.walk("/", max_depth=2)
 print(qemu_fs.probe("unknown.img"))  # [{'format': 'qcow2', 'confidence': 100}]
 ```
 
-双分区盘不再“自动挑第一个”：
+A two-partition disk no longer "picks the first one":
 
 ```python
 img = qemu_fs.open("dual.img")
 img.filesystem()                     # RuntimeError: multiple filesystems found (partition 1: fat32, partition 2: ext4)
-fs = img.filesystem(partition=2)     # 显式选择，分区号从 1 开始
+fs = img.filesystem(partition=2)     # explicit choice, partition numbers start at 1
 ```
 
-`vmdk` 的分区/文件系统用法相同，每个镜像对象都实现同一套 `BlockDevice` 接口：
+`vmdk` partitions and filesystems work the same way; every image object implements the same `BlockDevice` interface:
 
 ```python
 img = qemu_fs.open("vm.vmdk")
@@ -91,14 +93,14 @@ fs = img.filesystem(1)
 print(fs.stat("/var/log/syslog").mtime)
 ```
 
-## 写入
+## Writing
 
-写入必须显式 `writable=True`；默认只读。建议先 `backup=True`，再改镜像。
+Writes require an explicit `writable=True`; read-only is the default. Using `backup=True` before modifying an image is recommended.
 
 ```python
 import qemu_fs
 
-img = qemu_fs.open("disk.qcow2", writable=True, backup=True)  # 首次写入时生成 disk.qcow2.bak
+img = qemu_fs.open("disk.qcow2", writable=True, backup=True)  # creates disk.qcow2.bak on first write
 fs = img.filesystem()
 print(fs.writable())                  # True
 
@@ -109,38 +111,38 @@ fs.create("/boot.sh", b"#!/bin/sh\nexec /sbin/init\n", mode=0o755)
 fs.write_file("/boot.sh", b"#!/bin/sh\nexec /bin/sh\n", mode=0o700)
 fs.remove("/boot.sh")
 
-fs.import_tree("./rootfs")            # 宿主 → 镜像，保留 mode/mtime 与符号链接，返回条目数
-fs.extract("./out")                   # 镜像 → 宿主，默认不覆盖、不跟随 symlink、还原 mode/mtime
+fs.import_tree("./rootfs")            # host -> image, keeping mode/mtime and symlinks; returns entry count
+fs.extract("./out")                   # image -> host; no overwrite, no symlink following, restores mode/mtime
 fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 ```
 
-不需要 root，也不需要 `/dev/fuse`：写入直接改块设备上的元数据（FAT 表与目录项、ext4 位图/extent/校验和、NTFS 的 MFT 记录与 `$Bitmap`），写完可直接用 `fsck.fat` / `e2fsck` / `ntfsfix` 校验。
+No root and no `/dev/fuse` needed: writes update the metadata on the block device directly (FAT tables and directory entries, ext4 bitmaps/extents/checksums, NTFS MFT records and `$Bitmap`), and the result can be checked with `fsck.fat` / `e2fsck` / `ntfsfix`.
 
-写保护行为：
+Write-protection behaviour:
 
-- `writable=True` 会对镜像文件加 `flock(LOCK_EX|LOCK_NB)`，阻止另一个 qemu-fs 进程并发写。
-- 同时用 `fcntl(F_GETLK)` 在打开时查询 QEMU / qemu-img 已有的 `WRITE` 锁；检测到就直接报错。这只是打开时检测，不阻止 QEMU 在之后启动，不支持与 QEMU 同时写，请先关闭 QEMU。
-- 同一进程内重复打开同一镜像会共享同一个 `flock` 文件描述（dup fd），不会自己锁死自己；第一个句柄释放后锁仍由剩余句柄持有，最后一个可写句柄释放时才解锁。
-- `backup=True` 必须同时 `writable=True`，否则直接报错；不会在 `open` 时复制任何东西。第一次写入前用 `SEEK_DATA/SEEK_HOLE` 复制到唯一的临时文件，临时文件先按 `0600` 创建、复制完成后 `fchmod` 成源文件权限；`std::fs::copy` fallback 也先预创建 `0600` 临时文件，复制期间不会短暂变成默认 `0644`。成功后用 `renameat2(RENAME_NOREPLACE)` 原子安装为 `path.bak`（内核不支持时退回 `hard_link`），不会覆盖并发出现的 `.bak`，失败或中断不会留下可被误认成完整备份的 `.bak`（可能留下 `.bak.tmp.*`，需要手动清理）。`.bak` 已存在时，第一次写入会拒绝并提示先移走。
-- 只读镜像上 `filesystem(replay=True)` 会在系统临时目录复制一份、在副本上回放日志，打开后立即删除副本，原镜像不变；`replay_copy=False` 可退回“必须显式可写”的旧行为。
+- `writable=True` takes `flock(LOCK_EX|LOCK_NB)` on the image file, keeping another qemu-fs process from writing concurrently.
+- It also queries an existing `WRITE` lock from QEMU / qemu-img via `fcntl(F_GETLK)` and errors out if one is found. This is checked only at open time and does not stop QEMU from starting later; writing alongside QEMU is not supported — close QEMU first.
+- Opening the same image again within one process shares the same `flock` file description (dup fd) and does not deadlock itself; when the first handle is dropped the lock stays with the remaining handles and is released only when the last writable handle is dropped.
+- `backup=True` requires `writable=True`, otherwise it errors; nothing is copied at `open`. Before the first write the file is copied to a unique temporary file via `SEEK_DATA/SEEK_HOLE`; the temporary file is created `0600`, then `fchmod`ed to the source permissions once copying finishes — the `std::fs::copy` fallback also pre-creates a `0600` temp file, so it never briefly appears as `0644`. On success it is installed atomically as `path.bak` with `renameat2(RENAME_NOREPLACE)` (falling back to `hard_link` where the kernel lacks it), never overwriting a `.bak` that appeared concurrently; a failure or interruption leaves no `.bak` that could be mistaken for a complete backup (a `.bak.tmp.*` may remain and needs manual cleanup). If `.bak` already exists, the first write is refused and asks you to move it away.
+- `filesystem(replay=True)` on a read-only image copies it to the system temp directory, replays the journal on the copy, and deletes the copy right after opening — the original is untouched; `replay_copy=False` restores the old "must be explicitly writable" behaviour.
 
-## 格式化
+## Formatting
 
-从零创建文件系统，不依赖 `mke2fs` / `mkfs.fat`，直接写镜像块。新文件只支持 raw；已有 raw/qcow2 也可以原地格式化。
+Create a filesystem from scratch without `mke2fs` / `mkfs.fat`, writing image blocks directly. New files are supported for raw only; existing raw/qcow2 can also be formatted in place.
 
 ```python
 import qemu_fs
 
-# 新建 64 MiB raw 并格式化；size 只在新建时使用
+# Create a new 64 MiB raw image and format it; size is only used at creation
 img = qemu_fs.mkfs("disk.raw", "ext4", size=64 << 20, label="ROOT")
 fs = img.filesystem()
 
-# 已有镜像原地格式化；已有文件系统/分区表/非零数据必须显式 force
+# Format an existing image in place; an existing filesystem/partition table/non-zero data needs an explicit force
 img = qemu_fs.open("disk.qcow2", writable=True, backup=True)
 fs = img.format_fs("fat32", label="DATA", force=True)
 ```
 
-`ext4` 使用 4096 字节块、extent、filetype、large_file、ext_attr / extra_isize（256 字节 inode、`i_extra_isize=32`，用于承载 xattr），不创建 journal / lost+found / metadata_csum；因此写路径不需要 journal 回放，现有 `ext4` 写入器可以直接维护它。三种目标格式在写自己的结构前都会先清零镜像最前面 4 KiB，避免上一份文件系统的 superblock 签名残留（ext4/EROFS 在 1024，FAT/NTFS/MBR 在 0）——否则 FAT32 的 32 个保留扇区不碰 1024，`detect` 会继续把新卷认成旧的 ext4/EROFS，写入也会落到旧结构里。`fat` 默认按镜像大小选择 FAT12/16/32，也可以显式传 `fat_bits=12/16/32`。格式化是破坏性操作：已有文件系统、分区表、或 raw 开头有非零数据时，不传 `force=True` 会拒绝。
+`ext4` uses 4096-byte blocks, extents, filetype, large_file and ext_attr / extra_isize (256-byte inodes with `i_extra_isize=32` to carry xattrs); it does not create a journal, lost+found or metadata_csum, so the write path needs no journal replay and the existing `ext4` writer can maintain it directly. All three target formats zero the first 4 KiB of the image before writing their own structures, to avoid leaving the previous filesystem's superblock signature behind (ext4/EROFS live at 1024, FAT/NTFS/MBR at 0) — otherwise FAT32's 32 reserved sectors would not touch 1024, `detect` would keep recognising the new volume as the old ext4/EROFS, and writes would land in the old structures. `fat` picks FAT12/16/32 from the image size by default, or takes `fat_bits=12/16/32` explicitly. Formatting is destructive: with an existing filesystem, partition table, or non-zero data at the start of a raw image, it refuses without `force=True`.
 
 ```bash
 qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
@@ -150,30 +152,30 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 
 ## API
 
-| 对象 | 成员 | 说明 |
+| Object | Member | Description |
 |---|---|---|
-| 模块 | `open(path, format=None, *, writable=False, allow_backing=False, backup=False)` | 返回 `Image`；`format="auto"` 自动探测；qcow2 backing 需 `allow_backing=True`；`backup=True` 要求 `writable=True`，首次写入时生成稀疏、原子的 `.bak` |
-| | `probe(path)` / `supported_formats()` / `version()` | 探测、格式列表、版本 |
-| | `open_memory(bytes)` | 把一段 bytes 当作只读 raw 镜像打开（不探测容器格式）；供 Atheris 等进程内模糊测试使用，损坏输入只抛异常 |
-| | `mkfs(path, fstype="ext4", *, size=None, label=None, block_size=None, fat_bits=None, force=False, backup=False)` | 新建或原地格式化 raw/qcow2；`size` 仅新建 raw 时使用；已有文件系统/分区表/非零数据需 `force=True` |
-| `Image` | `.format` `.size` `.path` `.info()` | 基本信息与格式元数据 |
-| | `.read(offset, size, *, allow_past_eof=False)` | 读虚拟磁盘字节；越界默认报错，`allow_past_eof=True` 补零 |
-| | `.read_sector(n, count=1)` `.read_all()` | 按 512 字节扇区 / 整体读取（≤1 GiB）；`read_sector` 同样严格越界 |
-| | `.write(offset, data)` | 镜像层原始写（qcow2 会做簇分配与 COW） |
-| | `.partitions()` `.slice(offset, length)` | 分区表 / 子视图 |
-| | `.filesystem(partition=None, replay=False, force=False, replay_copy=True)` | 打开文件系统；多分区候选时报错，需显式 `partition=N`；只读镜像回放自动用临时副本 |
-| | `.format_fs(fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=False)` | 在整个镜像上原地格式化，返回新的 `Filesystem`；必须可写，已有内容需 `force=True` |
+| module | `open(path, format=None, *, writable=False, allow_backing=False, backup=False)` | Returns an `Image`; `format="auto"` probes the format; qcow2 backing needs `allow_backing=True`; `backup=True` requires `writable=True` and creates a sparse, atomic `.bak` on first write |
+| | `probe(path)` / `supported_formats()` / `version()` | Probe, format list, version |
+| | `open_memory(bytes)` | Open a bytes object as a read-only raw image (no format probing); meant for in-process fuzzers such as Atheris; malformed input only raises |
+| | `mkfs(path, fstype="ext4", *, size=None, label=None, block_size=None, fat_bits=None, force=False, backup=False)` | Create or format raw/qcow2 in place; `size` is only used for a new raw image; an existing filesystem/partition table/non-zero data needs `force=True` |
+| `Image` | `.format` `.size` `.path` `.info()` | Basic info and format metadata |
+| | `.read(offset, size, *, allow_past_eof=False)` | Read virtual disk bytes; out of bounds raises by default, `allow_past_eof=True` pads with zeros |
+| | `.read_sector(n, count=1)` `.read_all()` | 512-byte sectors / whole read (≤ 1 GiB); `read_sector` is just as strict about bounds |
+| | `.write(offset, data)` | Raw write at the image layer (qcow2 allocates clusters and does COW) |
+| | `.partitions()` `.slice(offset, length)` | Partition table / sub-view |
+| | `.filesystem(partition=None, replay=False, force=False, replay_copy=True)` | Open a filesystem; errors when several candidates exist and needs an explicit `partition=N`; read-only replay uses a temp copy automatically |
+| | `.format_fs(fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=False)` | Format in place over the whole image, returning a new `Filesystem`; must be writable, existing content needs `force=True` |
 | `Partition` | `.index` `.scheme` `.kind` `.label` `.start` `.length` `.bootable` `.uuid` | |
-| | `.open()` / `.filesystem()` | 作为独立设备打开 |
-| `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_range(path, offset, length)` `.open(path)` `.stream(path, chunk_size)` `.read_text()` `.walk(path, max_depth=2)` | 读取；`read_range`/`open`/`stream` 只取需要的块，大文件不再整读；`walk` 深度只接受 1..32 |
-| | `.streams()` `.read_stream()` `.read_link()` | NTFS ADS / 符号链接目标 |
-| | `.writable()` `.capabilities()` `.supports(op)` | `writable()` 表示当前打开方式可写；`capabilities()` 是格式级逐项支持（`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/xattr/link`）外加 `open_writable`，`supports(op)` 返回单项布尔值 |
-| | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | 创建/覆盖；mode/mtime 仅 ext4 持久化，FAT/NTFS 忽略 |
-| | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4；NTFS 报不支持） |
-| | `.symlink(path, target, mode=None, mtime=None)` `.import_tree(src_dir, dest=None)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原文件、目录、根目录的 mode/mtime，并保留符号链接（FAT/NTFS 无符号链接）。返回值是文件与符号链接数，目录会创建但不计数 |
-| `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.nlink` `.mtime` `.link_target` `.to_dict()` | `mode` 是含类型位的整数；`mtime` 是 UTC 字符串；`nlink` 是硬链接数，只有 ext 提供，FAT/NTFS/EROFS/SquashFS 返回 `None` |
+| | `.open()` / `.filesystem()` | Open as a standalone device |
+| `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_range(path, offset, length)` `.open(path)` `.stream(path, chunk_size)` `.read_text()` `.walk(path, max_depth=2)` | Reading; `read_range`/`open`/`stream` fetch only the needed blocks instead of reading big files whole; `walk` accepts depth 1..32 |
+| | `.streams()` `.read_stream()` `.read_link()` | NTFS ADS / symlink target |
+| | `.writable()` `.capabilities()` `.supports(op)` | `writable()` says whether the current open mode is writable; `capabilities()` is per-format support (`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/xattr/link`) plus `open_writable`; `supports(op)` returns a single bool |
+| | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | Create/overwrite; mode/mtime persist on ext4 only and are ignored on FAT/NTFS |
+| | `.remove(path)` / `.unlink(path)` | Delete (FAT/ext4; NTFS reports unsupported) |
+| | `.symlink(path, target, mode=None, mtime=None)` `.import_tree(src_dir, dest=None)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | Directory tree ↔ image; on ext4 mode/mtime of files, directories and the root are preserved/restored, and symlinks are kept (FAT/NTFS have none). The return value is the count of files and symlinks; directories are created but not counted |
+| `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.nlink` `.mtime` `.link_target` `.to_dict()` | `mode` is an integer including type bits; `mtime` is a UTC string; `nlink` is the hard-link count, provided by ext only — `None` for FAT/NTFS/EROFS/SquashFS |
 
-## 命令行
+## Command line
 
 ```bash
 qemu-fs --version
@@ -200,129 +202,129 @@ qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs --json ls disk.img /
 ```
 
-每个带路径的命令都接受两种写法：`image path` 与 `image:/path`，两种同时给会直接报错。`stat`/`xattr`/`getxattr` 只读；`put`/`import-tree`/`mkdir`/`rm`/`link`/`setxattr`/`rmxattr` 以可写方式打开镜像。
+Every command that takes a path accepts both forms: `image path` and `image:/path`; giving both is an error. `stat`/`xattr`/`getxattr` are read-only; `put`/`import-tree`/`mkdir`/`rm`/`link`/`setxattr`/`rmxattr` open the image writable.
 
-`put` **默认不复制宿主文件的扩展属性**：源文件带 xattr 时会在 stderr 提示 `not copied`，需要保留（例如 `security.selinux`）就加 `--preserve-xattr`，或用 `--xattr NAME=VALUE` 显式指定。镜像侧的 xattr 只有 ext 支持，FAT/NTFS 会报错。
+`put` **does not copy the host file's extended attributes by default**: if the source has xattrs it prints `not copied` on stderr; use `--preserve-xattr` to keep them (e.g. `security.selinux`), or `--xattr NAME=VALUE` to set one explicitly. Extended attributes on the image side are ext-only; FAT/NTFS report an error.
 
-`mkdir` 不是幂等的：目标已存在会报 `ext already exists`；示例路径请换成镜像里不存在的目录。全局选项 `--json`、`--allow-backing`、`-f/--format` 放在子命令前；`put` / `mkdir` 会以可写方式打开镜像，`extract` 只读。`--backup` 是“一次生成”的语义：`.bak` 已存在时会拒绝再次写入，第二次操作请换一个副本或先移走 `.bak`。`put` 支持 `--mode`（如 `755`）与 `--mtime`（Unix 秒）。
+`mkdir` is not idempotent: an existing target reports `ext already exists`; use a directory that does not exist in the image yet. Global options `--json`, `--allow-backing`, `-f/--format` go before the subcommand; `put` / `mkdir` open the image writable, `extract` is read-only. `--backup` is a one-shot semantic: if `.bak` already exists, further writes are refused — use another copy or move `.bak` away first. `put` supports `--mode` (e.g. `755`) and `--mtime` (Unix seconds).
 
-## 格式支持矩阵
+## Format support matrix
 
-| 格式 | 探测 | 元数据 | 读数据 | 压缩/特殊 | 说明 |
+| Format | Probe | Metadata | Read data | Compression / special | Notes |
 |---|---|---|---|---|---|
-| raw | ✅ | — | ✅ | — | 直接映射，支持原地写 |
-| qcow2 | ✅ | ✅ 版本/簇/特性/快照 | ✅ | zlib 压缩簇、扩展 L2、backing 链 | 外部 data-file、zstd、加密不支持 |
-| qcow (v1) | ✅ | ✅ | ✅ | zlib 压缩簇 | |
-| vmdk | ✅ | ✅ 描述符/flags | ✅ | streamOptimized 压缩 grain、zero-grain | 仅单文件，分离多 extent 不支持 |
-| vdi | ✅ | ✅ | ✅ | dynamic/static | 差异盘不支持 |
-| vpc (VHD) | ✅ | ✅ | ✅ | fixed/dynamic | 差异盘不支持 |
-| vhdx | ✅ | ✅ | ✅ | 1 MiB / 32 MiB 块 | 差异盘、部分存在块按零返回 |
-| qed | ✅ | ✅ | ✅ | zero cluster | 带 backing 不支持 |
+| raw | ✅ | — | ✅ | — | direct map, in-place writes |
+| qcow2 | ✅ | ✅ version/clusters/features/snapshots | ✅ | zlib compressed clusters, extended L2, backing chain | external data-file, zstd, encryption unsupported |
+| qcow (v1) | ✅ | ✅ | ✅ | zlib compressed clusters | |
+| vmdk | ✅ | ✅ descriptor/flags | ✅ | streamOptimized compressed grains, zero-grain | single file only; split multi-extent unsupported |
+| vdi | ✅ | ✅ | ✅ | dynamic/static | differencing images unsupported |
+| vpc (VHD) | ✅ | ✅ | ✅ | fixed/dynamic | differencing images unsupported |
+| vhdx | ✅ | ✅ | ✅ | 1 MiB / 32 MiB blocks | differencing images; blocks flagged present-but-missing read as zero |
+| qed | ✅ | ✅ | ✅ | zero cluster | backing unsupported |
 | bochs | ✅ | ✅ | ✅ | growing + bitmap | |
-| cloop | ✅ | ✅ | ✅ | zlib 块 | |
-| dmg (UDIF) | ✅ | ✅ plist/blkx | ✅ | raw / zlib 块 | bzip2/lzfse 块不支持 |
-| parallels | ✅ | ✅ | ✅ | v2/v3 头 | 差异盘不支持 |
+| cloop | ✅ | ✅ | ✅ | zlib blocks | |
+| dmg (UDIF) | ✅ | ✅ plist/blkx | ✅ | raw / zlib blocks | bzip2/lzfse blocks unsupported |
+| parallels | ✅ | ✅ | ✅ | v2/v3 header | differencing images unsupported |
 
-分区/文件系统：MBR、GPT、FAT12/16/32、ext2/3/4、NTFS、EROFS、SquashFS（LVM、exFAT、APFS 不在范围内）。
+Partitions/filesystems: MBR, GPT, FAT12/16/32, ext2/3/4, NTFS, EROFS, SquashFS (LVM, exFAT and APFS are out of scope).
 
-文件系统读写对照：
+Filesystem read/write matrix:
 
-| 文件系统 | 读 | 建文件/目录 | 覆盖写 | 删除 | 备注 |
+| Filesystem | Read | Create file/dir | Overwrite | Delete | Notes |
 |---|---|---|---|---|---|
-| FAT12/16/32 | ✅ | ✅ | ✅ | ✅ | 8.3 + LFN、FAT32 FSInfo 维护；无 POSIX mode |
-| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | 需 metadata_csum；extent 树 depth 5；htree 目录写入重建为线性；脏卷先做 jbd2 回放；mode/mtime 透传；xattr 可 list/get/set/remove（含外置块）；硬链接可建可读可删 |
-| NTFS | ✅ | ✅ | ✅ | ❌ | 索引满时新建 INDX 块；删除需 B+ 树再平衡，未实现；创建忽略 mode/mtime |
-| EROFS | ✅ | ❌ | ❌ | ❌ | flat/inline/chunk、compact/extended inode、LZ4 压缩；只读 |
-| SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd、fragment、稀疏块、符号链接；只读，不解析 xattr |
+| FAT12/16/32 | ✅ | ✅ | ✅ | ✅ | 8.3 + LFN, FAT32 FSInfo maintained; no POSIX mode |
+| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | needs metadata_csum; extent trees up to depth 5; htree directories rewritten as linear on write; dirty volumes get jbd2 replay first; mode/mtime preserved; xattr list/get/set/remove (including external blocks); hard links can be created, read and removed |
+| NTFS | ✅ | ✅ | ✅ | ❌ | allocates new INDX blocks when an index fills; delete needs B+ tree rebalancing and is not implemented; creation ignores mode/mtime |
+| EROFS | ✅ | ❌ | ❌ | ❌ | flat/inline/chunk, compact/extended inodes, LZ4 compression; read-only |
+| SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only, xattr tables not parsed |
 
-## 架构
+## Architecture
 
 ```
 qemu-fs-rs/
 ├── src/
-│   ├── io.rs            # BlockDevice、FileDevice、SubDevice、flock/F_GETLK、字节序工具
-│   ├── format/          # 每个格式一个文件，对照 QEMU block/*.c
+│   ├── io.rs            # BlockDevice, FileDevice, SubDevice, flock/F_GETLK, endian helpers
+│   ├── format/          # one file per format, ported against QEMU block/*.c
 │   ├── partition.rs     # MBR / GPT
-│   ├── fs/              # fat.rs、ext.rs、ext_write.rs、erofs.rs、squashfs.rs、ntfs.rs、mkfs.rs、mod.rs
-│   ├── py.rs            # PyO3 绑定
-│   ├── bin/qemu-fs.rs   # cargo 版 CLI，与 wheel 版同一套子命令（t_cli_bin 直接测它）
+│   ├── fs/              # fat.rs, ext.rs, ext_write.rs, erofs.rs, squashfs.rs, ntfs.rs, mkfs.rs, mod.rs
+│   ├── py.rs            # PyO3 bindings
+│   ├── bin/qemu-fs.rs   # cargo CLI, same subcommands as the wheel CLI (driven directly by t_cli_bin)
 │   └── lib.rs
-├── python/qemu_fs/      # wheel 内 Python 包：__init__.py、cli.py、__main__.py
+├── python/qemu_fs/      # Python package inside the wheel: __init__.py, cli.py, __main__.py
 ├── tests/
-│   ├── make_images.py、make_qcow2.py、make_qcow2_variants.py
+│   ├── make_images.py, make_qcow2.py, make_qcow2_variants.py
 │   └── test_all.py
 ├── examples/demo.py
 └── docs/qemu-mapping.md
 ```
 
-每一层都是 `BlockDevice`，因此可以任意堆叠：`qcow2 → 分区 → ext4`、`vmdk → 分区 → FAT32`、`qcow2(overlay) → qcow2(base)`。
+Every layer is a `BlockDevice`, so they stack arbitrarily: `qcow2 → partition → ext4`, `vmdk → partition → FAT32`, `qcow2(overlay) → qcow2(base)`.
 
-## 测试
+## Tests
 
 ```bash
-python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 751 passed, 0 failed；PATH 含 fsck.fat 时 764/0
+python3 tests/make_images.py     # ext4 via mkfs.ext4 + debugfs; NTFS needs mkntfs/ntfscp
+python3 tests/test_all.py        # 751 passed, 0 failed; 764/0 with fsck.fat on PATH
 ```
 
-覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS/SquashFS 读取（跨 extent、跨 runlist、80 项索引目录、SquashFS 四压缩器与 300 项目录）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 ext4 单组/多组格式化（1 MiB…4 GiB、1/8/32 块组）、FAT12/16/32 格式化与 2 MiB…256 MiB 自动选型、ext4↔FAT32/EROFS→FAT32 跨格式重写（返回类型、读写、重开、`e2fsck`/`fsck.fat`）、qcow2 原地格式化、`format_fs` 的 force 保护与 `backup` 触发、ext4 xattr 在覆盖写与 inline 转换后的保留、xattr API 的内联/外置块/收缩回内联与旧镜像特性位升级、`link()` 的共享 inode 与拒绝分支、硬链接同 inode 与双名读取、qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
+Covers data reads for every format (compressed clusters, extended L2, backing chains), metadata, MBR/GPT, FAT/ext4/NTFS/SquashFS reads (cross-extent, cross-runlist, 80-entry indexed directories, four SquashFS compressors with a 300-entry directory), write round-trips for three filesystems, ext4 inline_data and htree, heavily fragmented files, dirty-volume journal replay, NTFS compressed streams and ADS, qcow2 snapshot COW / sparse L1 / multi-L1 / cross-refcount-block, plus what this release added: ext4 single-group/multi-group formatting (1 MiB…4 GiB, 1/8/32 block groups), FAT12/16/32 formatting and 2 MiB…256 MiB auto-selection, ext4↔FAT32/EROFS→FAT32 cross-format rewrites (return type, read/write, reopen, `e2fsck`/`fsck.fat`), qcow2 in-place formatting, `format_fs` force protection and `backup` trigger, ext4 xattr survival across overwrites and inline conversions, xattr API inline/external-block/shrink-back-to-inline and old-image feature-bit upgrade, `link()` shared inode and refusal branches, hard links with one inode and two names, qcow2 backup, `/dev/shm` space pre-check, `overwrite=True` keeping the old target, ext/EROFS capabilities, and the existing extract whole-tree preflight, host symlink replacement policy, GBK decoding, friendly `create(str)` error, mode/mtime, strict out-of-bounds reads, dual partition, flock, replay copy and `.bak` cases.
 
-健壮性：仓库自带三层模糊测试，全部要求“损坏镜像只能报错，不能 panic/越界/超大分配”。
+Robustness: the repo ships three layers of fuzzing, all demanding that "a malformed image may only raise — never panic, read out of bounds, or allocate huge memory".
 
 ```bash
-# 1) 稳定工具链即可跑，确定性变异、可复现
+# 1) Runs on stable, deterministic mutations, reproducible
 FUZZ_ITERS=2000 cargo test --release --test fuzz_malformed -- --nocapture
 
-# 2) 覆盖率引导（需 nightly + cargo-fuzz）
+# 2) Coverage-guided (needs nightly + cargo-fuzz)
 cargo install cargo-fuzz
 cargo +nightly fuzz run image fuzz/corpus
 
-# 3) Python 侧（需 pip install atheris）
+# 3) Python side (needs pip install atheris)
 python fuzz/atheris_qemu_fs.py fuzz/corpus
 ```
 
-`tests/fuzz_malformed.rs` 以各格式 fixture 为种子，10 类变异（头字段翻转、随机字节、截断、清零、尾部追加），每例把 `partition::parse` → `probe_dev` → `open_dev` → `read_at` → `fs::detect` → `list`/`stat`/`read_range`/`read_file`/`list_xattr` 全包在 `catch_unwind` 里；失败样本可用 `DUMP_FAIL=1` 落盘，单格式用 `FUZZ_ONLY=<label>`。`fuzz/` 与 `fuzz/atheris_qemu_fs.py` 是给有 libFuzzer/Atheris 环境的人用的骨架，共用 `qemu_fs::fuzz::exercise_bytes`。
+`tests/fuzz_malformed.rs` seeds from the format fixtures with 10 kinds of mutation (header field flips, random bytes, truncation, zeroing, tail append), wrapping `partition::parse` → `probe_dev` → `open_dev` → `read_at` → `fs::detect` → `list`/`stat`/`read_range`/`read_file`/`list_xattr` in `catch_unwind`; failing samples can be dumped with `DUMP_FAIL=1`, restricted to one format with `FUZZ_ONLY=<label>`. `fuzz/` and `fuzz/atheris_qemu_fs.py` are skeletons for those with a libFuzzer/Atheris setup, sharing `qemu_fs::fuzz::exercise_bytes`.
 
-写路径用外部工具交叉验证：`fsck.fat -n`、`e2fsck -fn`、`ntfsls` / `ntfscat` / `ntfsfix` 均无报错。
+Write paths are cross-checked with external tools: `fsck.fat -n`, `e2fsck -fn`, `ntfsls` / `ntfscat` / `ntfsfix` all come back clean.
 
-## 已知限制
+## Known limitations
 
-- **写入没有崩溃一致性**：没有 dirty bit、写顺序屏障和 journal；断电可能留下泄漏簇或半写状态。写前请用 `backup=True` 或自行复制。
-- **qcow2 的 refcount 表不扩展**：表容量创建时固定，host 簇超出覆盖范围会报 `refcount table is too small`；refcount 块按需分配。快照删除/回滚不支持。
-- **不支持用 QEMU 同时写同一镜像**：本库在打开时用 `flock` + `F_GETLK` 检测已有占用并拒绝，但不会与 QEMU 协同写入；QEMU 在本库打开之后启动仍可能抢到锁，请先关闭 QEMU。
-- **ext4 稀疏文件**：逻辑大小可以大于卷大小，`stat().size` 与 `read_range()` 一致，超出卷的块按零返回；`read_file()` 对超过 1 GiB 的文件会报错，请改用 `read_range()`/`open()`。
-- **SquashFS 边界**：目录流上限 64 MiB；lzma/lzo 压缩在 `open()` 时明确报不支持；`extract()` 只处理普通文件/目录/符号链接，遇到 fifo/设备节点会报错；xattr 表不解析。
-- **流式读取**：`fs.read_range(path, offset, length)` 只取覆盖该范围的块；`with fs.open(path) as f:` 得到 `File`，支持 `read(n)`（默认 1 MiB，内部按 1 MiB 切片）、`seek`/`tell`、`chunks(n)`、迭代与 `stream(path, chunk_size)`。ext4 按 extent（含间接块）定位，FAT 走簇链跳过不相关簇，NTFS 走 $DATA runlist，EROFS 未压缩布局按块直读；EROFS 压缩 inode 与 NTFS 压缩流仍要整文件解码后切片（压缩单元不可独立寻址）。
-- **`read_file()` 仍会物化整文件**，读 3.9 GB `vmlinux` 会占 3.9 GB 内存；`extract()` 目前也是逐文件整读。大文件请用 `open()`/`stream()` 自己写盘。
+- **Writes are not crash-consistent**: no dirty bit, no write-ordering barriers, no journal; a power cut can leave leaked clusters or half-written state. Use `backup=True` or make your own copy before writing.
+- **qcow2 refcount tables do not grow**: table capacity is fixed at creation; host clusters beyond its coverage raise `refcount table is too small`; refcount blocks are allocated on demand. Snapshot deletion/rollback is not supported.
+- **Do not write the same image as QEMU**: the library detects an existing holder at open time via `flock` + `F_GETLK` and refuses, but it does not coordinate writes with QEMU; QEMU started after the library has opened the image may still grab the lock — close QEMU first.
+- **ext4 sparse files**: the logical size may exceed the volume size; `stat().size` agrees with `read_range()`, and blocks past the volume read as zero; `read_file()` errors on files over 1 GiB — use `read_range()`/`open()` instead.
+- **SquashFS boundaries**: directory streams are capped at 64 MiB; lzma/lzo compression is explicitly reported as unsupported at `open()`; `extract()` handles regular files, directories and symlinks only and errors on fifo/device nodes; xattr tables are not parsed.
+- **Streaming reads**: `fs.read_range(path, offset, length)` fetches only the blocks covering that range; `with fs.open(path) as f:` yields a `File` supporting `read(n)` (default 1 MiB, sliced internally at 1 MiB), `seek`/`tell`, `chunks(n)`, iteration, and `stream(path, chunk_size)`. ext4 resolves by extent (including indirect blocks), FAT walks the cluster chain skipping unrelated clusters, NTFS walks the $DATA runlist, and EROFS uncompressed layouts are read block-by-block; EROFS compressed inodes and NTFS compressed streams still decode the whole file before slicing (compression units are not independently addressable).
+- **`read_file()` still materialises the whole file**: reading a 3.9 GB `vmlinux` takes 3.9 GB of RAM; `extract()` is also whole-file-per-entry for now. For large files, use `open()`/`stream()` and write to disk yourself.
 
-- **FAT/NTFS 创建忽略 mode/mtime**：它们没有 POSIX 权限；`extract` 仍会按文件系统报告的 mtime 还原宿主文件时间。
-- **元数据是字符串**：`info()` 的数值字段与 `Entry.mtime` 以字符串返回；`Entry.mode` 是含 `S_IFREG/S_IFDIR` 类型位的整数，比较权限请 `& 0o7777`。
-- **异常统一为 `RuntimeError`**：Python 侧没有细分 `FileNotFoundError` / `PermissionError`，需要按消息判断；错误文案会给出真实原因与支持列表。
-- **extract 的元数据恢复仅 Unix**：Windows 构建时权限/时间恢复为空实现。
-- **宿主符号链接策略**：`overwrite=False` 时，宿主上已存在的文件或符号链接一律拒绝。`overwrite=True` 时，镜像中的普通文件不会覆盖宿主符号链接（`O_NOFOLLOW`）；镜像中的符号链接可以替换宿主链接本身，实现用 `unlinkat` 删除链接、再 `symlinkat` 创建，绝不跟随或写入链接目标。目录不能被文件或链接替换。
-- **extract 默认先做全树预检**：遇到已存在文件、宿主符号链接或禁用/逃逸的镜像链接时，会在写第一个字节前列出冲突并失败，最多列出 20 条，超出只显示剩余数量；同时按文件逻辑大小做一次保守的剩余空间检查，空间不足会在写前失败。预检不是原子操作：扫描通过后外部进程新建冲突路径，仍可能在写入中途失败；预检之后的磁盘 I/O 或权限错误也可能留下已完成的部分目录树。新建文件写失败时删除半截新文件；`overwrite=True` 写失败时先写同目录临时文件、成功后才 `rename` 覆盖，因此原目标保留、临时文件删除；如果进程被 SIGKILL 硬杀，可能留下 `.qfs-tmp-*` 临时文件，需要手动清理。错误会给出路径、已写字节/总字节和清理结果；已完成的其他文件不会回滚，也没有 continue 或逐项失败清单。
-- **格式化范围**：`ext4` 只支持 4096 字节块，不创建 journal / lost+found / metadata_csum；`format_fs` 格式化整个镜像，不处理分区表内部的分区。格式化会覆盖目标，已有文件系统/分区表/非零数据必须 `force=True`。
-- **备份 superblock 是格式化快照**：每个块组的备份 superblock/GDT 只在格式化时写一次，之后的分配不会同步更新它们（与 `mke2fs` 的 `sparse_super` 语义一致）。因此对用过的镜像跑 `e2fsck -fn -b 32768` 会报 free blocks/inodes、目录数等计数差，这是预期行为，不是镜像损坏；`e2fsck -b` 的用途是“用备份定位文件系统再全量检查并修正”，不会丢数据。刚格式化的镜像用 `-b` 检查是干净的。
-- **只清主分区表头**：格式化只清零最前面 4 KiB，覆盖 MBR/GPT 主头、FAT/NTFS boot 与 ext/EROFS superblock；磁盘末尾的 GPT 备份头与备份分区表项不会被清除。`qemu_fs.partitions()` 已看不到旧分区表，`blkid`/`file` 也认新文件系统，但 `gdisk`/`parted` 仍可能提示恢复旧分区表——恢复出来的分区会盖住新卷，请勿这样操作。整盘重分区请自行清除末尾 16.5 KiB。
-- **`read_text()` 解码是严格的**：`encoding=` 接受任意 Python 编解码器（如 `gbk`），默认 UTF-8；非法字节抛 `UnicodeDecodeError`，不再静默替换成 `�`。
-- **没有上下文管理器**：`with qemu_fs.open(...)` 目前不可用；文件句柄和写锁靠对象释放（CPython 引用计数/GC）。需要确定性释放时显式 `del img` 并 `gc.collect()`。
-- **`create()` / `write_file()` 只接受 bytes-like**：传 `str` 会得到明确 error，请先 `encode()` 或用 `write_text()`。
-- **NTFS 能力不完整**：格式级 `capabilities().remove == False`、`supports("remove")` 返回 False，`remove()` 会明确报“not supported”；但 `capabilities().create/mkdir/write` 为 True，`open_writable` 取决于是否以 `writable=True` 打开。脚本在依赖删除/链接/chmod 前先查 `capabilities()`。
-- **replay 副本不含 backing 链**：只读镜像带外部 backing 时，自动副本可能找不到 backing 文件并报错；请先准备完整副本。
-- **加密/差异盘**：qcow2 AES/LUKS 只识别报错；vdi/vpc/vhdx/qed 的 child 盘明确报错；qcow2 backing 最多 8 层且默认关闭。
-- **vmdk** 只支持单文件（monolithicSparse、streamOptimized、flat）；`twoGbMaxExtent*` 不支持。
-- **NTFS 不支持删除**（需要 B+ 树再平衡），也不写压缩/EFS/reparse 属性；EFS 加密流明确报错。
-- **ext4** 要求 `metadata_csum`；加密/casefold 目录不支持；`meta_bg` 卷拒写。
-- **ext4 扩展属性（xattr）**：`listxattr` / `getxattr` / `setxattr` / `removexattr` 支持 `user.` / `trusted.` / `security.` / `system.` 命名空间，值按 4 字节对齐打包，放得下就写 inode body（`128 + i_extra_isize`），放不下自动分配/复用外置 xattr 块并按 `i_blocks` 记账，收缩回去时释放块。`system.data` 是 inline_data 的载体，只保留不暴露；`system.posix_acl_*` 与 `system.data` 共处一 inode 时不做特殊处理（原样读写）。写属性会顺带把 superblock 的 `ext_attr`（compat `0x8`）与 `extra_isize`（ro `0x40`）置位——这两个位缺失时 e2fsprogs 完全不看 inode body 里的属性，早期 `qemu_fs mkfs` 造的镜像就属于这种情况，写入时会自动补齐，主 superblock 与各块组备份一起刷新（备份 GDT 的计数仍是快照语义，`e2fsck -b` 报计数差属预期）。`i_extra_isize=0` 的旧 inode 没有 body 空间，属性一律落到外置块，哪怕只有一个字节也要占一个块。`i_blocks` 由 `recompute_i_blocks()` 统一重算（数据块 + extent 索引块 + 外置 xattr 块）：覆盖写、截断、属性收缩、删除都走同一条路径，不再用 ±8 累加。外置块的 `e_hash` 按 e2fsprogs 的 rotate-left 算法计算（名字 5 位、值按 32 位小端 16 位），`h_hash` 保持 0（块不共享，与 `debugfs` 一致）。
-- **ext4 硬链接**：`link(src, dst)` 可新建，`i_links_count` 同步递增；多个目录项指向同一 inode 时 `stat().inode` 相同，`remove()` 只递减计数，最后一个链接消失才释放数据块。拒绝已存在的目标、目录（`hard links to directories are not supported`）与不存在的源。`Entry.nlink` 直接给出硬链接数（ext 读 `i_links_count`；FAT/NTFS/EROFS/SquashFS 返回 `None`）。FAT 上这两项能力都没有：`xattr: <kind> has no extended attributes (ext2/3/4 only)`、`link: hard links are not supported on <kind>`。
-- **异常、字符串元数据与旧命名**：异常统一为 `RuntimeError`；`info()` 数值字段与 `Entry.mtime` 是字符串；`Entry.mode` 含类型位；`ls`/`list`、`remove`/`unlink`、`readlink`/`read_link` 三对名字并存；`Entry.inode` 只是 32 位视图。
-- **发布物范围**：wheel 只有 `manylinux_2_34 x86_64`；sdist 不含 `tests/images/disk.qcow2` 等旧 fixture，`dual.img` 用例会 skip；本库不提供 `qemu-img check` 级别的完整性校验。
-- 解析器对损坏镜像做边界检查（不 panic），但不提供 `qemu-img check` 级别的完整性校验；当前环境无 `qemu-img`，qcow2 写入靠独立解析器与 QEMU 源码语义对照验证。
+- **FAT/NTFS creation ignores mode/mtime**: they have no POSIX permissions; `extract` still restores host file times from the mtime the filesystem reports.
+- **Metadata is strings**: the numeric fields of `info()` and `Entry.mtime` come back as strings; `Entry.mode` is an integer including the `S_IFREG/S_IFDIR` type bits — compare with `& 0o7777`.
+- **Exceptions are all `RuntimeError`**: the Python side does not distinguish `FileNotFoundError` / `PermissionError`; check the message. Error text gives the real cause and the supported list.
+- **extract metadata restore is Unix-only**: on Windows builds permission/time restore is a no-op.
+- **Host symlink policy**: with `overwrite=False`, any existing file or symlink on the host is refused. With `overwrite=True`, a regular file in the image never overwrites a host symlink (`O_NOFOLLOW`); a symlink in the image may replace the host link itself, implemented by `unlinkat` to remove the link and `symlinkat` to create it — the link target is never followed or written. A directory can't be replaced by a file or link.
+- **extract always does a whole-tree preflight first**: on an existing file, a host symlink, or a disabled/escaping image link, it lists the conflicts and fails before writing a single byte (up to 20 entries, then only the remaining count); it also does a conservative free-space check against the logical sizes, failing before writing if space is short. The preflight is not atomic: a conflict created by another process after the scan can still fail the write midway, and disk I/O or permission errors after the preflight can leave a partial tree behind. A failed new-file write deletes the partial new file; a failed `overwrite=True` write goes to a temp file in the same directory and only `rename`s over on success, so the original target survives and the temp file is removed; if the process is SIGKILLed, `.qfs-tmp-*` files may remain and need manual cleanup. Errors report the path, bytes written/total and the cleanup result; other files already completed are not rolled back, and there is no continue or per-item failure list.
+- **Formatting scope**: `ext4` supports 4096-byte blocks only, and creates no journal / lost+found / metadata_csum; `format_fs` formats the whole image and does not touch partitions inside a partition table. Formatting overwrites the target: an existing filesystem/partition table/non-zero data needs `force=True`.
+- **Backup superblocks are format-time snapshots**: each block group's backup superblock/GDT is written once at format time and later allocations do not update them (the same semantics as `mke2fs`'s `sparse_super`). So running `e2fsck -fn -b 32768` on a used image reports free block/inode and directory count differences — expected, not corruption; the purpose of `e2fsck -b` is to locate the filesystem from a backup and then check and fix everything, which loses no data. A freshly formatted image checks clean with `-b`.
+- **Only the primary partition table is wiped**: formatting zeroes the first 4 KiB only, covering the MBR/GPT primary header, the FAT/NTFS boot area and the ext/EROFS superblock; the GPT backup header and backup partition entries at the end of the disk are not cleared. `qemu_fs.partitions()` no longer sees the old table and `blkid`/`file` recognise the new filesystem, but `gdisk`/`parted` may still offer to recover the old partition table — the recovered partitions would cover the new volume, so don't do that. For a full re-partition, clear the last 16.5 KiB yourself.
+- **`read_text()` decoding is strict**: `encoding=` accepts any Python codec (e.g. `gbk`), default UTF-8; invalid bytes raise `UnicodeDecodeError` and are no longer silently replaced with ``.
+- **No context manager**: `with qemu_fs.open(...)` is currently unavailable; file handles and write locks are released when the object is dropped (CPython refcounting/GC). For deterministic release, `del img` and `gc.collect()` explicitly.
+- **`create()` / `write_file()` accept bytes-like only**: passing `str` gives a clear error; `encode()` it first or use `write_text()`.
+- **NTFS capabilities are incomplete**: format-level `capabilities().remove == False` and `supports("remove")` returns False, and `remove()` reports "not supported" explicitly; but `capabilities().create/mkdir/write` are True and `open_writable` depends on opening with `writable=True`. Scripts that rely on delete/link/chmod should check `capabilities()` first.
+- **Replay copies do not include the backing chain**: on a read-only image with an external backing file, the automatic copy may not find the backing file and errors; prepare a complete copy first.
+- **Encryption / differencing images**: qcow2 AES/LUKS is only recognised and rejected; vdi/vpc/vhdx/qed child disks are explicitly rejected; qcow2 backing chains are capped at 8 levels and off by default.
+- **vmdk** supports single files only (monolithicSparse, streamOptimized, flat); `twoGbMaxExtent*` is unsupported.
+- **NTFS delete is unsupported** (needs B+ tree rebalancing), and compressed/EFS/reparse attributes are not written; EFS encrypted streams are explicitly rejected.
+- **ext4** requires `metadata_csum`; encrypted/casefold directories are unsupported; `meta_bg` volumes refuse writes.
+- **ext4 extended attributes (xattr)**: `listxattr` / `getxattr` / `setxattr` / `removexattr` support the `user.` / `trusted.` / `security.` / `system.` namespaces, with values packed 4-byte aligned: they go into the inode body (`128 + i_extra_isize`) if they fit, otherwise an external xattr block is allocated/reused and accounted for in `i_blocks`, and the block is freed when shrinking back. `system.data` carries inline_data and is preserved but not exposed; `system.posix_acl_*` sharing an inode with `system.data` gets no special handling (read and written as-is). Writing an attribute also sets the superblock's `ext_attr` (compat `0x8`) and `extra_isize` (ro `0x40`) bits — without them e2fsprogs ignores inode-body attributes entirely, which was the case for images made by early `qemu_fs mkfs`; writes now fill them in, refreshing the primary superblock and each block group's backup (backup GDT counts are still snapshot semantics, so `e2fsck -b` count diffs are expected). Old inodes with `i_extra_isize=0` have no body space, so attributes always go to an external block — even one byte takes a whole block. `i_blocks` is always recomputed by `recompute_i_blocks()` (data blocks + extent index blocks + external xattr blocks): overwrite, truncate, attribute shrink and delete all take the same path, no more ±8 accumulation. An external block's `e_hash` follows e2fsprogs' rotate-left algorithm (5-bit name hash, value as 32-bit little-endian 16-bit halves) and `h_hash` stays 0 (blocks are not shared, matching `debugfs`).
+- **ext4 hard links**: `link(src, dst)` creates a new one and increments `i_links_count`; with several directory entries pointing at one inode, `stat().inode` is the same, `remove()` just decrements the count and data blocks are freed only when the last link is gone. Existing targets, directories (`hard links to directories are not supported`) and missing sources are refused. `Entry.nlink` gives the hard-link count directly (ext reads `i_links_count`; FAT/NTFS/EROFS/SquashFS return `None`). FAT has neither capability: `xattr: <kind> has no extended attributes (ext2/3/4 only)`, `link: hard links are not supported on <kind>`.
+- **Exceptions, string metadata and legacy names**: exceptions are all `RuntimeError`; `info()` numeric fields and `Entry.mtime` are strings; `Entry.mode` includes type bits; `ls`/`list`, `remove`/`unlink`, `readlink`/`read_link` all coexist; `Entry.inode` is only a 32-bit view.
+- **Release scope**: the wheel is `manylinux_2_34 x86_64` only; the sdist omits old fixtures such as `tests/images/disk.qcow2` and the `dual.img` case is skipped; the library does not provide `qemu-img check`-grade integrity checking.
+- The parser bounds-checks malformed images (no panic) but does not provide `qemu-img check`-grade integrity checking; the current environment has no `qemu-img`, so qcow2 writes are verified against an independent parser and the semantics of the QEMU source.
 
-## 许可
+## License
 
-本项目整体按 **GPL-2.0-or-later** 分发（`LICENSE`），商用闭源集成前请先评估 GPL 义务。
+The project as a whole is distributed under **GPL-2.0-or-later** (`LICENSE`); evaluate the GPL obligations before any closed-source commercial integration.
 
-- 从 QEMU 移植的文件保留原始许可证：qcow2/qcow/vmdk/vpc/bochs/cloop/dmg/parallels 为 MIT，vdi 为 GPL-2.0-or-later，qed/vhdx 为 LGPL-2.0-or-later；逐文件 SPDX 头与 `NOTICE` 列出来源和版权人。
-- `src/fs/*`、`src/io.rs`、`src/partition.rs`、`src/py.rs`、`src/bin/*`、`python/qemu_fs/*` 为本项目原创，按 GPL-2.0-or-later 授权。
-- ext4 块组位图初始化按磁盘格式独立实现（对照内核 `ext4_init_block_bitmap()` 语义），不是内核代码逐行移植。
-- LGPL 部分的对应源码即本仓库。
+- Files ported from QEMU keep their original licence: qcow2/qcow/vmdk/vpc/bochs/cloop/dmg/parallels are MIT, vdi is GPL-2.0-or-later, qed/vhdx are LGPL-2.0-or-later; per-file SPDX headers and `NOTICE` list the origin and copyright holders.
+- `src/fs/*`, `src/io.rs`, `src/partition.rs`, `src/py.rs`, `src/bin/*`, `python/qemu_fs/*` are original to this project under GPL-2.0-or-later.
+- ext4 block-group bitmap initialisation is implemented independently from the on-disk format (matching the kernel's `ext4_init_block_bitmap()` semantics), not a line-by-line kernel port.
+- The corresponding source for the LGPL parts is this repository.
