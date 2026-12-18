@@ -21,7 +21,7 @@ use std::sync::Arc;
 fn usage() -> ExitCode {
     eprintln!(
         "qemu-fs - read, write and format the filesystems inside disk images\n\
-         (ext4/FAT/NTFS/EROFS/SquashFS in qcow2, raw, vmdk, vhdx; no root, no mount, no FUSE)\n\
+         (ext4/FAT/NTFS/EROFS/SquashFS/APFS in qcow2, raw, vmdk, vhdx; APFS read-only; no root, no mount, no FUSE)\n\
          \n\
          usage: qemu-fs <command> [args]\n\
          \n\

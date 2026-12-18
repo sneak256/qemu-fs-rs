@@ -20,7 +20,7 @@ import qemu_fs
 
 SUMMARY = (
     "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the "
-    "ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - "
+    "ext4/FAT/NTFS/EROFS/SquashFS/APFS filesystems inside them (APFS read-only) - "
     "no root, no mount, no FUSE."
 )
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Filesystem auto-detection and a uniform view over FAT / ext.
 
+pub mod apfs;
 pub mod erofs;
 pub mod ext;
 pub mod ext_write;
@@ -21,6 +22,7 @@ pub enum FsKind {
     Ntfs(ntfs::Ntfs),
     Erofs(erofs::Erofs),
     Squashfs(squashfs::Squashfs),
+    Apfs(apfs::Apfs),
 }
 
 #[derive(Clone)]
@@ -79,6 +81,14 @@ pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<
         Ok(_) => {}
         Err(e) => note(e),
     }
+    // apfs: container superblock magic "NXSB" at offset 0x20
+    match read_vec(&*dev, 0x20, 4) {
+        Ok(m) if rd_le32(&m, 0) == 0x4253_584e => {
+            return Ok(FsKind::Apfs(apfs::Apfs::open(dev)?));
+        }
+        Ok(_) => {}
+        Err(e) => note(e),
+    }
     // ext family: magic 0xEF53 at offset 1024 + 0x38
     match read_vec(&*dev, 0x438, 2) {
         Ok(sb) if rd_le16(&sb, 0) == 0xef53 => {
@@ -105,7 +115,7 @@ pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<
         Ok(_) => {}
         Err(e) => note(e),
     }
-    let list = "FAT12/16/32, ext2/3/4, NTFS, EROFS";
+    let list = "FAT12/16/32, ext2/3/4, NTFS, EROFS, SquashFS, APFS";
     match probe_err {
         Some(e) => Err(Error::new(format!(
             "no supported filesystem found (probed for {list}); first probe failed: {e}"
@@ -876,6 +886,7 @@ impl FsKind {
             FsKind::Ntfs(_) => "ntfs",
             FsKind::Erofs(_) => "erofs",
             FsKind::Squashfs(_) => "squashfs",
+            FsKind::Apfs(_) => "apfs",
         }
     }
 
@@ -886,6 +897,7 @@ impl FsKind {
             FsKind::Ntfs(n) => n.info(),
             FsKind::Erofs(e) => e.info(),
             FsKind::Squashfs(e) => e.info(),
+            FsKind::Apfs(a) => a.info(),
         }
     }
 
@@ -960,6 +972,7 @@ impl FsKind {
                 })
                 .collect()),
             FsKind::Squashfs(e) => e.list(p),
+            FsKind::Apfs(a) => a.list(p),
         }
     }
 
@@ -1008,7 +1021,14 @@ impl FsKind {
                 let mut next: Vec<String> =
                     target.split('/').filter(|c| !c.is_empty()).map(String::from).collect();
                 if target.starts_with('/') {
-                    done.clear();
+                    // Absolute symlinks inside an APFS volume are relative to
+                    // that volume's root, which sits below the synthetic
+                    // container root: keep the leading volume component.
+                    if matches!(self, FsKind::Apfs(_)) && !done.is_empty() {
+                        done.truncate(1);
+                    } else {
+                        done.clear();
+                    }
                 }
                 next.extend(pending);
                 pending = next;
@@ -1041,6 +1061,7 @@ impl FsKind {
             FsKind::Ntfs(n) => n.read_range(&real, offset, length),
             FsKind::Erofs(e) => e.read_range(&real, offset, length),
             FsKind::Squashfs(e) => e.read_range(&real, offset, length),
+            FsKind::Apfs(a) => a.read_range(&real, offset, length),
         }
     }
 
@@ -1052,6 +1073,7 @@ impl FsKind {
             FsKind::Ntfs(n) => n.read_file(&real),
             FsKind::Erofs(e) => e.read_file(&real),
             FsKind::Squashfs(e) => e.read_file(&real),
+            FsKind::Apfs(a) => a.read_file(&real),
         }
     }
 
@@ -1097,6 +1119,7 @@ impl FsKind {
             FsKind::Fat(_) => Ok(None),
             FsKind::Erofs(e) => Ok(e.stat(path)?.link_target.clone()),
             FsKind::Squashfs(e) => Ok(e.stat_entry(path)?.link_target.clone()),
+            FsKind::Apfs(a) => Ok(a.stat_entry(path)?.link_target.clone()),
         }
     }
 
@@ -1169,6 +1192,7 @@ impl FsKind {
                 })
             }
             FsKind::Squashfs(e) => e.stat_entry(path),
+            FsKind::Apfs(a) => a.stat_entry(path),
         }
     }
 
@@ -1179,6 +1203,7 @@ impl FsKind {
             FsKind::Ntfs(n) => n.writable(),
             FsKind::Erofs(_) => false,
             FsKind::Squashfs(_) => false,
+            FsKind::Apfs(_) => false,
         }
     }
 
@@ -1213,7 +1238,7 @@ impl FsKind {
                 ("mtime", false), ("rename", false),
                 ("xattr", false), ("link", false),
             ],
-            FsKind::Squashfs(_) => vec![
+            FsKind::Squashfs(_) | FsKind::Apfs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
                 ("remove", false), ("symlink", false), ("chmod", false),
                 ("mtime", false), ("rename", false),
@@ -1272,7 +1297,7 @@ impl FsKind {
             FsKind::Fat(f) => f.create_file(&real, data),
             FsKind::Ext(e) => e.create_file_with(&real, data, mode, mtime),
             FsKind::Ntfs(n) => n.create_file(&real, data),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) => Err(Error::new(format!(
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1291,7 +1316,7 @@ impl FsKind {
             FsKind::Fat(f) => f.mkdir(&real),
             FsKind::Ext(e) => e.mkdir_with(&real, mode, mtime),
             FsKind::Ntfs(n) => n.mkdir(&real),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) => Err(Error::new(format!(
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1302,7 +1327,7 @@ impl FsKind {
     pub fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.set_meta(path, mode, mtime),
-            FsKind::Fat(_) | FsKind::Ntfs(_) | FsKind::Erofs(_) | FsKind::Squashfs(_) => Ok(()),
+            FsKind::Fat(_) | FsKind::Ntfs(_) | FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Ok(()),
         }
     }
 
@@ -1320,7 +1345,7 @@ impl FsKind {
             FsKind::Ext(e) => e.symlink_with(&real, target, mode, mtime),
             FsKind::Fat(_) => Err(Error::new("fat: symbolic links are not supported")),
             FsKind::Ntfs(_) => Err(Error::new("ntfs: symbolic links are not supported")),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) => Err(Error::new(format!(
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1334,7 +1359,7 @@ impl FsKind {
             FsKind::Fat(f) => f.remove(&real),
             FsKind::Ext(e) => e.remove(&real),
             FsKind::Ntfs(n) => n.remove(&real),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) => Err(Error::new(format!(
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1350,8 +1375,9 @@ impl FsKind {
     pub fn list_xattr(&self, path: &str) -> Result<Vec<String>> {
         match self {
             FsKind::Ext(e) => e.list_xattr(&self.resolve_parent(path)?),
+            FsKind::Apfs(a) => a.list_xattr(path),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4 only)",
+                "xattr: {} has no extended attributes (ext2/3/4 and APFS only)",
                 self.kind()
             ))),
         }
@@ -1360,8 +1386,9 @@ impl FsKind {
     pub fn get_xattr(&self, path: &str, name: &str) -> Result<Vec<u8>> {
         match self {
             FsKind::Ext(e) => e.get_xattr(&self.resolve_parent(path)?, name),
+            FsKind::Apfs(a) => a.get_xattr(path, name),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4 only)",
+                "xattr: {} has no extended attributes (ext2/3/4 and APFS only)",
                 self.kind()
             ))),
         }
@@ -1370,8 +1397,9 @@ impl FsKind {
     pub fn set_xattr(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.set_xattr(&self.resolve_parent(path)?, name, value),
+            FsKind::Apfs(_) => Err(Error::new("apfs: filesystem is read-only")),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4 only)",
+                "xattr: {} has no extended attributes (ext2/3/4 and APFS only)",
                 self.kind()
             ))),
         }
@@ -1380,8 +1408,9 @@ impl FsKind {
     pub fn remove_xattr(&self, path: &str, name: &str) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.remove_xattr(&self.resolve_parent(path)?, name),
+            FsKind::Apfs(_) => Err(Error::new("apfs: filesystem is read-only")),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4 only)",
+                "xattr: {} has no extended attributes (ext2/3/4 and APFS only)",
                 self.kind()
             ))),
         }
@@ -1393,6 +1422,7 @@ impl FsKind {
         let dst_real = self.resolve_parent(dst)?;
         match self {
             FsKind::Ext(e) => e.link(&self.resolve_parent(src)?, &dst_real),
+            FsKind::Apfs(_) => Err(Error::new("apfs: filesystem is read-only")),
             _ => Err(Error::new(format!(
                 "link: hard links are not supported on {}",
                 self.kind()

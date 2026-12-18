@@ -3854,6 +3854,199 @@ def t_target_forms():
         _sh.rmtree(tmp, ignore_errors=True)
 
 
+def t_apfs():
+    """APFS read-only: generated unsealed/sealed/multi-volume images, xattrs,
+    sparse + fragmented extents, symlinks, decmpfs compression, encrypted
+    volumes and the CLI."""
+    print("apfs")
+    import make_apfs as apfsgen
+    tmp = tempfile.mkdtemp(prefix="qfsapfs")
+    try:
+        apfsgen.make_all(tmp)
+        basic = os.path.join(tmp, "apfs_basic.img")
+        sealed = os.path.join(tmp, "apfs_sealed.img")
+        multi = os.path.join(tmp, "apfs_multi.img")
+        encrypted = os.path.join(tmp, "apfs_encrypted.img")
+        plainrsrc = os.path.join(tmp, "apfs_plain_rsrc.img")
+
+        img = q.open(basic)
+        fs = img.filesystem()
+        check("apfs basic kind", fs.kind_name == "apfs", fs.kind_name)
+        info = fs.info()
+        check("apfs fsinfo block size", str(info.get("block_size")) == "4096", str(info.get("block_size")))
+        check("apfs fsinfo volume name", "Data" in str(info.get("volume_0")), str(info.get("volume_0")))
+        caps = fs.capabilities()
+        check("apfs read-only capabilities",
+              caps.get("read") is True and caps.get("write") is False and
+              caps.get("create") is False and caps.get("xattr") is False, str(caps))
+        check("apfs not writable", fs.writable() is False)
+
+        top = fs.ls("/")
+        check("apfs top level mounts volume", [e.name for e in top] == ["Data"], str([e.name for e in top]))
+        root = fs.ls("/Data")
+        names = [e.name for e in root]
+        check("apfs root hides pseudo entries",
+              "root" not in names and "private-dir" not in names and
+              "hello.txt" in names and "docs" in names and "中文目录" in names, str(names))
+        check("apfs root entry count", len(names) == 15, len(names))
+        st = fs.stat("/Data/hello.txt")
+        check("apfs stat basic", st.size == 11 and st.is_dir is False and
+              (st.mode & 0o170000) == 0o100000 and (st.mode & 0o777) == 0o644 and
+              st.link_target is None, f"{st.size} {oct(st.mode)}")
+        check("apfs stat inode", st.inode == 19 and st.nlink == 1, f"{st.inode}/{st.nlink}")
+        check("apfs stat mtime", "2023-11-14" in st.mtime, st.mtime)
+        ds = fs.stat("/Data/docs")
+        check("apfs stat dir", ds.is_dir and (ds.mode & 0o777) == 0o755 and ds.size == 0, f"{ds.is_dir} {ds.size}")
+        check("apfs docs mtime", "2023-11-14" in ds.mtime, ds.mtime)
+        check("apfs read hello", fs.read_text("/Data/hello.txt") == "hello apfs\n")
+        check("apfs read nested", fs.read_text("/Data/docs/readme.txt") == "readme in docs\n")
+        check("apfs read empty", fs.read_file("/Data/docs/empty.bin") == b"")
+        check("apfs read_range", fs.read_range("/Data/hello.txt", 6, 4) == b"apfs")
+        multi_data = fs.read_file("/Data/multi.bin")
+        check("apfs multi-extent reversed", multi_data == b"A" * 4096 + b"B" * 3404, len(multi_data))
+        check("apfs multi-extent tail", fs.read_range("/Data/multi.bin", 4091, 10) == b"AAAAABBBBB")
+        sp = fs.read_file("/Data/sparse.bin")
+        want_sp = bytes(range(256)) * 16 + b"\0" * 8192 + b"TAIL" * 1024
+        check("apfs sparse holes", sp == want_sp and fs.stat("/Data/sparse.bin").size == 16384,
+              f"{len(sp)}")
+        check("apfs read many", fs.read_text("/Data/many/f069.txt") == "file number 69\n")
+        check("apfs read unicode", fs.read_text("/Data/中文目录/文件.txt") == "中文内容\n")
+
+        check("apfs readlink rel", fs.readlink("/Data/link-rel") == "hello.txt", fs.readlink("/Data/link-rel"))
+        check("apfs readlink docs", fs.readlink("/Data/docs/link-docs") == "readme.txt")
+        check("apfs readlink abs", fs.readlink("/Data/link-abs") == "/docs/readme.txt")
+        check("apfs readlink dir", fs.readlink("/Data/link-dir") == "docs")
+        lst = fs.stat("/Data/link-rel")
+        check("apfs stat symlink itself", lst.is_symlink and lst.link_target == "hello.txt", str(lst.link_target))
+        check("apfs follow rel symlink", fs.read_text("/Data/link-rel") == "hello apfs\n")
+        check("apfs follow abs symlink", fs.read_text("/Data/link-abs") == "readme in docs\n")
+        check("apfs follow dir symlink", fs.read_text("/Data/link-dir/readme.txt") == "readme in docs\n")
+
+        check("apfs listxattr", fs.listxattr("/Data/attrs.txt") ==
+              ["user.comment", "user.empty", "user.large"], str(fs.listxattr("/Data/attrs.txt")))
+        check("apfs getxattr embed", fs.getxattr("/Data/attrs.txt", "user.comment") == b"hello xattr")
+        check("apfs getxattr empty", fs.getxattr("/Data/attrs.txt", "user.empty") == b"")
+        big_x = bytes((i * 37) & 0xFF for i in range(9000))
+        check("apfs getxattr stream", fs.getxattr("/Data/attrs.txt", "user.large") == big_x)
+        check("apfs listxattr plain file", fs.listxattr("/Data/hello.txt") == [])
+
+        comp = b"The quick brown fox jumps over the lazy dog. " * 200
+        big = (b"0123456789abcdef" * 4096) * 3 + b"tail-end"
+        plain = b"plain compressed payload " * 40
+        lzbm = b"LZBITMAP uncompressed-chunk payload! " * 9
+        check("apfs zlib attr", fs.read_file("/Data/comp_zlib.txt") == comp)
+        check("apfs zlib attr size", fs.stat("/Data/comp_zlib.txt").size == len(comp))
+        check("apfs zlib rsrc", fs.read_file("/Data/comp_zlib_rsrc.bin") == big)
+        check("apfs zlib rsrc range", fs.read_range("/Data/comp_zlib_rsrc.bin", 65500, 1500) == big[65500:67000])
+        check("apfs plain attr", fs.read_file("/Data/comp_plain.txt") == plain)
+        check("apfs lzbitmap rsrc", fs.read_file("/Data/comp_zbm_rsrc.bin") == lzbm)
+        check("apfs lzbitmap rsrc size", fs.stat("/Data/comp_zbm_rsrc.bin").size == len(lzbm))
+
+        for op, args in [
+            ("create", ("/Data/new.txt", b"x")),
+            ("mkdir", ("/Data/newdir",)),
+            ("write_file", ("/Data/hello.txt", b"x")),
+            ("remove", ("/Data/hello.txt",)),
+            ("setxattr", ("/Data/hello.txt", "user.a", b"1")),
+            ("removexattr", ("/Data/attrs.txt", "user.comment")),
+        ]:
+            try:
+                getattr(fs, op)(*args)
+                check(f"apfs read-only {op}", False, "no error")
+            except RuntimeError as e:
+                check(f"apfs read-only {op}", "read-only" in str(e), str(e)[:80])
+        try:
+            fs.read_file("/Data/nope.txt")
+            check("apfs missing path errors", False)
+        except RuntimeError as e:
+            check("apfs missing path errors", "no such file" in str(e), str(e)[:80])
+
+        # sealed volume: hashed/header-less catalog + file extent tree
+        sfs = q.open(sealed).filesystem()
+        sinfo = sfs.info()
+        check("apfs sealed kind", sfs.kind_name == "apfs")
+        check("apfs sealed flag reported", "sealed=yes" in str(sinfo.get("volume_0")), str(sinfo.get("volume_0")))
+        sroot = [e.name for e in sfs.ls("/System")]
+        check("apfs sealed root", sorted(sroot) == ["hello.txt", "link", "usr"], str(sroot))
+        susr = [e.name for e in sfs.ls("/System/usr")]
+        check("apfs sealed multi-level catalog", len(susr) == 42 and "mod39.txt" in susr, len(susr))
+        check("apfs sealed read hello", sfs.read_text("/System/hello.txt") == "sealed hello\n")
+        check("apfs sealed read nested", sfs.read_file("/System/usr/lib.txt") == b"sealed library payload\n" * 30)
+        check("apfs sealed read deep file", sfs.read_text("/System/usr/mod39.txt") == "module 39\n")
+        ssp = sfs.read_file("/System/usr/sparse.bin")
+        check("apfs sealed fext sparse", ssp == b"HEAD" * 1024 + b"\0" * 4096 + b"TAIL" * 1024, len(ssp))
+        check("apfs sealed symlink", sfs.readlink("/System/link") == "usr/lib.txt" and
+              sfs.read_text("/System/link") == "sealed library payload\n" * 30)
+
+        # 1 GiB sparse container with two volumes, duplicate names, different
+        # normalization modes
+        mfs = q.open(multi).filesystem()
+        check("apfs multi top", [e.name for e in mfs.ls("/")] == ["Data", "Data#1"],
+              str([e.name for e in mfs.ls("/")]))
+        check("apfs multi fsinfo", "volume_count" in mfs.info() and str(mfs.info().get("volume_count")) == "2",
+              str(mfs.info().get("volume_count")))
+        check("apfs multi vol1", mfs.read_text("/Data/who.txt") == "volume one\n")
+        check("apfs multi vol2", mfs.read_text("/Data#1/who.txt") == "volume two\n")
+        check("apfs multi case-insensitive lookup", mfs.read_text("/Data/SHARED/casename.txt") == "mixed case\n")
+        check("apfs multi case-sensitive volume", mfs.read_text("/Data#1/shared/CaseName.txt") == "second mixed case\n")
+        for bad in ("/Data#1/shared/casename.txt", "/Data#1/SHARED/who.txt", "/Data#1/shared/CASENAME.TXT"):
+            try:
+                mfs.read_text(bad)
+                check(f"apfs multi case-sensitive reject {bad}", False)
+            except RuntimeError:
+                check(f"apfs multi case-sensitive reject {bad}", True)
+        check("apfs multi shared dirs distinct",
+              mfs.stat("/Data/shared").inode == 16 and mfs.stat("/Data#1/shared").inode == 16)
+
+        # encrypted volume: listed but unavailable with a clear error
+        efs = q.open(encrypted).filesystem()
+        einfo = efs.info()
+        check("apfs encrypted listed", [e.name for e in efs.ls("/")] == ["Locked"])
+        check("apfs encrypted info", "encrypted=yes" in str(einfo.get("volume_0")) and
+              "not supported" in str(einfo.get("volume_0")), str(einfo.get("volume_0")))
+        try:
+            efs.ls("/Locked")
+            check("apfs encrypted ls errors", False)
+        except RuntimeError as e:
+            check("apfs encrypted ls errors", "encrypted" in str(e) and "not supported" in str(e), str(e)[:90])
+
+        # plain resource fork (absolute offset table, type 10)
+        pfs = q.open(plainrsrc).filesystem()
+        want_p = b"plain resource fork payload " * 100
+        check("apfs plain rsrc", pfs.read_file("/Plain/plain_rsrc.txt") == want_p)
+        check("apfs plain rsrc stat", pfs.stat("/Plain/plain_rsrc.txt").size == len(want_p))
+        check("apfs plain rsrc range", pfs.read_range("/Plain/plain_rsrc.txt", 10, 50) == want_p[10:60])
+
+        # CLI against an APFS image
+        def cli(*a):
+            return _run([sys.executable, "-m", "qemu_fs_cli", *a], rc=True)
+
+        c, out = cli("ls", basic + ":/Data")
+        check("apfs cli ls", c == 0 and "hello.txt" in out and "docs" in out, out[:80])
+        c, out = cli("cat", basic + ":/Data/docs/readme.txt")
+        check("apfs cli cat", c == 0 and out == "readme in docs\n", out[:60])
+        c, out = cli("fsinfo", basic)
+        check("apfs cli fsinfo", c == 0 and "kind: apfs" in out and "Data" in out, out[:120])
+        c, out = cli("stat", basic + ":/Data/hello.txt")
+        check("apfs cli stat", c == 0 and "inode: 19" in out and "0644" in out, out[:100])
+        c, out = cli("xattr", basic + ":/Data/attrs.txt")
+        check("apfs cli xattr", c == 0 and "user.comment" in out and "user.large" in out, out[:100])
+        c, out = cli("getxattr", basic + ":/Data/attrs.txt", "user.comment")
+        check("apfs cli getxattr", c == 0 and out == "hello xattr", out[:40])
+        outdir = os.path.join(tmp, "extract")
+        c, out = cli("extract", basic, outdir, "--allow-symlinks", "--allow-absolute-symlinks")
+        ex = os.path.join(outdir, "Data")
+        ok = (c == 0 and os.path.isfile(os.path.join(ex, "hello.txt")) and
+              open(os.path.join(ex, "hello.txt"), "rb").read() == b"hello apfs\n" and
+              os.path.getsize(os.path.join(ex, "multi.bin")) == 7500 and
+              os.path.isfile(os.path.join(ex, "many", "f069.txt")) and
+              os.path.islink(os.path.join(ex, "link-rel")))
+        check("apfs cli extract", ok, out[-120:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
 def t_cli_bin():
     """The cargo binary must behave like the wheel CLI: same path forms, same
     --version, same --json and --mode handling.  Skipped when src/bin was never
@@ -4038,6 +4231,7 @@ def main():
     run(t_symlink_dotdot)
     run(t_ext4_name_limit)
     run(t_default_read_only)
+    run(t_apfs)
     run(t_cli)
     run(t_cli_bin)
     run(t_split_packages)

@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**A disk image filesystem tool** — read, write and format ext4/FAT/NTFS/EROFS/SquashFS *inside* qcow2, raw, vmdk and vhdx images, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
+**A disk image filesystem tool** — read, write and format ext4/FAT/NTFS/EROFS/SquashFS and read APFS *inside* qcow2, raw, vmdk and vhdx images, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
 
 ```python
 >>> from qemu_fs import open as qopen
@@ -28,7 +28,7 @@ The reference implementation is `qemu-src/` (a `git clone --depth 1` of QEMU mas
 
 - **12 image formats**: raw, qcow2 (v2/v3 — compressed clusters, extended L2, backing chains, snapshot metadata, cluster allocation + refcounts + COW writes), qcow (v1), vmdk (monolithicSparse / streamOptimized / flat), vdi, vpc (VHD fixed/dynamic), qed, bochs, cloop, dmg (UDIF), parallels, vhdx
 - **Partition tables**: MBR (including extended partition chains), GPT (type names, partition names, GUIDs)
-- **Filesystem read**: FAT12/16/32, ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks)
+- **Filesystem read**: FAT12/16/32, ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks), APFS (unencrypted volumes: directories, symlinks, xattrs, sparse/fragmented extents, multi-volume containers, sealed volumes, decmpfs compression; read-only)
 - **Filesystem write**: FAT, ext4, NTFS create file, mkdir, overwrite, delete (NTFS delete excluded); `import_tree` / `extract` move whole directory trees, preserving mode, mtime and symlinks on ext4 — no root, no FUSE
 - **Write protection**: writable opens use `flock` to keep out concurrent qemu-fs processes and `fcntl(F_GETLK)` to detect QEMU / qemu-img write locks; `backup=True` creates a sparse, atomic `.bak` on first write; journal replay on a read-only image happens on a temporary copy
 - **Native Python API**; **format ext4 / FAT12 / FAT16 / FAT32 from scratch**. The CLI is a separate distribution, [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
@@ -40,7 +40,7 @@ The reference implementation is `qemu-src/` (a `git clone --depth 1` of QEMU mas
 pip install qemu-fs            # library only
 pip install qemu-fs-cli        # optional: the qemu-fs command (depends on qemu-fs)
 
-# Build a wheel from source (Rust 1.75+)
+# Build a wheel from source (Rust 1.88+)
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
@@ -188,7 +188,7 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 | | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | Create/overwrite; mode/mtime persist on ext4 only and are ignored on FAT/NTFS |
 | | `.remove(path)` / `.unlink(path)` | Delete (FAT/ext4; NTFS reports unsupported) |
 | | `.symlink(path, target, mode=None, mtime=None)` `.import_tree(src_dir, dest=None)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | Directory tree ↔ image; on ext4 mode/mtime of files, directories and the root are preserved/restored, and symlinks are kept (FAT/NTFS have none). The return value is the count of files and symlinks; directories are created but not counted |
-| `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.nlink` `.mtime` `.link_target` `.to_dict()` | `mode` is an integer including type bits; `mtime` is a UTC string; `nlink` is the hard-link count, provided by ext only — `None` for FAT/NTFS/EROFS/SquashFS |
+| `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.nlink` `.mtime` `.link_target` `.to_dict()` | `mode` is an integer including type bits; `mtime` is a UTC string; `nlink` is the hard-link count, provided by ext and APFS — `None` for FAT/NTFS/EROFS/SquashFS |
 
 ## Command line
 
@@ -221,7 +221,7 @@ qemu-fs --json ls disk.img /
 
 Every command that takes a path accepts both forms: `image path` and `image:/path`; giving both is an error. `stat`/`xattr`/`getxattr` are read-only; `put`/`import-tree`/`mkdir`/`rm`/`link`/`setxattr`/`rmxattr` open the image writable.
 
-`put` **does not copy the host file's extended attributes by default**: if the source has xattrs it prints `not copied` on stderr; use `--preserve-xattr` to keep them (e.g. `security.selinux`), or `--xattr NAME=VALUE` to set one explicitly. Extended attributes on the image side are ext-only; FAT/NTFS report an error.
+`put` **does not copy the host file's extended attributes by default**: if the source has xattrs it prints `not copied` on stderr; use `--preserve-xattr` to keep them (e.g. `security.selinux`), or `--xattr NAME=VALUE` to set one explicitly. Extended attributes on the image side are supported by ext2/3/4 (read/write) and APFS (read-only); other formats report an error.
 
 `mkdir` is not idempotent: an existing target reports `ext already exists`; use a directory that does not exist in the image yet. Global options `--json`, `--allow-backing`, `-f/--format` go before the subcommand; `put` / `mkdir` open the image writable, `extract` is read-only. `--backup` is a one-shot semantic: if `.bak` already exists, further writes are refused — use another copy or move `.bak` away first. `put` supports `--mode` (e.g. `755`) and `--mtime` (Unix seconds).
 
@@ -254,7 +254,7 @@ Open the printed URL from another machine on the LAN. It supports directory list
 | dmg (UDIF) | ✅ | ✅ plist/blkx | ✅ | raw / zlib blocks | bzip2/lzfse blocks unsupported |
 | parallels | ✅ | ✅ | ✅ | v2/v3 header | differencing images unsupported |
 
-Partitions/filesystems: MBR, GPT, FAT12/16/32, ext2/3/4, NTFS, EROFS, SquashFS (LVM, exFAT and APFS are out of scope).
+Partitions/filesystems: MBR, GPT, FAT12/16/32, ext2/3/4, NTFS, EROFS, SquashFS, APFS (read-only; LVM and exFAT are out of scope).
 
 Filesystem read/write matrix:
 
@@ -265,6 +265,7 @@ Filesystem read/write matrix:
 | NTFS | ✅ | ✅ | ✅ | ❌ | allocates new INDX blocks when an index fills; delete needs B+ tree rebalancing and is not implemented; creation ignores mode/mtime |
 | EROFS | ✅ | ❌ | ❌ | ❌ | flat/inline/chunk, compact/extended inodes, LZ4 compression; read-only |
 | SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only, xattr tables not parsed |
+| APFS | ✅ | ❌ | ❌ | ❌ | unencrypted volumes; multiple volumes mounted under `/`, sealed volumes (hashed/header-less catalog + file-extent tree + integrity metadata), symlinks, xattrs (inline + data stream), sparse/fragmented extents, decmpfs compression (zlib, plain, LZVN/LZFSE, LZBITMAP); read-only; encrypted volumes are listed but unavailable; Fusion and snapshots unsupported |
 
 ## Architecture
 
@@ -274,7 +275,7 @@ qemu-fs-rs/
 │   ├── io.rs            # BlockDevice, FileDevice, SubDevice, flock/F_GETLK, endian helpers
 │   ├── format/          # one file per format, ported against QEMU block/*.c
 │   ├── partition.rs     # MBR / GPT
-│   ├── fs/              # fat.rs, ext.rs, ext_write.rs, erofs.rs, squashfs.rs, ntfs.rs, mkfs.rs, mod.rs
+│   ├── fs/              # fat.rs, ext.rs, ext_write.rs, erofs.rs, squashfs.rs, ntfs.rs, apfs.rs, mkfs.rs, mod.rs
 │   ├── py.rs            # PyO3 bindings
 │   ├── bin/qemu-fs.rs   # cargo CLI, same subcommands as the wheel CLI (driven directly by t_cli_bin)
 │   └── lib.rs
@@ -292,11 +293,11 @@ Every layer is a `BlockDevice`, so they stack arbitrarily: `qcow2 → partition 
 ## Tests
 
 ```bash
-python3 tests/make_images.py     # ext4 via mkfs.ext4 + debugfs; NTFS needs mkntfs/ntfscp
-python3 tests/test_all.py        # 751 passed, 0 failed; 764/0 with fsck.fat on PATH
+python3 tests/make_images.py     # ext4 via mkfs.ext4 + debugfs; NTFS needs mkntfs/ntfscp (APFS images are generated on the fly by tests/make_apfs.py)
+python3 tests/test_all.py        # 839 passed, 0 failed; 852/0 with fsck.fat on PATH
 ```
 
-Covers data reads for every format (compressed clusters, extended L2, backing chains), metadata, MBR/GPT, FAT/ext4/NTFS/SquashFS reads (cross-extent, cross-runlist, 80-entry indexed directories, four SquashFS compressors with a 300-entry directory), write round-trips for three filesystems, ext4 inline_data and htree, heavily fragmented files, dirty-volume journal replay, NTFS compressed streams and ADS, qcow2 snapshot COW / sparse L1 / multi-L1 / cross-refcount-block, plus what this release added: ext4 single-group/multi-group formatting (1 MiB…4 GiB, 1/8/32 block groups), FAT12/16/32 formatting and 2 MiB…256 MiB auto-selection, ext4↔FAT32/EROFS→FAT32 cross-format rewrites (return type, read/write, reopen, `e2fsck`/`fsck.fat`), qcow2 in-place formatting, `format_fs` force protection and `backup` trigger, ext4 xattr survival across overwrites and inline conversions, xattr API inline/external-block/shrink-back-to-inline and old-image feature-bit upgrade, `link()` shared inode and refusal branches, hard links with one inode and two names, qcow2 backup, `/dev/shm` space pre-check, `overwrite=True` keeping the old target, ext/EROFS capabilities, and the existing extract whole-tree preflight, host symlink replacement policy, GBK decoding, friendly `create(str)` error, mode/mtime, strict out-of-bounds reads, dual partition, flock, replay copy and `.bak` cases.
+Covers data reads for every format (compressed clusters, extended L2, backing chains), metadata, MBR/GPT, FAT/ext4/NTFS/SquashFS/APFS reads (cross-extent, cross-runlist, 80-entry indexed directories, four SquashFS compressors with a 300-entry directory, generated APFS unsealed/sealed/multi-volume/encrypted images with xattrs, symlinks and decmpfs compression), write round-trips for three filesystems, ext4 inline_data and htree, heavily fragmented files, dirty-volume journal replay, NTFS compressed streams and ADS, qcow2 snapshot COW / sparse L1 / multi-L1 / cross-refcount-block, plus what this release added: ext4 single-group/multi-group formatting (1 MiB…4 GiB, 1/8/32 block groups), FAT12/16/32 formatting and 2 MiB…256 MiB auto-selection, ext4↔FAT32/EROFS→FAT32 cross-format rewrites (return type, read/write, reopen, `e2fsck`/`fsck.fat`), qcow2 in-place formatting, `format_fs` force protection and `backup` trigger, ext4 xattr survival across overwrites and inline conversions, xattr API inline/external-block/shrink-back-to-inline and old-image feature-bit upgrade, `link()` shared inode and refusal branches, hard links with one inode and two names, qcow2 backup, `/dev/shm` space pre-check, `overwrite=True` keeping the old target, ext/EROFS capabilities, and the existing extract whole-tree preflight, host symlink replacement policy, GBK decoding, friendly `create(str)` error, mode/mtime, strict out-of-bounds reads, dual partition, flock, replay copy and `.bak` cases.
 
 Robustness: the repo ships three layers of fuzzing, all demanding that "a malformed image may only raise — never panic, read out of bounds, or allocate huge memory".
 
@@ -323,6 +324,7 @@ Write paths are cross-checked with external tools: `fsck.fat -n`, `e2fsck -fn`, 
 - **Do not write the same image as QEMU**: the library detects an existing holder at open time via `flock` + `F_GETLK` and refuses, but it does not coordinate writes with QEMU; QEMU started after the library has opened the image may still grab the lock — close QEMU first.
 - **ext4 sparse files**: the logical size may exceed the volume size; `stat().size` agrees with `read_range()`, and blocks past the volume read as zero; `read_file()` errors on files over 1 GiB — use `read_range()`/`open()` instead.
 - **SquashFS boundaries**: directory streams are capped at 64 MiB; lzma/lzo compression is explicitly reported as unsupported at `open()`; `extract()` handles regular files, directories and symlinks only and errors on fifo/device nodes; xattr tables are not parsed.
+- **APFS boundaries**: read-only — every mutation raises `apfs: filesystem is read-only`. Encrypted volumes are listed in the top-level directory but raise `apfs: volume '...' is encrypted; encrypted APFS volumes are not supported` when accessed (no decryption is attempted). Fusion containers, snapshots and volume groups beyond the system-root inode marker are not handled. LZVN/LZFSE decompression uses `ferrosys-lzfse`, but the generated test fixtures only cover zlib, plain and LZBITMAP compression (no LZVN/LZFSE compressor exists in the test environment).
 - **Streaming reads**: `fs.read_range(path, offset, length)` fetches only the blocks covering that range; `with fs.open(path) as f:` yields a `File` supporting `read(n)` (default 1 MiB, sliced internally at 1 MiB), `seek`/`tell`, `chunks(n)`, iteration, and `stream(path, chunk_size)`. ext4 resolves by extent (including indirect blocks), FAT walks the cluster chain skipping unrelated clusters, NTFS walks the $DATA runlist, and EROFS uncompressed layouts are read block-by-block; EROFS compressed inodes and NTFS compressed streams still decode the whole file before slicing (compression units are not independently addressable).
 - **`read_file()` still materialises the whole file**: reading a 3.9 GB `vmlinux` takes 3.9 GB of RAM; `extract()` is also whole-file-per-entry for now. For large files, use `open()`/`stream()` and write to disk yourself.
 

@@ -505,7 +505,7 @@ impl Filesystem {
     }
 
     /// Extended attribute names on `path` (`["security.selinux"]`).
-    /// ext2/3/4 only; FAT/NTFS raise RuntimeError.
+    /// ext2/3/4 and APFS (read-only); other formats raise RuntimeError.
     fn listxattr(&self, path: &str) -> PyResult<Vec<String>> {
         self.fs.list_xattr(path).map_err(err)
     }

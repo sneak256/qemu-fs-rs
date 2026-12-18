@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "qemu-fs"
-version = "1.5.1"
-description = "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - no root, no mount, no FUSE."
+version = "1.6.0"
+description = "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the ext4/FAT/NTFS/EROFS/SquashFS/APFS filesystems inside them (APFS read-only) - no root, no mount, no FUSE."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "GPL-2.0-or-later" }

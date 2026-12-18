@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.0
+
+New: **read-only APFS (Apple File System) parsing**, so iOS/iPadOS/macOS disk images can be browsed with `ls`, `cat`, `stat`, `xattr`, `extract`, `qfs_http.py` and the Python API. APFS was previously listed as out of scope.
+
+- Container detection at offset `0x20` (`NXSB`), 4 KiB–64 KiB blocks, checkpoint/volume superblocks, container object map, per-volume object map and B-trees (both fixed-KV and variable-KV, physical and virtual, single- and multi-level). Multiple volumes are presented as directories under `/`; an invalid volume name is sanitised (`/` → `_`, empty/`.`/`..` → `volume{i}`) and duplicate names get a `#k` suffix.
+- Read path: directories (including case-insensitive and normalisation-insensitive hashed directory records), regular files, symlinks (relative, directory and container-absolute targets resolved against the volume root), sparse files and fragmented extents, xattrs (embedded and data-stream backed), 64-bit inode numbers, nanosecond mtimes and Unix modes.
+- Sealed volumes: header-less hashed catalog B-trees with 40-byte index values (`child offset + SHA-256`), the physical file-extent tree (`fext`) and integrity metadata objects are read; the volume is reported as `sealed=yes` in `fsinfo`. Hashes are not verified.
+- Transparent decmpfs decompression: zlib (inline and resource fork), plain/uncompressed (inline and absolute resource fork), LZVN and LZFSE (via `ferrosys-lzfse`), and LZBITMAP (via `zbitmap`), for both inline and resource-fork forms. Test fixtures generate zlib, plain and LZBITMAP files; LZVN/LZFSE code paths are implemented but not covered by generated fixtures (no compressor in the test environment).
+- Encrypted volumes are listed but reported unavailable (`apfs: volume '...' is encrypted; encrypted APFS volumes are not supported`); no decryption is attempted. Fusion containers and snapshots are not handled. All write operations raise `apfs: filesystem is read-only`; xattr mutation is likewise rejected.
+- New dependencies: `ferrosys-lzfse = "0.9"` (requires Rust 1.88, so the documented MSRV moves from 1.75 to 1.88) and `zbitmap = "0.1"`.
+- New `tests/make_apfs.py`: a dependency-free Python generator that writes unsealed, sealed, multi-volume (1 GiB sparse, duplicate volume names with different normalisation modes), encrypted and plain-resource-fork APFS images; the unsealed, sealed and multi-volume images pass `apfsck` from apfsprogs. New `t_apfs` test covers the Python API, read-only rejections, compressed files, xattrs, symlinks, the CLI (`ls`/`cat`/`fsinfo`/`stat`/`xattr`/`getxattr`/`extract`) and all generated images.
+
 ## 1.5.1
 
 Small follow-up to the 1.5.0 split; nothing changes for existing commands.
