@@ -208,6 +208,18 @@ Every command that takes a path accepts both forms: `image path` and `image:/pat
 
 `mkdir` is not idempotent: an existing target reports `ext already exists`; use a directory that does not exist in the image yet. Global options `--json`, `--allow-backing`, `-f/--format` go before the subcommand; `put` / `mkdir` open the image writable, `extract` is read-only. `--backup` is a one-shot semantic: if `.bak` already exists, further writes are refused — use another copy or move `.bak` away first. `put` supports `--mode` (e.g. `755`) and `--mtime` (Unix seconds).
 
+## Serve an image over HTTP
+
+`examples/qfs_http.py` serves the files inside an image over the network, like `python -m http.server` for the image's contents:
+
+```bash
+python3 examples/qfs_http.py disk.qcow2                 # http://<this-machine>:8000/
+python3 examples/qfs_http.py disk.qcow2 -b 0.0.0.0 -p 8000
+python3 examples/qfs_http.py dual.img --partition 2
+```
+
+Open the printed URL from another machine on the LAN. It supports directory listings, file downloads (with `Range`), and resolves symlinks inside the image; GET/HEAD only, never writes. There is no authentication — anyone who can reach the port can read the image's files.
+
 ## Format support matrix
 
 | Format | Probe | Metadata | Read data | Compression / special | Notes |
@@ -253,7 +265,7 @@ qemu-fs-rs/
 ├── tests/
 │   ├── make_images.py, make_qcow2.py, make_qcow2_variants.py
 │   └── test_all.py
-├── examples/demo.py
+├── examples/            # demo.py, qfs_http.py (read-only HTTP file browser)
 └── docs/qemu-mapping.md
 ```
 

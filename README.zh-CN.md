@@ -208,6 +208,18 @@ qemu-fs --json ls disk.img /
 
 `mkdir` 不是幂等的：目标已存在会报 `ext already exists`；示例路径请换成镜像里不存在的目录。全局选项 `--json`、`--allow-backing`、`-f/--format` 放在子命令前；`put` / `mkdir` 会以可写方式打开镜像，`extract` 只读。`--backup` 是“一次生成”的语义：`.bak` 已存在时会拒绝再次写入，第二次操作请换一个副本或先移走 `.bak`。`put` 支持 `--mode`（如 `755`）与 `--mtime`（Unix 秒）。
 
+## 通过 HTTP 浏览镜像
+
+`examples/qfs_http.py` 把镜像里的文件通过 HTTP 提供出来，相当于 `python -m http.server` 的镜像版：
+
+```bash
+python3 examples/qfs_http.py disk.qcow2                 # http://<本机>:8000/
+python3 examples/qfs_http.py disk.qcow2 -b 0.0.0.0 -p 8000
+python3 examples/qfs_http.py dual.img --partition 2
+```
+
+把打印出的地址给局域网里其他机器打开即可。支持目录列表、带 `Range` 的文件下载，符号链接在镜像内部解析；只支持 GET/HEAD，不写入。没有鉴权——能连上端口的人都能读镜像里的文件。
+
 ## 格式支持矩阵
 
 | 格式 | 探测 | 元数据 | 读数据 | 压缩/特殊 | 说明 |
@@ -253,7 +265,7 @@ qemu-fs-rs/
 ├── tests/
 │   ├── make_images.py、make_qcow2.py、make_qcow2_variants.py
 │   └── test_all.py
-├── examples/demo.py
+├── examples/            # demo.py、qfs_http.py（只读 HTTP 文件浏览）
 └── docs/qemu-mapping.md
 ```
 
