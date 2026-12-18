@@ -1,6 +1,6 @@
 [package]
 name = "qemu-fs"
-version = "1.4.2"
+version = "1.5.0"
 edition = "2021"
 description = "Disk image filesystem tool: read, write and format ext4, FAT, NTFS, EROFS and SquashFS inside qcow2, raw, vmdk and vhdx images - no root, no mount, no FUSE"
 documentation = "https://github.com/sneak256/qemu-fs-rs#readme"

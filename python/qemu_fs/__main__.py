@@ -1,5 +1,15 @@
+"""The CLI moved out of the library into the separate ``qemu-fs-cli`` package."""
 import sys
 
-from .cli import main
 
-sys.exit(main())
+def _main():
+    sys.stderr.write(
+        "qemu-fs: the command line front-end is no longer bundled with the qemu-fs library.\n"
+        "Install it separately:  pip install qemu-fs-cli\n"
+        "Then run:               qemu-fs --help   (or: python -m qemu_fs_cli --help)\n"
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

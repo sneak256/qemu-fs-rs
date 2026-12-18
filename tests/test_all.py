@@ -3664,14 +3664,14 @@ def t_cli():
     import io
     import shutil as _sh
     import tempfile
-    from qemu_fs import cli as climod
+    from qemu_fs_cli import cli as climod
 
     tmp = tempfile.mkdtemp(prefix="qfscli")
     img = os.path.join(tmp, "t.img")
     _sh.copyfile(os.path.join(IMG, "ext4.img"), img)
 
     def cli(*a):
-        return _run([sys.executable, "-m", "qemu_fs.cli", *a], rc=True)
+        return _run([sys.executable, "-m", "qemu_fs_cli", *a], rc=True)
 
     code, out = cli("--help")
     flat = " ".join(out.split())  # argparse wraps the description
@@ -3826,7 +3826,7 @@ def t_target_forms():
     print("cli target forms")
     import shutil as _sh
     import tempfile
-    from qemu_fs.cli import _split_target
+    from qemu_fs_cli.cli import _split_target
 
     check("split on :/", _split_target("a.img:/etc") == ("a.img", "/etc"))
     check("bare colon kept", _split_target("weird:name.img") == ("weird:name.img", None))
@@ -3842,7 +3842,7 @@ def t_target_forms():
         _sh.copyfile(os.path.join(IMG, "ext4.img"), odd)
 
         def cli(*a):
-            return _run([sys.executable, "-m", "qemu_fs.cli", *a], rc=True)
+            return _run([sys.executable, "-m", "qemu_fs_cli", *a], rc=True)
 
         c, out = cli("info", odd)
         check("cli info opens colon file name", c == 0 and "format: raw" in out, out.strip()[:80])
@@ -3903,6 +3903,35 @@ def t_cli_bin():
         check("bin xattr missing path errors", c != 0, out.strip()[:60])
     finally:
         _sh.rmtree(tmp, ignore_errors=True)
+
+
+def t_split_packages():
+    """The CLI is a separate distribution (qemu-fs-cli) that depends on qemu-fs;
+    the library wheel must not ship a CLI module or a console script."""
+    print("packaging split")
+    import importlib.metadata as im
+
+    try:
+        from qemu_fs_cli import cli as _c
+        check("qemu_fs_cli imports", callable(_c.main))
+    except Exception as e:
+        check("qemu_fs_cli imports", False, str(e))
+    try:
+        import qemu_fs.cli  # noqa: F401
+        no_cli = False
+    except ImportError:
+        no_cli = True
+    check("qemu_fs has no cli module", no_cli)
+    dist_ep = [ep.name for ep in im.distribution("qemu-fs").entry_points
+               if ep.group == "console_scripts"]
+    check("qemu-fs distribution has no console script", "qemu-fs" not in dist_ep, str(dist_ep))
+    cli_ep = [ep for ep in im.distribution("qemu-fs-cli").entry_points
+              if ep.group == "console_scripts" and ep.name == "qemu-fs"]
+    check("qemu-fs-cli provides qemu-fs script", len(cli_ep) == 1)
+    req = [r for r in (im.requires("qemu-fs-cli") or []) if r.lower().startswith("qemu-fs")]
+    check("qemu-fs-cli depends on qemu-fs", bool(req), str(req))
+    c, out = _run([sys.executable, "-m", "qemu_fs"], rc=True)
+    check("python -m qemu_fs points to qemu-fs-cli", c != 0 and "qemu-fs-cli" in out, out.strip()[:90])
 
 
 def main():
@@ -4009,6 +4038,7 @@ def main():
     run(t_default_read_only)
     run(t_cli)
     run(t_cli_bin)
+    run(t_split_packages)
     run(t_target_forms)
     run(t_write_rollback)
     run(t_errors)

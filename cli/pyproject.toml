@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qemu-fs-cli"
+version = "1.5.0"
+description = "Command line front-end for qemu-fs: browse and edit disk images (qcow2, raw, vmdk, vhdx) and the ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - no root, no mount, no FUSE."
+readme = "README.md"
+requires-python = ">=3.8"
+license = "GPL-2.0-or-later"
+keywords = [
+  "qcow2", "disk-image", "ext4", "fat32", "ntfs", "erofs", "squashfs",
+  "android", "termux", "no-root", "fuse", "forensics", "cli",
+]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Intended Audience :: Developers",
+  "Environment :: Console",
+  "Topic :: System :: Filesystems",
+  "Topic :: Utilities",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+]
+dependencies = ["qemu-fs>=1.5.0"]
+
+[project.urls]
+Homepage = "https://github.com/sneak256/qemu-fs-rs"
+Repository = "https://github.com/sneak256/qemu-fs-rs"
+Changelog = "https://github.com/sneak256/qemu-fs-rs/blob/main/CHANGELOG.md"
+Issues = "https://github.com/sneak256/qemu-fs-rs/issues"
+
+[project.scripts]
+qemu-fs = "qemu_fs_cli.cli:main"
+
+[tool.setuptools]
+packages = ["qemu_fs_cli"]

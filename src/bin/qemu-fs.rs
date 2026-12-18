@@ -394,7 +394,7 @@ fn main() -> ExitCode {
         return usage();
     }
     if args[0] == "--version" || args[0] == "-V" {
-        println!("qemu-fs {}", qemu_fs::VERSION);
+        println!("qemu-fs {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let cmd = args[0].as_str();
@@ -422,7 +422,7 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--version" => {
-                println!("qemu-fs {}", qemu_fs::VERSION);
+                println!("qemu-fs {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             "--json" => {

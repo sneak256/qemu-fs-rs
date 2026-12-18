@@ -31,17 +31,20 @@ b'ro.product.model=Pixel'
 - **文件系统读**：FAT12/16/32、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、SquashFS 4.0（gzip/xz/lz4/zstd、fragment、稀疏块、符号链接，只读）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）
 - **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除（NTFS 删除除外）；`import_tree` / `extract` 整目录搬运，ext4 透传权限、mtime 与符号链接，不需要 root、不需要 FUSE
 - **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 在首次写入时生成稀疏、原子的 `.bak`；只读镜像回放日志自动在临时副本上做
-- **Python 原生 API + 随 wheel 安装的 CLI**；**可从零格式化 ext4 / FAT12 / FAT16 / FAT32**
+- **Python 原生 API**；**可从零格式化 ext4 / FAT12 / FAT16 / FAT32**。命令行工具是独立分发包 [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
 - 纯 Rust 核心，无运行时依赖
 
 ## 安装
 
 ```bash
+pip install qemu-fs            # 只装库
+pip install qemu-fs-cli        # 可选：qemu-fs 命令（依赖 qemu-fs）
+
 # 从源码构建 wheel（需要 Rust 1.75+）
 cd qemu-fs-rs
 python3 -m pip install maturin
 python3 -m maturin build --release -o dist
-python3 -m pip install dist/qemu_fs-1.1.0-cp38-abi3-manylinux_2_34_x86_64.whl
+python3 -m pip install dist/qemu_fs-*.whl
 
 # 开发模式（先建 venv，maturin develop 需要虚拟环境）
 python3 -m venv .venv && . .venv/bin/activate
@@ -49,7 +52,7 @@ python3 -m pip install maturin
 python3 -m maturin develop --release
 ```
 
-wheel 目前只构建 `manylinux_2_34 x86_64`；Debian 11 / RHEL 8、macOS、Windows、arm64 需要自行从源码构建。安装后 `qemu-fs` 和 `python3 -m qemu_fs` 都可用。
+wheel 目前只构建 `manylinux_2_34 x86_64`；Debian 11 / RHEL 8、macOS、Windows、arm64 需要自行从源码构建。`pip install qemu-fs` 只装 Python 库，不带命令行脚本；命令行工具在独立分发包 `qemu-fs-cli` 里（`pip install qemu-fs-cli`，依赖 `qemu-fs`），提供 `qemu-fs` 命令与 `python3 -m qemu_fs_cli`。`src/bin` 下的 Rust 二进制提供同一套命令。
 
 ## 快速开始
 
@@ -177,6 +180,8 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 
 ## 命令行
 
+由独立包 `qemu-fs-cli` 提供（`pip install qemu-fs-cli`）。
+
 ```bash
 qemu-fs --version
 qemu-fs probe disk.qcow2
@@ -261,7 +266,8 @@ qemu-fs-rs/
 │   ├── py.rs            # PyO3 绑定
 │   ├── bin/qemu-fs.rs   # cargo 版 CLI，与 wheel 版同一套子命令（t_cli_bin 直接测它）
 │   └── lib.rs
-├── python/qemu_fs/      # wheel 内 Python 包：__init__.py、cli.py、__main__.py
+├── python/qemu_fs/      # qemu-fs wheel 内 Python 包：__init__.py、__main__.py
+├── cli/                 # 独立分发包 qemu-fs-cli：pyproject.toml、qemu_fs_cli/cli.py
 ├── tests/
 │   ├── make_images.py、make_qcow2.py、make_qcow2_variants.py
 │   └── test_all.py

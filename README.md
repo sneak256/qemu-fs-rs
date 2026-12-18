@@ -31,12 +31,15 @@ The reference implementation is `qemu-src/` (a `git clone --depth 1` of QEMU mas
 - **Filesystem read**: FAT12/16/32, ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks)
 - **Filesystem write**: FAT, ext4, NTFS create file, mkdir, overwrite, delete (NTFS delete excluded); `import_tree` / `extract` move whole directory trees, preserving mode, mtime and symlinks on ext4 — no root, no FUSE
 - **Write protection**: writable opens use `flock` to keep out concurrent qemu-fs processes and `fcntl(F_GETLK)` to detect QEMU / qemu-img write locks; `backup=True` creates a sparse, atomic `.bak` on first write; journal replay on a read-only image happens on a temporary copy
-- **Native Python API + a CLI installed with the wheel**; **format ext4 / FAT12 / FAT16 / FAT32 from scratch**
+- **Native Python API**; **format ext4 / FAT12 / FAT16 / FAT32 from scratch**. The CLI is a separate distribution, [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
 - Pure Rust core, no runtime dependencies
 
 ## Installation
 
 ```bash
+pip install qemu-fs            # library only
+pip install qemu-fs-cli        # optional: the qemu-fs command (depends on qemu-fs)
+
 # Build a wheel from source (Rust 1.75+)
 cd qemu-fs-rs
 python3 -m pip install maturin
@@ -49,7 +52,7 @@ python3 -m pip install maturin
 python3 -m maturin develop --release
 ```
 
-The wheel is currently built for `manylinux_2_34 x86_64` only; Debian 11 / RHEL 8, macOS, Windows and arm64 need a build from source. After installation both `qemu-fs` and `python3 -m qemu_fs` are available.
+The wheel is currently built for `manylinux_2_34 x86_64` only; Debian 11 / RHEL 8, macOS, Windows and arm64 need a build from source. Installing `qemu-fs` gives you the Python library only — no console script. The command-line tool lives in its own package, `qemu-fs-cli` (`pip install qemu-fs-cli`), which depends on `qemu-fs` and installs the `qemu-fs` command (also `python3 -m qemu_fs_cli`). The Rust binary under `src/bin` mirrors the same commands for cargo builds.
 
 ## Quick start
 
@@ -177,6 +180,8 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 
 ## Command line
 
+Installed by the separate `qemu-fs-cli` package (`pip install qemu-fs-cli`).
+
 ```bash
 qemu-fs --version
 qemu-fs probe disk.qcow2
@@ -261,7 +266,8 @@ qemu-fs-rs/
 │   ├── py.rs            # PyO3 bindings
 │   ├── bin/qemu-fs.rs   # cargo CLI, same subcommands as the wheel CLI (driven directly by t_cli_bin)
 │   └── lib.rs
-├── python/qemu_fs/      # Python package inside the wheel: __init__.py, cli.py, __main__.py
+├── python/qemu_fs/      # Python package inside the qemu-fs wheel: __init__.py, __main__.py
+├── cli/                 # separate qemu-fs-cli distribution: pyproject.toml, qemu_fs_cli/cli.py
 ├── tests/
 │   ├── make_images.py, make_qcow2.py, make_qcow2_variants.py
 │   └── test_all.py

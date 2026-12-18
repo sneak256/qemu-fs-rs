@@ -1069,7 +1069,7 @@ fn supported_formats() -> Vec<&'static str> {
 
 #[pyfunction]
 fn version() -> &'static str {
-    crate::VERSION
+    env!("CARGO_PKG_VERSION")
 }
 
 /// Wrap a bytes-like object as a read-only raw image (no format probing).
@@ -1099,6 +1099,6 @@ fn qemu_fs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(probe, m)?)?;
     m.add_function(wrap_pyfunction!(supported_formats, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
-    m.add("__version__", crate::VERSION)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

@@ -1,8 +1,10 @@
-"""Command line front-end shipped inside the wheel.
+"""Command line front-end for qemu-fs.
 
-The Rust binary under src/bin is for cargo installs; this module mirrors the
-same commands on top of the Python extension so `pip install` gives a working
-`qemu-fs` command with no extra build step.
+This lives in its own distribution, ``qemu-fs-cli``, which depends on the
+``qemu-fs`` library: installing the library does not put a CLI on your PATH,
+installing ``qemu-fs-cli`` gives you the ``qemu-fs`` command (and
+``python -m qemu_fs_cli``).  The Rust binary under src/bin mirrors the same
+commands for cargo installs.
 
 Every path-taking command accepts two spellings:
 

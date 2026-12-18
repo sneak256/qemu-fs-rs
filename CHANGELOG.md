@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0
+
+Packaging change: the CLI is now its own distribution that depends on the library.
+
+- **Breaking**: `qemu-fs` is library-only. The wheel no longer ships `qemu_fs.cli`, the `qemu-fs` console script, or `python -m qemu_fs`; running `python -m qemu_fs` now prints a one-line hint and exits non-zero.
+- New package **`qemu-fs-cli`** (`pip install qemu-fs-cli`), in `cli/` of the same repository. It depends on `qemu-fs>=1.5.0` and installs the same `qemu-fs` command plus `python -m qemu_fs_cli`. Subcommands, options and output are unchanged.
+- The Rust binary under `src/bin` still builds from the main crate and mirrors the same commands.
+- New example `examples/qfs_http.py`: read-only HTTP file browser for a disk image (`python3 examples/qfs_http.py disk.qcow2`), like `python -m http.server` for the image's contents — directory listings, streaming downloads with `Range`, `--partition`, symlinks resolved inside the image.
+- Tests: `t_cli` / `t_target_forms` invoke `python -m qemu_fs_cli`; new `t_split_packages` checks that `qemu-fs` ships no `cli` module and no console script, that `qemu-fs-cli` declares the dependency and the `qemu-fs` entry point, and that `python -m qemu_fs` points at the new package.
+
 ## 1.4.2.1
 
 Documentation only; no code changes from 1.4.2.

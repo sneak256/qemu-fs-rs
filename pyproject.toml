@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "qemu-fs"
-version = "1.4.2.1"
+version = "1.5.0"
 description = "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the ext4/FAT/NTFS/EROFS/SquashFS filesystems inside them - no root, no mount, no FUSE."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -31,8 +31,6 @@ Repository = "https://github.com/sneak256/qemu-fs-rs"
 Changelog = "https://github.com/sneak256/qemu-fs-rs/blob/main/CHANGELOG.md"
 Issues = "https://github.com/sneak256/qemu-fs-rs/issues"
 
-[project.scripts]
-qemu-fs = "qemu_fs.cli:main"
 
 [tool.maturin]
 features = ["pyo3"]

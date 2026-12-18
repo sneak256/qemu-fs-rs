@@ -29,3 +29,6 @@
 __pycache__/
 *.pyc
 /tests/images/_jc_*.txt
+dist-cli/
+cli/build/
+*.egg-info/
