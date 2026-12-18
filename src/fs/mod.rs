@@ -33,9 +33,12 @@ pub struct UnifiedEntry {
     pub is_symlink: bool,
     pub size: u64,
     pub mode: u16,
-    /// 32-bit view of the filesystem inode number; may collide for nids
-    /// above 2^32, so never use it as a unique key.
+    /// 32-bit view of the filesystem inode number, kept for compatibility;
+    /// may collide for inode numbers above 2^32, so never use it as a key.
     pub inode: u32,
+    /// Full-width inode number (`inode` is its low 32 bits).  APFS system
+    /// volumes in a volume group use 64-bit inode numbers.
+    pub inode64: u64,
     pub mtime: u64,
     pub link_target: Option<String>,
     /// Hard link count.  Only ext exposes it; FAT has no hard links and the
@@ -915,6 +918,7 @@ impl FsKind {
                     size: e.size,
                     mode: if e.is_dir { 0o040755 } else { 0o100644 },
                     inode: e.start_cluster,
+                    inode64: e.start_cluster as u64,
                     mtime: 0,
                     link_target: None,
                     nlink: None,
@@ -931,6 +935,7 @@ impl FsKind {
                     size: e.size,
                     mode: e.mode,
                     inode: e.inode,
+                    inode64: e.inode as u64,
                     mtime: e.mtime as u64,
                     link_target: e.link_target,
                     nlink: Some(e.nlink),
@@ -948,6 +953,7 @@ impl FsKind {
                         size: it.size,
                         mode: if it.is_dir { 0o040755 } else { 0o100644 },
                         inode: it.mft_ref as u32,
+                        inode64: it.mft_ref,
                         mtime: 0,
                         link_target: None,
                         nlink: None,
@@ -966,6 +972,7 @@ impl FsKind {
                     size: x.size,
                     mode: x.mode,
                     inode: x.inode,
+                    inode64: x.inode as u64,
                     mtime: x.mtime,
                     link_target: x.link_target,
                     nlink: None,
@@ -1140,6 +1147,7 @@ impl FsKind {
                     size: e.size,
                     mode: if e.is_dir { 0o040755 } else { 0o100644 },
                     inode: e.start_cluster,
+                    inode64: e.start_cluster as u64,
                     mtime: 0,
                     link_target: None,
                     nlink: None,
@@ -1155,6 +1163,7 @@ impl FsKind {
                     size: e.size,
                     mode: e.mode,
                     inode: e.inode,
+                    inode64: e.inode as u64,
                     mtime: e.mtime as u64,
                     link_target: e.link_target,
                     nlink: Some(e.nlink),
@@ -1171,6 +1180,7 @@ impl FsKind {
                     size: m.size,
                     mode: if m.is_dir { 0o040755 } else { 0o100644 },
                     inode: m.mft_ref as u32,
+                    inode64: m.mft_ref,
                     mtime: m.mtime as u64,
                     link_target: None,
                     nlink: None,
@@ -1186,6 +1196,7 @@ impl FsKind {
                     size: x.size,
                     mode: x.mode,
                     inode: x.inode,
+                    inode64: x.inode as u64,
                     mtime: x.mtime,
                     link_target: x.link_target,
                     nlink: None,
@@ -1238,11 +1249,17 @@ impl FsKind {
                 ("mtime", false), ("rename", false),
                 ("xattr", false), ("link", false),
             ],
-            FsKind::Squashfs(_) | FsKind::Apfs(_) => vec![
+            FsKind::Squashfs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
                 ("remove", false), ("symlink", false), ("chmod", false),
                 ("mtime", false), ("rename", false),
                 ("xattr", false), ("link", false),
+            ],
+            FsKind::Apfs(_) => vec![
+                ("read", true), ("write", false), ("create", false), ("mkdir", false),
+                ("remove", false), ("symlink", false), ("chmod", false),
+                ("mtime", false), ("rename", false),
+                ("xattr", true), ("link", false),
             ],
         }
     }

@@ -22,14 +22,16 @@ pub fn parse(dev: &Arc<dyn BlockDevice>) -> Vec<Partition> {
         Ok(v) => v,
         Err(_) => return out,
     };
-    if mbr[510] != 0x55 || mbr[511] != 0xaa {
-        return out;
-    }
-    // GPT?
+    // GPT?  Check the protective/primary GPT header at LBA 1 before
+    // insisting on an MBR boot signature: UDIF DMG images made by hdiutil
+    // leave sector 0 zeroed (no 0x55AA) and store the GPT header at LBA 1.
     if let Ok(hdr) = read_vec(&**dev, 512, 512) {
         if &hdr[0..8] == b"EFI PART" {
             return parse_gpt(dev, &hdr);
         }
+    }
+    if mbr[510] != 0x55 || mbr[511] != 0xaa {
+        return out;
     }
     let mut idx = 0usize;
     for i in 0..4 {

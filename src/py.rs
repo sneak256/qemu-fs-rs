@@ -77,7 +77,7 @@ pub struct Entry {
     pub size: u64,
     #[pyo3(get)]
     pub mode: u16,
-    pub inode: u32,
+    pub inode64: u64,
     #[pyo3(get)]
     pub mtime: String,
     #[pyo3(get)]
@@ -90,12 +90,19 @@ pub struct Entry {
 
 #[pymethods]
 impl Entry {
-    /// 32-bit view of the filesystem inode number. Nids above 2^32 are
-    /// truncated and can collide, so this is only for display/compatibility,
-    /// never a unique key.
+    /// 32-bit view of the filesystem inode number (low 32 bits of
+    /// `inode64`).  Inode numbers above 2^32 are truncated and can collide,
+    /// so this is only for display/compatibility, never a unique key.
     #[getter]
     fn inode(&self) -> u32 {
-        self.inode
+        self.inode64 as u32
+    }
+
+    /// Full 64-bit inode number.  APFS system volumes in a volume group use
+    /// inode numbers with bit 59 set.
+    #[getter]
+    fn inode64(&self) -> u64 {
+        self.inode64
     }
 
     fn __repr__(&self) -> String {
@@ -120,7 +127,8 @@ impl Entry {
         d.set_item("is_symlink", self.is_symlink)?;
         d.set_item("size", self.size)?;
         d.set_item("mode", format!("{:o}", self.mode))?;
-        d.set_item("inode", self.inode)?;
+        d.set_item("inode", self.inode64 as u32)?;
+        d.set_item("inode64", self.inode64)?;
         d.set_item("mtime", &self.mtime)?;
         d.set_item("link_target", &self.link_target)?;
         d.set_item("nlink", self.nlink)?;
@@ -137,7 +145,7 @@ impl From<fs::UnifiedEntry> for Entry {
             is_symlink: e.is_symlink,
             size: e.size,
             mode: e.mode,
-            inode: e.inode,
+            inode64: e.inode64,
             mtime: fmt_ts(e.mtime),
             link_target: e.link_target,
             nlink: e.nlink,

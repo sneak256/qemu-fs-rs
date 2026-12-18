@@ -49,6 +49,7 @@ def _entry(e):
         "size": e.size,
         "mode": e.mode,
         "inode": e.inode,
+        "inode64": getattr(e, "inode64", e.inode),
         "nlink": getattr(e, "nlink", None),
         "mtime": e.mtime,
         "link_target": getattr(e, "link_target", None),
@@ -281,7 +282,7 @@ def _cmd_stat(args):
     kind = "dir" if d["is_dir"] else ("symlink" if d["is_symlink"] else "file")
     print(f"path:  {d['path']}")
     print(f"type:  {kind}")
-    print(f"inode: {d['inode']}")
+    print(f"inode: {d.get('inode64', d['inode'])}")
     nlink = d["nlink"]
     print(f"nlink: {nlink if nlink is not None else 'n/a'}")
     print(f"mode:  {d['mode'] & 0o7777:04o}")

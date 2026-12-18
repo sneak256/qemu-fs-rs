@@ -1,6 +1,6 @@
 [package]
 name = "qemu-fs"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 description = "Disk image filesystem tool: read, write and format ext4, FAT, NTFS, EROFS, SquashFS and APFS inside qcow2, raw, vmdk and vhdx images - no root, no mount, no FUSE"
 documentation = "https://github.com/sneak256/qemu-fs-rs#readme"
@@ -19,6 +19,8 @@ pyo3 = { version = "0.23", features = ["extension-module", "abi3-py38"], optiona
 flate2 = "1.0"
 ferrosys-lzfse = "0.9"
 zbitmap = "0.1"
+unicode-normalization = "0.1"
+unicode-casefold = "0.2"
 lz4_flex = "0.11"
 xz2 = { version = "0.1", features = ["static"] }
 zstd = "0.13"

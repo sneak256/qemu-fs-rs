@@ -16,6 +16,8 @@
 
 use crate::fs::UnifiedEntry;
 use crate::io::*;
+use unicode_casefold::UnicodeCaseFold;
+use unicode_normalization::UnicodeNormalization;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -47,7 +49,6 @@ const APFS_TYPE_DIR_REC: u64 = 9;
 
 const ROOT_DIR_INO_NUM: u64 = 2;
 
-const APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE: u64 = 0x10;
 const APFS_INCOMPAT_CASE_INSENSITIVE: u64 = 0x1;
 const APFS_INCOMPAT_NORMALIZATION_INSENSITIVE: u64 = 0x8;
 const APFS_INCOMPAT_SEALED_VOLUME: u64 = 0x20;
@@ -75,6 +76,17 @@ const FILE_EXTENT_LEN_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 
 const MAX_BTREE_DEPTH: usize = 12;
 const DECMPFS_CHUNK: u64 = 65536;
+/// `read_file()` refuses larger files (same guard as ext4); callers must use
+/// `read_range()` for them.
+const MAX_READ_FILE: u64 = 1 << 30;
+/// decmpfs inline payloads live in a single xattr (a few KiB in practice);
+/// cap what we will decompress in one shot so a corrupt header cannot make
+/// the host allocate terabytes.  Resource-fork chunks stay <= 64 KiB.
+const MAX_INLINE_DECMPFS: u64 = 16 << 20;
+const MAX_DECMPFS_EXPECTED: usize = 16 << 20;
+/// xattr data streams are read into one `Vec<u8>`; cap the size so corrupt
+/// stream records cannot trigger multi-GiB allocations (OOM abort).
+const MAX_XATTR_STREAM: u64 = 64 << 20;
 
 pub struct Apfs {
     dev: Arc<dyn BlockDevice>,
@@ -93,7 +105,6 @@ struct Volume {
     role: u16,
     sealed: bool,
     encrypted: bool,
-    root_ino: u64,
     state: VolState,
 }
 
@@ -369,7 +380,6 @@ impl Apfs {
             return Err(Error::new("apfs: volume superblock is too small"));
         }
         let sb_xid = rd_le64(sb, 0x10);
-        let features = rd_le64(sb, 0x28);
         let incompat = rd_le64(sb, 0x38);
         let flags = rd_le64(sb, 0x108);
         let role = rd_le16(sb, 0x3c4);
@@ -390,12 +400,10 @@ impl Apfs {
         }
         used_names.insert(name.clone());
 
-        let mark = if features & APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE != 0 {
-            0x0800_0000_0000_0000u64
-        } else {
-            0
-        };
-        let root_ino = ROOT_DIR_INO_NUM | mark;
+        // The volume root inode is always 2.  VOLGRP_SYSTEM_INO_SPACE only
+        // adds the high-bit mark to non-reserved inodes on the system volume
+        // of a volume group; applying it to the root made the catalog lookup
+        // miss the root entry on macOS 11+ system/data volume groups.
         let sealed = incompat & APFS_INCOMPAT_SEALED_VOLUME != 0;
         let encrypted = (flags & 3) != APFS_FS_UNENCRYPTED;
 
@@ -417,7 +425,6 @@ impl Apfs {
             role,
             sealed,
             encrypted,
-            root_ino,
             state,
         });
         Ok(())
@@ -1028,9 +1035,9 @@ impl Apfs {
                 }
                 let obj_id = rd_le64(xdata, 0);
                 let size = rd_le64(xdata, 8);
-                if size > 1 << 32 {
+                if size > MAX_XATTR_STREAM {
                     return Err(Error::new(format!(
-                        "apfs: xattr {name} is implausibly large ({size} bytes)"
+                        "apfs: xattr {name} is too large ({size} bytes; limit {MAX_XATTR_STREAM} bytes)"
                     )));
                 }
                 let data = self.read_extent_range(vol, obj_id, size, 0, size as usize)?;
@@ -1099,13 +1106,18 @@ impl Apfs {
             size,
             mode: inode.mode,
             inode: ino as u32,
+            inode64: ino,
             mtime: inode.mtime_ns / 1_000_000_000,
             link_target,
             nlink,
         })
     }
 
-    fn volume_list_dir(&self, vol: &Volume, dir_ino: u64, base_path: &str) -> Result<Vec<UnifiedEntry>> {
+    /// Decode directory records of `dir_ino` as `(name, file_id)` pairs.
+    /// `file_id` is the full 64-bit inode number stored in the directory
+    /// record value; callers must keep it as u64 (never round-trip through
+    /// the 32-bit `UnifiedEntry.inode` view).
+    fn volume_dir_records(&self, vol: &Volume, dir_ino: u64) -> Result<Vec<(String, u64)>> {
         let trees = self.ready(vol)?;
         let entries = self.scan_catalog(&trees.fs, dir_ino, APFS_TYPE_DIR_REC)?;
         let mut out = Vec::new();
@@ -1141,7 +1153,15 @@ impl Apfs {
             if v.len() < 18 {
                 continue;
             }
-            let file_id = rd_le64(&v, 0);
+            out.push((name, rd_le64(&v, 0)));
+        }
+        Ok(out)
+    }
+
+    fn volume_list_dir(&self, vol: &Volume, dir_ino: u64, base_path: &str) -> Result<Vec<UnifiedEntry>> {
+        let records = self.volume_dir_records(vol, dir_ino)?;
+        let mut out = Vec::new();
+        for (name, file_id) in records {
             let inode = match self.volume_inode(vol, file_id)? {
                 Some(i) => i,
                 None => continue,
@@ -1157,10 +1177,24 @@ impl Apfs {
         Ok(out)
     }
 
-    /// Walk `comps` below the volume root, returning the inode number.
+    /// Canonical lookup key used for hashed APFS directory records: apply
+    /// Unicode full case folding when the volume is case-insensitive, then
+    /// canonical decomposition (NFD).  This lets an NFC query (`caf\u{e9}`)
+    /// match an NFD on-disk name (`cafe\u{301}`) and vice versa.
+    fn fold_name(name: &str, case_insensitive: bool) -> String {
+        let folded: String = if case_insensitive {
+            name.chars().case_fold().collect()
+        } else {
+            name.to_string()
+        };
+        folded.nfd().collect()
+    }
+
+    /// Walk `comps` below the volume root, returning the raw 64-bit inode
+    /// number.
     fn volume_lookup(&self, vol: &Volume, comps: &[&str]) -> Result<u64> {
         let trees = self.ready(vol)?;
-        let mut ino = vol.root_ino;
+        let mut ino = ROOT_DIR_INO_NUM;
         for comp in comps {
             let inode = self
                 .volume_inode(vol, ino)?
@@ -1171,14 +1205,19 @@ impl Apfs {
                     comp
                 )));
             }
-            let entries = self.volume_list_dir(vol, ino, "")?;
-            let mut found = entries.iter().find(|e| e.name == *comp).map(|e| e.inode as u64);
-            if found.is_none() && trees.case_insensitive {
-                let lc = comp.to_lowercase();
-                found = entries
+            let records = self.volume_dir_records(vol, ino)?;
+            let mut found = records
+                .iter()
+                .find(|(name, _)| name == *comp)
+                .map(|(_, file_id)| *file_id);
+            if found.is_none() && trees.hashed_drec {
+                let want = Self::fold_name(comp, trees.case_insensitive);
+                found = records
                     .iter()
-                    .find(|e| e.name.to_lowercase() == lc)
-                    .map(|e| e.inode as u64);
+                    .find(|(name, _)| {
+                        Self::fold_name(name, trees.case_insensitive) == want
+                    })
+                    .map(|(_, file_id)| *file_id);
             }
             let Some(next) = found else {
                 return Err(Error::new(format!(
@@ -1317,10 +1356,15 @@ impl Apfs {
                 "apfs: decmpfs header claims an implausible size of {usize_total} bytes"
             )));
         }
-        let want = ((usize_total - offset) as usize).min(length);
+        let want = (usize_total - offset).min(length as u64) as usize;
         let end = offset + want as u64;
         let in_rsrc = matches!(algo, 4 | 8 | 10 | 12 | 14);
         if !in_rsrc {
+            if usize_total > MAX_INLINE_DECMPFS {
+                return Err(Error::new(format!(
+                    "apfs: inline decmpfs data claims {usize_total} bytes, exceeding the {MAX_INLINE_DECMPFS} byte limit"
+                )));
+            }
             let whole = self.decmpfs_inline_chunk(algo, inline_data, usize_total as usize)?;
             let s = offset as usize;
             let e = end as usize;
@@ -1405,6 +1449,11 @@ impl Apfs {
     fn decmpfs_inline_chunk(&self, algo: u32, src: &[u8], expected: usize) -> Result<Vec<u8>> {
         if expected == 0 {
             return Ok(Vec::new());
+        }
+        if expected > MAX_DECMPFS_EXPECTED {
+            return Err(Error::new(format!(
+                "apfs: decmpfs chunk would expand to {expected} bytes, exceeding the {MAX_DECMPFS_EXPECTED} byte limit"
+            )));
         }
         if src.is_empty() {
             return Err(Error::new("apfs: empty decmpfs payload"));
@@ -1509,6 +1558,7 @@ impl Apfs {
             size: 0,
             mode: MODE_S_IFDIR | 0o755,
             inode: 0,
+            inode64: 0,
             mtime: 0,
             link_target: None,
             nlink: None,
@@ -1524,6 +1574,7 @@ impl Apfs {
             size: 0,
             mode: MODE_S_IFDIR | 0o755,
             inode: vol.index as u32,
+            inode64: vol.index as u64,
             mtime: 0,
             link_target: None,
             nlink: None,
@@ -1597,7 +1648,7 @@ impl Apfs {
                 }));
             }
             let base = format!("/{}", vol.name);
-            return self.volume_list_dir(vol, vol.root_ino, &base);
+            return self.volume_list_dir(vol, ROOT_DIR_INO_NUM, &base);
         }
         let rel = &comps[1..];
         let ino = self.volume_lookup(vol, rel)?;
@@ -1664,6 +1715,11 @@ impl Apfs {
         let st = self.stat_entry(path)?;
         if st.is_dir {
             return Err(Error::new(format!("apfs: {path}: is a directory")));
+        }
+        if st.size > MAX_READ_FILE {
+            return Err(Error::new(
+                "apfs: file is larger than 1 GiB; use read_range() instead of read_file()",
+            ));
         }
         self.read_range(path, 0, st.size as usize)
     }

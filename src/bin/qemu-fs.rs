@@ -243,7 +243,7 @@ fn entry_json(e: &fs::UnifiedEntry) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"inode\":{},\"nlink\":{},\"mtime\":{},\"link_target\":{}}}",
+        "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"inode\":{},\"inode64\":{},\"nlink\":{},\"mtime\":{},\"link_target\":{}}}",
         js(&e.name),
         js(&e.path),
         e.is_dir,
@@ -251,6 +251,7 @@ fn entry_json(e: &fs::UnifiedEntry) -> String {
         e.size,
         e.mode,
         e.inode,
+        e.inode64,
         nlink,
         js(&fmt_ts(e.mtime)),
         link
@@ -671,7 +672,7 @@ fn main() -> ExitCode {
                                 None => "null".to_string(),
                             };
                             println!(
-                                "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"inode\":{},\"nlink\":{},\"mtime\":{},\"link_target\":{},\"xattr_supported\":{},\"xattrs\":{{{}}}}}",
+                                "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"inode\":{},\"inode64\":{},\"nlink\":{},\"mtime\":{},\"link_target\":{},\"xattr_supported\":{},\"xattrs\":{{{}}}}}",
                                 js(&e.name),
                                 js(&e.path),
                                 e.is_dir,
@@ -679,6 +680,7 @@ fn main() -> ExitCode {
                                 e.size,
                                 e.mode,
                                 e.inode,
+                                e.inode64,
                                 nlink,
                                 js(&fmt_ts(e.mtime)),
                                 link,
@@ -697,7 +699,7 @@ fn main() -> ExitCode {
                                     "file"
                                 }
                             );
-                            println!("inode: {}", e.inode);
+                            println!("inode: {}", e.inode64);
                             match e.nlink {
                                 Some(n) => println!("nlink: {n}"),
                                 None => println!("nlink: n/a"),

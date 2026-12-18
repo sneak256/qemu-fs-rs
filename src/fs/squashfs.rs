@@ -606,6 +606,7 @@ fn unified(i: &Inode) -> UnifiedEntry {
         size: i.size,
         mode: type_bits | (i.mode & 0o7777),
         inode: i.ino,
+        inode64: i.ino as u64,
         mtime: i.mtime as u64,
         link_target: i
             .target

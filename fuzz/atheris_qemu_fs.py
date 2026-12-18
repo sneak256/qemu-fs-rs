@@ -19,17 +19,26 @@ def test_one_input(data: bytes) -> None:
         img = qemu_fs.open_memory(data)
         img.partitions()
         fs = img.filesystem()
-        entries = fs.list("/")[:64]
-        for e in entries:
-            if e.is_dir:
-                fs.list(e.path)
-                continue
-            fs.stat(e.path)
-            fs.read_range(e.path, 0, 4096)
-            fs.read_range(e.path, max(e.size - 8, 0), 32)
-            if e.size <= 1 << 20:
-                fs.read_file(e.path)
-            fs.list_xattr(e.path)
+        stack = [("/", 0)]
+        seen = 0
+        while stack:
+            path, depth = stack.pop()
+            entries = fs.list(path)[:64]
+            for e in entries:
+                if seen >= 128:
+                    break
+                seen += 1
+                if e.is_dir:
+                    if depth < 2:
+                        stack.append((e.path, depth + 1))
+                    continue
+                fs.stat(e.path)
+                fs.read_range(e.path, 0, 4096)
+                fs.read_range(e.path, max(e.size - 8, 0), 32)
+                if e.size <= 1 << 20:
+                    fs.read_file(e.path)
+                for name in fs.list_xattr(e.path)[:8]:
+                    fs.getxattr(e.path, name)
     except Exception:
         # Any parse error is an acceptable outcome; only crashes matter.
         pass

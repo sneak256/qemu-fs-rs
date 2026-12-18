@@ -33,19 +33,33 @@ fn rand_u32(st: &mut u64, n: u32) -> u32 {
 /// 64 entries) so one case cannot take minutes.
 fn exercise_fs(dev: Arc<dyn BlockDevice>) {
     let Ok(fs) = qemu_fs::fs::detect(dev) else { return };
-    let Ok(entries) = fs.list("/") else { return };
-    for e in entries.iter().take(64) {
-        if e.is_dir {
-            let _ = fs.list(&e.path);
-            continue;
+    let mut stack = vec![("/".to_string(), 0u32)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs.list(&dir) else { continue };
+        for e in entries.iter().take(64) {
+            if seen >= 128 {
+                break;
+            }
+            seen += 1;
+            if e.is_dir {
+                if depth < 2 {
+                    stack.push((e.path.clone(), depth + 1));
+                }
+                continue;
+            }
+            let _ = fs.stat(&e.path);
+            let _ = fs.read_range(&e.path, 0, 4096, true);
+            let _ = fs.read_range(&e.path, e.size.saturating_sub(8), 32, true);
+            if e.size <= (1 << 20) {
+                let _ = fs.read_file(&e.path);
+            }
+            if let Ok(names) = fs.list_xattr(&e.path) {
+                for name in names.iter().take(8) {
+                    let _ = fs.get_xattr(&e.path, name);
+                }
+            }
         }
-        let _ = fs.stat(&e.path);
-        let _ = fs.read_range(&e.path, 0, 4096, true);
-        let _ = fs.read_range(&e.path, e.size.saturating_sub(8), 32, true);
-        if e.size <= (1 << 20) {
-            let _ = fs.read_file(&e.path);
-        }
-        let _ = fs.list_xattr(&e.path);
     }
 }
 
@@ -211,6 +225,29 @@ fn seeds() -> Vec<Seed> {
         b.truncate(8 << 20);
         out.push(Seed { label: "fat", container: Some("raw"), bytes: b });
     }
+    // APFS seeds are optional: point FUZZ_APFS_DIR at the directory produced
+    // by `python3 tests/make_apfs.py`, or drop images into tests/images.
+    let apfs_dir = std::env::var("FUZZ_APFS_DIR").unwrap_or_else(|_| base.to_string());
+    for (file, label) in [
+        ("apfs_basic.img", "apfs-basic"),
+        ("apfs_sealed.img", "apfs-sealed"),
+        ("apfs_collide.img", "apfs-collide"),
+        ("apfs_biginode.img", "apfs-biginode"),
+        ("apfs_unicode.img", "apfs-unicode"),
+        ("apfs_huge_size.img", "apfs-huge-size"),
+        ("apfs_cmp_huge.img", "apfs-cmp-huge"),
+        ("apfs_xattr_huge.img", "apfs-xattr-huge"),
+    ] {
+        let p = format!("{apfs_dir}/{file}");
+        if std::path::Path::new(&p).exists() {
+            out.push(Seed { label, container: Some("raw"), bytes: load(&p) });
+        }
+    }
+    if let Ok(p) = std::env::var("FUZZ_DMG") {
+        if std::path::Path::new(&p).exists() {
+            out.push(Seed { label: "dmg-real", container: Some("dmg"), bytes: load(&p) });
+        }
+    }
     out
 }
 
@@ -228,7 +265,7 @@ fn malformed_images_never_panic() {
     let trace = std::env::var_os("FUZZ_TRACE").is_some();
     for seed in &seeds {
         if let Some(ref want) = only {
-            if seed.label != want.as_str() {
+            if !want.split(',').any(|w| w == seed.label) {
                 continue;
             }
         }

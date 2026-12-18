@@ -67,14 +67,24 @@ fn b64decode(s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Parse one `mish` block (a UDIF blkx entry).
+///
+/// Layout (all big-endian): 4-byte "mish" magic, version, start sector,
+/// sector count, data offset, buffers needed, descriptor count, reserved
+/// fields/checksum up to 0xcc, then `desc_count` 40-byte descriptors.
+/// Descriptor sectors are relative to the mish start sector.  Chunk kinds:
+/// 0x00000000 zero, 0x00000001 raw, 0x00000002 ignored, 0x7ffffffe comment,
+/// 0x80000005 zlib, 0xffffffff terminator.
 fn parse_mish(data: &[u8], out: &mut Vec<Chunk>) -> Option<u64> {
-    if data.len() < 0x40 || &data[0..4] != b"mish" {
+    if data.len() < 0xcc || &data[0..4] != b"mish" {
         return None;
     }
     let first_sector = be64(&data[8..16]);
+    let sector_count = be64(&data[16..24]);
+    let data_offset = be64(&data[24..32]);
     let desc_count = be32(&data[36..40]) as usize;
-    let mut pos = 0x40;
-    let mut max_sector = first_sector;
+    let mut pos = 0xcc;
+    let mut max_sector = first_sector.saturating_add(sector_count);
     for _ in 0..desc_count {
         if pos + 40 > data.len() {
             break;
@@ -85,20 +95,26 @@ fn parse_mish(data: &[u8], out: &mut Vec<Chunk>) -> Option<u64> {
         let comp_off = be64(&data[pos + 24..pos + 32]);
         let comp_len = be64(&data[pos + 32..pos + 40]);
         pos += 40;
-        if kind == 0x8000_0005 {
+        if kind == 0xffff_ffff {
             break;
         }
-        if count == 0 {
+        if kind == 0x7fff_fffe || count == 0 {
             continue;
         }
+        let Some(abs_sector) = first_sector.checked_add(sector) else {
+            break;
+        };
+        let Some(end_sector) = abs_sector.checked_add(count) else {
+            break;
+        };
         out.push(Chunk {
-            sector,
+            sector: abs_sector,
             count,
             kind,
-            comp_offset: comp_off,
+            comp_offset: data_offset.saturating_add(comp_off),
             comp_len,
         });
-        max_sector = max_sector.max(sector + count);
+        max_sector = max_sector.max(end_sector);
     }
     Some(max_sector)
 }
@@ -108,6 +124,7 @@ impl Dmg {
         let koly = find_koly(&*dev)?;
         let k = read_vec(&*dev, koly, 512)?;
         let data_fork_offset = rd_be64(&k, 24);
+        let image_sectors = rd_be64(&k, 492);
         let xml_offset = rd_be64(&k, 0xd8);
         let xml_length = rd_be64(&k, 0xe0);
         if xml_length == 0 || xml_offset >= koly || xml_length > koly - xml_offset {
@@ -136,9 +153,15 @@ impl Dmg {
         }
         chunks.sort_by_key(|c| c.sector);
         let n = chunks.len();
+        // koly.SectorCount (offset 492) is the authoritative virtual disk
+        // size; older/simple images leave it zero, then derive from chunks.
+        let sectors = if image_sectors > 0 { image_sectors } else { max_sector };
+        let size = sectors
+            .checked_mul(512)
+            .ok_or_else(|| Error::new("dmg: virtual disk size overflows"))?;
         Ok(Dmg {
             dev,
-            size: max_sector * 512,
+            size,
             chunks: n,
             data_fork_offset,
             xml_offset,
@@ -153,37 +176,39 @@ impl Dmg {
             return Ok(Some(c.clone()));
         }
         let c = &self.list[idx];
-        let want = (c.count * 512) as usize;
         // UDIF chunks are normally 1-2 MiB; a crafted descriptor can claim
         // terabytes. A compressed chunk is allowed to be larger than the file
         // itself, so cap at 64 MiB instead of comparing with the image size.
-        if want > 64 << 20 {
-            return Err(Error::new("dmg: chunk exceeds 64 MiB limit"));
-        }
-        #[allow(unused_assignments)]
-        let mut out = Vec::new();
-        match c.kind {
-            0x0000_0000 | 0x7fff_fffe => return Ok(None),
+        let want = match c.count.checked_mul(512) {
+            Some(v) if v <= 64 << 20 => v as usize,
+            _ => return Err(Error::new("dmg: chunk exceeds 64 MiB limit")),
+        };
+        let mut out = match c.kind {
+            0x0000_0000 | 0x0000_0002 => return Ok(None),
             0x0000_0001 => {
-                out = read_vec(&*self.dev, c.comp_offset + self.data_fork_offset, want)?;
+                let off = self
+                    .data_fork_offset
+                    .checked_add(c.comp_offset)
+                    .ok_or_else(|| Error::new("dmg: raw chunk offset overflow"))?;
+                read_vec(&*self.dev, off, want)?
             }
-            0x0000_0002 => {
+            0x8000_0005 => {
                 if c.comp_len == 0 || c.comp_len > 1 << 31 {
                     return Err(Error::new("dmg: bad zlib chunk length"));
                 }
-                let src = read_vec(
-                    &*self.dev,
-                    c.comp_offset + self.data_fork_offset,
-                    c.comp_len as usize,
-                )?;
-                out = zlib_decompress(&src, want)?;
+                let off = self
+                    .data_fork_offset
+                    .checked_add(c.comp_offset)
+                    .ok_or_else(|| Error::new("dmg: zlib chunk offset overflow"))?;
+                let src = read_vec(&*self.dev, off, c.comp_len as usize)?;
+                zlib_decompress(&src, want)?
             }
             other => {
                 return Err(Error::new(format!(
-                    "dmg: chunk type {other:#x} not supported (raw/zlib only)"
+                    "dmg: chunk type {other:#x} not supported (raw/zlib/zero only)"
                 )))
             }
-        }
+        };
         if out.len() < want {
             out.resize(want, 0);
         }

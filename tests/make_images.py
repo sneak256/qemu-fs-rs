@@ -270,8 +270,8 @@ def make_dmg():
     def desc(kind, sector, count, off, ln, comment=0):
         return struct.pack(">IIQQQQ", kind, comment, sector, count, off, ln)
     descs += desc(0x00000001, 0, 8, 0, len(payload))
-    descs += desc(0x80000005, 0, 0, 0, 0)
-    mish = bytearray(0x40)
+    descs += desc(0xffffffff, 0, 0, 0, 0)
+    mish = bytearray(0xCC)
     mish[0:4] = b"mish"
     struct.pack_into(">I", mish, 4, 1)
     struct.pack_into(">QQQ", mish, 8, 0, 8, 0)
@@ -290,6 +290,7 @@ def make_dmg():
     struct.pack_into(">I", koly, 8, 512)
     struct.pack_into(">QQ", koly, 24, 0, len(payload))
     struct.pack_into(">QQ", koly, 0xD8, len(payload), len(xml))
+    struct.pack_into(">Q", koly, 492, 8)  # SectorCount
     w("disk.dmg", payload + xml + bytes(koly))
 
 
@@ -379,13 +380,17 @@ def make_vmdk_stream():
 def make_dmg_zlib():
     raw = pattern(4096, b"DMGZLIB")
     comp = zlib.compress(raw)
-    descs = struct.pack(">IIQQQQ", 0x00000002, 0, 0, 8, 0, len(comp))
-    descs += struct.pack(">IIQQQQ", 0x80000005, 0, 0, 0, 0, 0)
-    mish = bytearray(0x40)
+    # UDIF chunk kinds: 0x80000005 = ZLIB, 0x00000002 = ignored (zeros),
+    # 0xffffffff = terminator.  mish header is 0xcc bytes, then 40-byte
+    # descriptors; sectors in descriptors are relative to mish start sector.
+    descs = struct.pack(">IIQQQQ", 0x80000005, 0, 0, 8, 0, len(comp))
+    descs += struct.pack(">IIQQQQ", 0x00000002, 0, 8, 8, 0, 0)
+    descs += struct.pack(">IIQQQQ", 0xffffffff, 0, 16, 0, 0, 0)
+    mish = bytearray(0xCC)
     mish[0:4] = b"mish"
     struct.pack_into(">I", mish, 4, 1)
-    struct.pack_into(">QQQ", mish, 8, 0, 8, 0)
-    struct.pack_into(">II", mish, 32, 1, 2)
+    struct.pack_into(">QQQ", mish, 8, 0, 16, 0)
+    struct.pack_into(">II", mish, 32, 1, 3)
     mish += descs
     b64 = base64.b64encode(bytes(mish)).decode()
     xml = ("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>blkx</key><array>"
@@ -396,6 +401,7 @@ def make_dmg_zlib():
     struct.pack_into(">I", koly, 8, 512)
     struct.pack_into(">QQ", koly, 24, 0, len(comp))
     struct.pack_into(">QQ", koly, 0xD8, len(comp), len(xml))
+    struct.pack_into(">Q", koly, 492, 16)  # SectorCount
     w("disk_zlib.dmg", comp + xml + bytes(koly))
 
 

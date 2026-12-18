@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.1
+
+Bug-fix release for 1.6.0 (the `v1.6.0` tag is unchanged).
+
+- **APFS volume groups / 64-bit inodes (P1)**: the volume root inode is now always 2 instead of OR-ing the `VOLGRP_SYSTEM_INO_SPACE` bit (bit 59) onto it, which made macOS 11+ system/data volume groups list empty volumes and fail every stat. Directory lookup now returns the raw 64-bit `file_id` from the directory record and never round-trips through the 32-bit `UnifiedEntry.inode` view, so inodes with bit 59 set (and low-32-bit collisions like `0x0800000000000010` vs `16`) read the right file. `UnifiedEntry` / Python `Entry` gained `inode64` (and CLI JSON `inode64`; `stat` prints the full value) while `inode` stays as the low-32-bit compatibility getter.
+- **APFS name normalization**: hashed directory lookups now compare names after Unicode full case folding (on case-insensitive volumes) and canonical NFD decomposition (via `unicode-casefold` and `unicode-normalization`), so NFC queries match NFD on-disk names such as `cafe\u0301.txt` and uppercase forms. This is a documented approximation of Apple's versioned normalization tables.
+- **APFS malformed-image OOM guards (P1)**: `read_file()` rejects files above 1 GiB with the same `use read_range()` error as ext4; inline decmpfs decompression is capped at 16 MiB per file/chunk; xattr data streams are capped at 64 MiB instead of allowing a 4 GiB allocation; corrupted DSTREAM/decmpfs/xattr headers now raise `RuntimeError` instead of aborting the host process (`SIGABRT`).
+- **`capabilities()["xattr"]` is now `true` for APFS** (listing/getting xattrs works read-only); SquashFS keeps `false`.
+- **DMG (UDIF) reader fixed for real `hdiutil` images**: `mish` header is 204 bytes (`0xcc`) with descriptors starting there; chunk kinds follow UDIF (`0x80000005` = zlib, `0x2` = ignored/zero, `0x1` = raw, `0x0` = zero, `0x7ffffffe` = comment, `0xffffffff` = terminator); descriptor sectors are relative to the mish start sector and virtual size comes from `koly.SectorCount` (chunk max as fallback). Previously the reader treated kind 2 as zlib, stopped at the real zlib kind, and reported absurd sizes. The partition parser now also recognizes a GPT header at LBA 1 when sector 0 has no 0x55AA signature (UDIF DMGs from `hdiutil` zero sector 0), so real `.dmg` → APFS works end to end. Test fixtures (`tests/make_images.py`) were regenerated with spec-conformant kinds.
+- **Fuzzing/tests**: the malformed-image fuzz harness now walks directory entries two levels deep and fetches xattrs, so files inside APFS volumes/partitions are exercised; `tests/fuzz_malformed.rs` accepts `FUZZ_APFS_DIR` (APFS fixtures from `tests/make_apfs.py`) and `FUZZ_DMG` (real DMG) plus comma-separated `FUZZ_ONLY` labels. `tests/make_apfs.py` gained volume-group, 64-bit-inode, inode-collision, Unicode (NFD disk name), huge sparse DSTREAM, huge inline decmpfs and huge xattr-stream images; all valid ones (basic, sealed, multi, group, biginode, collide, unicode, huge_size) pass `apfsck` rc=0. New `t_apfs` assertions and a GPT-without-MBR test cover the fixes.
+
 ## 1.6.0
 
 New: **read-only APFS (Apple File System) parsing**, so iOS/iPadOS/macOS disk images can be browsed with `ls`, `cat`, `stat`, `xattr`, `extract`, `qfs_http.py` and the Python API. APFS was previously listed as out of scope.

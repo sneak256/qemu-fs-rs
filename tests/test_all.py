@@ -215,7 +215,39 @@ def t_vmdk_stream():
 def t_dmg_zlib():
     img = q.open(os.path.join(IMG, "disk_zlib.dmg"))
     check("dmg zlib format", img.format == "dmg", img.format)
+    check("dmg zlib size from koly", img.size == 8192, img.size)
     expect_bytes("dmg zlib data", img.read(0, 16), b"DMGZLIB-")
+    # second descriptor is an ignored (zero) chunk
+    expect_bytes("dmg ignored chunk zeros", img.read(4096, 16), b"\0" * 16)
+    expect_bytes("dmg zlib last sector", img.read(8192 - 16, 16), b"\0" * 16)
+
+
+def t_gpt_no_mbr():
+    """UDIF DMGs made by hdiutil leave sector 0 zeroed (no 0x55AA) and put
+    the GPT header at LBA 1; partition parsing must still find it."""
+    blob = bytearray(3 * 512)
+    hdr = blob[512:1024]
+    hdr[0:8] = b"EFI PART"
+    struct.pack_into("<Q", hdr, 72, 2)      # partition entry LBA
+    struct.pack_into("<I", hdr, 80, 1)     # number of entries
+    struct.pack_into("<I", hdr, 84, 128)   # entry size
+    ent = blob[1024:1152]
+    ent[0:16] = bytes.fromhex("ef57347c0000aa11aa1100306543ecac")  # Apple APFS
+    struct.pack_into("<Q", ent, 32, 40)    # first LBA
+    struct.pack_into("<Q", ent, 40, 41)    # last LBA
+    name = "Apple APFS".encode("utf-16-le")
+    ent[56:56 + len(name)] = name
+    blob[512:1024] = hdr
+    blob[1024:1152] = ent
+    img = q.open_memory(bytes(blob))
+    parts = img.partitions()
+    check("gpt without mbr signature detected", len(parts) == 1, str(parts))
+    if parts:
+        p = parts[0]
+        check("gpt no mbr partition geometry",
+              p.scheme == "gpt" and p.kind == "Apple APFS" and
+              p.start == 40 * 512 and p.length == 2 * 512,
+              f"{p.scheme} {p.kind} {p.start} {p.length}")
 
 
 def t_backing():
@@ -3868,6 +3900,13 @@ def t_apfs():
         multi = os.path.join(tmp, "apfs_multi.img")
         encrypted = os.path.join(tmp, "apfs_encrypted.img")
         plainrsrc = os.path.join(tmp, "apfs_plain_rsrc.img")
+        group = os.path.join(tmp, "apfs_group.img")
+        biginode = os.path.join(tmp, "apfs_biginode.img")
+        collide = os.path.join(tmp, "apfs_collide.img")
+        unicode_img = os.path.join(tmp, "apfs_unicode.img")
+        hugesize = os.path.join(tmp, "apfs_huge_size.img")
+        cmphuge = os.path.join(tmp, "apfs_cmp_huge.img")
+        MARK = 0x0800_0000_0000_0000
 
         img = q.open(basic)
         fs = img.filesystem()
@@ -3878,7 +3917,7 @@ def t_apfs():
         caps = fs.capabilities()
         check("apfs read-only capabilities",
               caps.get("read") is True and caps.get("write") is False and
-              caps.get("create") is False and caps.get("xattr") is False, str(caps))
+              caps.get("create") is False and caps.get("xattr") is True, str(caps))
         check("apfs not writable", fs.writable() is False)
 
         top = fs.ls("/")
@@ -4042,6 +4081,97 @@ def t_apfs():
               os.path.isfile(os.path.join(ex, "many", "f069.txt")) and
               os.path.islink(os.path.join(ex, "link-rel")))
         check("apfs cli extract", ok, out[-120:])
+
+        # Volume group with system inode space (macOS 11+ layout): both
+        # volumes carry the VOLGRP feature bit, but the root inode is 2 and
+        # only the System volume's non-reserved inodes have bit 59 set.
+        gfs = q.open(group).filesystem()
+        check("apfs group top", [e.name for e in gfs.ls("/")] == ["Data", "System"],
+              str([e.name for e in gfs.ls("/")]))
+        check("apfs group system root", [e.name for e in gfs.ls("/System")] == ["hello.txt", "usr"],
+              str([e.name for e in gfs.ls("/System")]))
+        gst = gfs.stat("/System/hello.txt")
+        check("apfs group marked inode64", gst.inode64 == (MARK | 16) and gst.inode == 16,
+              f"{gst.inode64:#x}/{gst.inode}")
+        check("apfs group read system", gfs.read_text("/System/hello.txt") == "system hello\n")
+        check("apfs group read system nested", gfs.read_text("/System/usr/lib.txt") == "system library\n")
+        check("apfs group system dir listing", [e.name for e in gfs.ls("/System/usr")] == ["lib.txt"])
+        check("apfs group data root", [e.name for e in gfs.ls("/Data")] == ["Users"])
+        check("apfs group read data", gfs.read_text("/Data/Users/note.txt") == "user data\n")
+        check("apfs group data inode64 normal", gfs.stat("/Data/Users/note.txt").inode64 == 17)
+        c, out = cli("stat", group + ":/System/hello.txt")
+        check("apfs cli stat inode64", c == 0 and str(MARK | 16) in out, out[:100])
+
+        # One 64-bit inode without a collision.
+        bfs = q.open(biginode).filesystem()
+        bst = bfs.stat("/Data/big.txt")
+        check("apfs big inode64", bst.inode64 == (MARK | 16) and bst.inode == 16,
+              f"{bst.inode64:#x}/{bst.inode}")
+        check("apfs big inode read", bfs.read_file("/Data/big.txt") == b"big inode payload\n")
+
+        # Two inodes with the same low 32 bits must not resolve to each other.
+        cfs = q.open(collide).filesystem()
+        cnames = [e.name for e in cfs.ls("/Data")]
+        check("apfs collide listing", cnames == ["small.txt", "victim.txt"], str(cnames))
+        vst = cfs.stat("/Data/victim.txt")
+        sst = cfs.stat("/Data/small.txt")
+        check("apfs collide same u32 view", vst.inode == 16 and sst.inode == 16,
+              f"{vst.inode}/{sst.inode}")
+        check("apfs collide inode64 distinct", vst.inode64 == (MARK | 16) and sst.inode64 == 16,
+              f"{vst.inode64:#x}/{sst.inode64}")
+        check("apfs collide victim size", vst.size == 32 and sst.size == 15, f"{vst.size}/{sst.size}")
+        check("apfs collide victim content", cfs.read_file("/Data/victim.txt") ==
+              b"victim contents are much longer\n")
+        check("apfs collide small content", cfs.read_file("/Data/small.txt") == b"small contents\n")
+        c, out = cli("cat", collide + ":/Data/victim.txt")
+        check("apfs cli collide victim", c == 0 and out == "victim contents are much longer\n", out[:60])
+
+        # Unicode normalization (NFD on disk, NFC and uppercase queries).
+        ufs = q.open(unicode_img).filesystem()
+        check("apfs unicode NFD query", ufs.read_text("/Data/cafe\u0301.txt") == "unicode payload\n")
+        check("apfs unicode NFC query", ufs.read_text("/Data/caf\u00e9.txt") == "unicode payload\n")
+        check("apfs unicode uppercase NFC query", ufs.read_text("/Data/CAF\u00c9.TXT") == "unicode payload\n")
+        try:
+            ufs.read_text("/Data/cafe.txt")
+            check("apfs unicode reject missing", False)
+        except RuntimeError:
+            check("apfs unicode reject missing", True)
+
+        # Malformed huge sizes must raise errors, never abort the process.
+        hfs = q.open(hugesize).filesystem()
+        hst = hfs.stat("/Data/huge.bin")
+        check("apfs huge sparse stat", hst.size == (1 << 32) + 65536, hst.size)
+        check("apfs huge sparse range head", hfs.read_range("/Data/huge.bin", 0, 10) == b"\0" * 10)
+        check("apfs huge sparse range tail",
+              hfs.read_range("/Data/huge.bin", hst.size - 8, 32) == b"\0" * 8)
+        try:
+            hfs.read_file("/Data/huge.bin")
+            check("apfs huge read_file rejects", False)
+        except RuntimeError as e:
+            check("apfs huge read_file rejects", "1 GiB" in str(e) and "read_range" in str(e), str(e)[:80])
+
+        chfs = q.open(cmphuge).filesystem()
+        cst = chfs.stat("/Data/cmpbig.txt")
+        check("apfs huge decmpfs stat", cst.size == 1 << 39, cst.size)
+        try:
+            chfs.read_file("/Data/cmpbig.txt")
+            check("apfs huge decmpfs read_file rejects", False)
+        except RuntimeError as e:
+            check("apfs huge decmpfs read_file rejects", "1 GiB" in str(e), str(e)[:80])
+        try:
+            chfs.read_range("/Data/cmpbig.txt", 0, 10)
+            check("apfs huge decmpfs read_range rejects", False)
+        except RuntimeError as e:
+            check("apfs huge decmpfs read_range rejects", "limit" in str(e), str(e)[:90])
+
+        xfs = q.open(os.path.join(tmp, "apfs_xattr_huge.img")).filesystem()
+        check("apfs huge xattr listed", xfs.listxattr("/Data/xattr.bin") == ["user.big"])
+        try:
+            xfs.getxattr("/Data/xattr.bin", "user.big")
+            check("apfs huge xattr rejects", False)
+        except RuntimeError as e:
+            check("apfs huge xattr rejects", "too large" in str(e) and "limit" in str(e), str(e)[:90])
+        check("apfs huge xattr file still readable", xfs.read_text("/Data/xattr.bin") == "tiny file\n")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -4154,6 +4284,7 @@ def main():
     run(t_extl2)
     run(t_vmdk_stream)
     run(t_dmg_zlib)
+    run(t_gpt_no_mbr)
     run(t_backing)
     run(t_qcow2_backing_escape)
     run(t_fat32)

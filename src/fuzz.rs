@@ -27,18 +27,34 @@ pub fn exercise_bytes(data: &[u8]) {
 
 fn exercise_fs(dev: Arc<dyn BlockDevice>) {
     let Ok(fsys) = fs::detect(dev) else { return };
-    let Ok(entries) = fsys.list("/") else { return };
-    for e in entries.iter().take(64) {
-        if e.is_dir {
-            let _ = fsys.list(&e.path);
-            continue;
+    // Walk directory entries up to depth 2 so files inside partitions/volumes
+    // (e.g. APFS `/Data/...`) are exercised too, capped to bound runtime.
+    let mut stack = vec![("/".to_string(), 0u32)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fsys.list(&dir) else { continue };
+        for e in entries.iter().take(64) {
+            if seen >= 128 {
+                break;
+            }
+            seen += 1;
+            if e.is_dir {
+                if depth < 2 {
+                    stack.push((e.path.clone(), depth + 1));
+                }
+                continue;
+            }
+            let _ = fsys.stat(&e.path);
+            let _ = fsys.read_range(&e.path, 0, 4096, true);
+            let _ = fsys.read_range(&e.path, e.size.saturating_sub(8), 32, true);
+            if e.size <= (1 << 20) {
+                let _ = fsys.read_file(&e.path);
+            }
+            if let Ok(names) = fsys.list_xattr(&e.path) {
+                for name in names.iter().take(8) {
+                    let _ = fsys.get_xattr(&e.path, name);
+                }
+            }
         }
-        let _ = fsys.stat(&e.path);
-        let _ = fsys.read_range(&e.path, 0, 4096, true);
-        let _ = fsys.read_range(&e.path, e.size.saturating_sub(8), 32, true);
-        if e.size <= (1 << 20) {
-            let _ = fsys.read_file(&e.path);
-        }
-        let _ = fsys.list_xattr(&e.path);
     }
 }

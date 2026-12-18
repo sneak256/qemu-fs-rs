@@ -50,6 +50,7 @@ BTREE_HASHED = 0x80
 BTREE_NOHEADER = 0x100
 
 APFS_FEATURE_HARDLINK_MAP_RECORDS = 0x2
+APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE = 0x10
 APFS_INCOMPAT_CASE_INSENSITIVE = 0x1
 APFS_INCOMPAT_NORMALIZATION_INSENSITIVE = 0x8
 APFS_INCOMPAT_SEALED_VOLUME = 0x20
@@ -816,6 +817,12 @@ class Volume:
                 key = make_xattr_key(ino, name)
                 if mode == "embed":
                     val = make_xattr_val_embedded(value, fs_owned=(name == SYMLINK_EA))
+                elif mode == "claim":
+                    # stream record that claims `value` bytes without any
+                    # backing extents (malformed image guard tests)
+                    xobj = c.next_xattr_id
+                    c.next_xattr_id += 1
+                    val = make_xattr_val_stream(xobj, value, value)
                 else:
                     xobj = c.next_xattr_id
                     c.next_xattr_id += 1
@@ -1029,7 +1036,10 @@ class Volume:
         struct.pack_into("<IIII", vsb, 0x74, OBJ_VIRTUAL | OT_BTREE,
                          OBJ_PHYSICAL | OT_BTREE, OBJ_PHYSICAL | OT_BTREE, 0)
         struct.pack_into("<Q", vsb, 0x58, alloc_count)
-        struct.pack_into("<Q", vsb, 0xB0, 10000)
+        # next_obj_id must exceed every inode number in use; system-volume
+        # inodes in a volume group have bit 59 set, so a fixed 10000 is too small.
+        next_obj_id = max(10000, (max(self.nodes) if self.nodes else 0) + 16)
+        struct.pack_into("<Q", vsb, 0xB0, next_obj_id)
         struct.pack_into("<QQQQQ", vsb, 0xB8, counts["files"], counts["dirs"],
                          counts["symlinks"], counts["other"], 0)
         vsb[0xF0:0x100] = self.uuid
@@ -1250,6 +1260,92 @@ def build_abs_plain(path):
     c.save(path)
 
 
+SYS_INO_MARK = 0x0800_0000_0000_0000
+
+
+def build_volgrp(path):
+    """macOS 11+ system/data volume group: both superblocks carry
+    VOLGRP_SYSTEM_INO_SPACE, root inode stays 2, and non-reserved inodes on
+    the system volume have bit 59 set.  The data volume uses normal inodes."""
+    c = Container(262144, uuid=bytes(range(0x70, 0x80)))
+    v_sys = Volume("System", incompat=APFS_INCOMPAT_CASE_INSENSITIVE,
+                   features=APFS_FEATURE_HARDLINK_MAP_RECORDS |
+                            APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE,
+                   role=0x1)
+    v_sys.add_file(2, "hello.txt", SYS_INO_MARK | 16, b"system hello\n")
+    v_sys.add_dir(2, "usr", SYS_INO_MARK | 17)
+    v_sys.add_file(SYS_INO_MARK | 17, "lib.txt", SYS_INO_MARK | 18,
+                   b"system library\n")
+    v_sys.build(c)
+    v_data = Volume("Data", incompat=APFS_INCOMPAT_CASE_INSENSITIVE,
+                    features=APFS_FEATURE_HARDLINK_MAP_RECORDS, role=0x40)
+    v_data.add_dir(2, "Users", 16)
+    v_data.add_file(16, "note.txt", 17, b"user data\n")
+    v_data.build(c)
+    c.save(path)
+
+
+def build_biginode(path):
+    """A single file whose inode number has bit 59 set (no small collision)."""
+    c = Container(16384, uuid=bytes(range(0x80, 0x90)))
+    v = Volume("Data", incompat=APFS_INCOMPAT_CASE_INSENSITIVE)
+    v.add_file(2, "big.txt", SYS_INO_MARK | 16, b"big inode payload\n")
+    v.build(c)
+    c.save(path)
+
+
+def build_collide(path):
+    """Two files whose inode numbers share the same low 32 bits."""
+    c = Container(16384, uuid=bytes(range(0x90, 0xA0)))
+    v = Volume("Data", incompat=APFS_INCOMPAT_CASE_INSENSITIVE)
+    v.add_file(2, "small.txt", 16, b"small contents\n")
+    v.add_file(2, "victim.txt", SYS_INO_MARK | 16,
+               b"victim contents are much longer\n")
+    v.build(c)
+    c.save(path)
+
+
+def build_unicode(path):
+    """NFD name on disk; lookups should match NFC and uppercase queries."""
+    c = Container(16384, uuid=bytes(range(0xA0, 0xB0)))
+    v = Volume("Data", incompat=APFS_INCOMPAT_CASE_INSENSITIVE)
+    v.add_file(2, "cafe\u0301.txt", 16, b"unicode payload\n")
+    v.build(c)
+    c.save(path)
+
+
+def build_huge_size(path):
+    """Sparse file whose DSTREAM size is above 1 GiB (read_file guard)."""
+    c = Container(16384, uuid=bytes(range(0xB0, 0xC0)))
+    v = Volume("Data", incompat=APFS_INCOMPAT_CASE_INSENSITIVE)
+    hole_blocks = (1 << 20) + 16  # 4 GiB + 64 KiB
+    v.add_file(2, "huge.bin", 16, b"", chunks=[("hole", hole_blocks)])
+    v.build(c)
+    c.save(path)
+
+
+def build_cmp_huge(path):
+    """Inline decmpfs header claiming 512 GiB (decompression guard)."""
+    c = Container(16384, uuid=bytes(range(0xC0, 0xD0)))
+    v = Volume("Data", incompat=APFS_INCOMPAT_CASE_INSENSITIVE)
+    huge = 1 << 39
+    v.add_file(2, "cmpbig.txt", 16, b"", compressed=dict(
+        algo=11, xattr=decmpfs_attr(11, huge, b"\xff" + b"A" * 32),
+        has_uncompressed=False))
+    v.build(c)
+    c.save(path)
+
+
+def build_xattr_huge(path):
+    """xattr data-stream record claiming 1 TiB with no backing extents."""
+    c = Container(16384, uuid=bytes(range(0xD0, 0xE0)))
+    v = Volume("Data", incompat=APFS_INCOMPAT_CASE_INSENSITIVE)
+    v.add_file(2, "xattr.bin", 16, b"tiny file\n",
+               xattrs=[("user.big", 1 << 40, "claim")])
+    v.build(c)
+    c.save(path)
+
+
 def make_all(outdir):
     os.makedirs(outdir, exist_ok=True)
     build_basic(os.path.join(outdir, "apfs_basic.img"))
@@ -1257,6 +1353,13 @@ def make_all(outdir):
     build_multi(os.path.join(outdir, "apfs_multi.img"))
     build_encrypted(os.path.join(outdir, "apfs_encrypted.img"))
     build_abs_plain(os.path.join(outdir, "apfs_plain_rsrc.img"))
+    build_volgrp(os.path.join(outdir, "apfs_group.img"))
+    build_biginode(os.path.join(outdir, "apfs_biginode.img"))
+    build_collide(os.path.join(outdir, "apfs_collide.img"))
+    build_unicode(os.path.join(outdir, "apfs_unicode.img"))
+    build_huge_size(os.path.join(outdir, "apfs_huge_size.img"))
+    build_cmp_huge(os.path.join(outdir, "apfs_cmp_huge.img"))
+    build_xattr_huge(os.path.join(outdir, "apfs_xattr_huge.img"))
 
 
 if __name__ == "__main__":
