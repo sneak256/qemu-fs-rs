@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.7.1
+
+Bug-fix release for 1.7.0 (the `v1.7.0` tag and release are unchanged). Fixes two data-corruption bugs and the P2 correctness issues found in review, plus 64 KiB-cluster NTFS hardening discovered while verifying them.
+
+- **ext4 sparse truncate (P1)**: `truncate()` now keeps each logical extent start when building the new extent list and only merges runs whose logical and physical intervals are both contiguous. Shrinking a sparse file no longer shifts extents into punched holes or silently drops data; the partial last block is still zeroed on shrink and verified with `e2fsck -fn` plus byte-level assertions.
+- **Path validation (P1)**: `FsKind::resolve_parent()` now verifies the resolved parent is a directory, and `.`/`..` leaf names are rejected uniformly for create/mkdir/symlink/link/rename/remove. `rename('/src.txt', '/victim.txt/child')` and the equivalent create/mkdir/symlink/link calls now return `...: not a directory` without modifying the image or panicking on short parent files; `.`/`..` names likewise fail before any write. Covered for ext4 and NTFS in `t_path_parent_validation_171`.
+- **ext4 rename preflight order (P2)**: the move-directory-into-itself check now runs before destination lookup/removal, so a rejected `rename('/a', '/a/empty')` leaves `/a/empty` intact and the image clean.
+- **NTFS case-only rename (P2)**: renaming `hello.txt` to `HELLO.TXT` now rewrites the directory entry and primary `$FILE_NAME` instead of returning a no-op; same-directory case-only directory renames also update the stored name.
+- **NTFS `$UpCase` collation (P2)**: directory index sorting now loads the volume's `$UpCase` table and compares UTF-16 code units 1:1 (then raw code units for case-only ties), matching ntfs-3g/Windows instead of Rust `to_uppercase()`/UTF-8 ordering. `ß` no longer expands to `SS`, and non-BMP surrogate pairs are ordered correctly; `utf16_name` and name lookup now preserve surrogate pairs. Added Rust collation unit tests and an independent raw-index ordering check.
+- **NTFS hard-link safety (P2)**: deleting, renaming, or overwriting a non-directory MFT record with `link_count > 1` or multiple non-DOS `$FILE_NAME` attributes is refused (`ntfs: cannot ... a hard-linked file (N links)`) so other links and shared data runs cannot be left dangling. Directories keep their NTFS link-count convention. Added `tests/images/ntfs_hardlink.img` and regression checks.
+- **NTFS index block size < cluster size (P2)**: `rebuild_dir_index`, `create_index_allocation`, directory parsing and new-directory creation now use the actual `$INDEX_ROOT` index block size instead of rounding to the cluster size. INDX VCNs are counted in sectors when the block is smaller than a cluster (`vcn_size_bits = sector bits`), `$INDEX_ALLOCATION` `real_size` grows to the used blocks without exceeding allocation, and root MFT record writes keep `$MFTMirr` in sync for big-cluster volumes. Verified on a generated 64 KiB-cluster / 4 KiB-index-block volume with 40 entries, two INDX leaves, Unicode/case renames, and `ntfsfix -n` clean.
+- **Tests and packaging**: added `t_ext4_sparse_truncate_171`, `t_path_parent_validation_171`, `t_ntfs_171`, and optional `t_ntfs_64k_171` (skipped without `mkntfs`); Python suite `1036 passed / 0 failed` in the verification environment with `mkntfs`/`ntfsfix` available, Rust unit tests for NTFS collation/surrogates pass. Bumped `qemu-fs` to 1.7.1 and `qemu-fs-cli` to 1.7.1 (depends on `qemu-fs>=1.7.1`); README/README.zh-CN updated with the NTFS index/hard-link boundaries.
+
 ## 1.7.0
 
 Feature release adding SquashFS xattr parsing, read-only exFAT, LVM2 logical-volume scanning, NTFS delete/rename, and ext4 rename/chmod/truncate. The `v1.6.1` tag and release are unchanged.

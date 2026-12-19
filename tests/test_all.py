@@ -4712,6 +4712,400 @@ def t_split_packages():
           c != 0 and "qemu-fs-cli" in out and "qemu_fs_cli" in out, out.strip()[:120])
 
 
+def _which_or_sbin(name):
+    w = _which(name)
+    if w:
+        return w
+    for d in ("/usr/sbin", "/sbin", "/usr/bin"):
+        cand = os.path.join(d, name)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def t_ext4_sparse_truncate_171():
+    """1.7.1 P1-1: truncating a sparse file must keep holes at their logical
+    positions (not shift later extents down into the hole)."""
+    print("ext4 sparse truncate regression (1.7.1)")
+    mk = _which_or_sbin("mkfs.ext4")
+    dbg = _which_or_sbin("debugfs")
+    fsck = _which_or_sbin("e2fsck")
+    if not mk or not dbg:
+        print("  SKIP ext4 sparse truncate (no mkfs.ext4/debugfs)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_171_sparse_")
+    try:
+        img = os.path.join(td, "sparse.img")
+        with open(img, "wb") as f:
+            f.truncate(32 << 20)
+        rc, out = _run([mk, "-q", "-F", img])
+        check("171 sparse mkfs", rc == 0, out[-120:])
+        fs = q.open(img, writable=True).filesystem()
+        fs.write_file("/sparse.bin", b"A" * 4096 + b"X" * 32768 + b"B" * 4096)
+        fs = None
+        gc.collect()
+        rc, out = _run([dbg, "-w", "-R", "punch /sparse.bin 1 8", img])
+        check("171 sparse debugfs punch", rc == 0, out[-120:])
+        fs = q.open(img).filesystem()
+        d0 = fs.read_file("/sparse.bin")
+        check("171 sparse hole before truncate",
+              len(d0) == 40960 and d0[:4096] == b"A" * 4096 and
+              d0[4096:9 * 4096] == b"\0" * (8 * 4096) and
+              d0[9 * 4096:] == b"B" * 4096, str(len(d0)))
+        fs = None
+        gc.collect()
+        fs = q.open(img, writable=True).filesystem()
+        fs.truncate("/sparse.bin", 9 * 4096 + 2048)
+        fs = None
+        gc.collect()
+        fs = q.open(img).filesystem()
+        d = fs.read_file("/sparse.bin")
+        fs = None
+        gc.collect()
+        check("171 sparse truncate size", len(d) == 9 * 4096 + 2048, str(len(d)))
+        check("171 sparse truncate block0 kept", d[:4096] == b"A" * 4096)
+        check("171 sparse truncate hole stays at 1..8",
+              d[4096:9 * 4096] == b"\0" * (8 * 4096))
+        check("171 sparse truncate block9 kept",
+              d[9 * 4096:] == b"B" * 2048)
+        # Growing back must not expose the stale tail of the partial block.
+        fs = q.open(img, writable=True).filesystem()
+        fs.truncate("/sparse.bin", 10 * 4096)
+        fs = None
+        gc.collect()
+        fs = q.open(img).filesystem()
+        d2 = fs.read_file("/sparse.bin")
+        fs = None
+        gc.collect()
+        check("171 sparse truncate partial tail zeroed",
+              len(d2) == 10 * 4096 and d2[:9 * 4096] == d[:9 * 4096] and
+              d2[9 * 4096:9 * 4096 + 2048] == b"B" * 2048 and
+              d2[9 * 4096 + 2048:] == b"\0" * 2048)
+        if fsck:
+            rc, out = _run([fsck, "-fn", img])
+            check("171 sparse truncate e2fsck clean", rc == 0, out[-200:])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_path_parent_validation_171():
+    """1.7.1 P1-2: non-directory parents and '.'/'..' leaf names must be
+    rejected before any write (no panic, no image mutation)."""
+    print("path validation regression (1.7.1)")
+    td = tempfile.mkdtemp(prefix="qfs_171_paths_")
+    try:
+        ext_src = os.path.join(IMG, "ext4.img")
+        for op in ("rename", "create", "mkdir", "symlink", "link"):
+            if not os.path.exists(ext_src):
+                break
+            work = os.path.join(td, f"ext_{op}.img")
+            shutil.copyfile(ext_src, work)
+            fs = q.open(work, writable=True).filesystem()
+            fs.write_file("/probe", b"12345")
+            fs.write_file("/src.txt", b"src")
+            fs = None
+            gc.collect()
+            before = open(work, "rb").read()
+            fs = q.open(work, writable=True).filesystem()
+            ok = False
+            detail = ""
+            try:
+                if op == "rename":
+                    fs.rename("/src.txt", "/probe/child")
+                elif op == "create":
+                    fs.write_file("/probe/child", b"x")
+                elif op == "mkdir":
+                    fs.mkdir("/probe/child")
+                elif op == "symlink":
+                    fs.symlink("/probe/child", "target")
+                elif op == "link":
+                    fs.link("/src.txt", "/probe/child")
+            except RuntimeError as e:
+                ok = "not a directory" in str(e)
+                detail = str(e)[:100]
+            except BaseException as e:
+                detail = f"{type(e).__name__}: {e}"[:100]
+            fs = None
+            gc.collect()
+            check(f"171 ext4 {op} parent-file rejected", ok, detail)
+            check(f"171 ext4 {op} parent-file image unchanged",
+                  open(work, "rb").read() == before)
+
+        # '.' and '..' leaf names are rejected and leave the bytes untouched.
+        if os.path.exists(ext_src):
+            for leaf in (".", ".."):
+                work = os.path.join(td, f"ext_dot{'_dot' if leaf == '.' else '_dotdot'}.img")
+                shutil.copyfile(ext_src, work)
+                fs = q.open(work, writable=True).filesystem()
+                fs.mkdir("/x")
+                fs.write_file("/src", b"s")
+                fs = None
+                gc.collect()
+                before = open(work, "rb").read()
+                fs = q.open(work, writable=True).filesystem()
+                errs = []
+                for label, fn in (
+                    ("rename", lambda: fs.rename("/src", "/x/" + leaf)),
+                    ("create", lambda: fs.write_file("/x/" + leaf, b"z")),
+                    ("mkdir", lambda: fs.mkdir("/x/" + leaf)),
+                ):
+                    try:
+                        fn()
+                        errs.append(label + ":no-error")
+                    except RuntimeError:
+                        pass
+                    except BaseException as e:
+                        errs.append(label + ":" + type(e).__name__)
+                fs = None
+                gc.collect()
+                check(f"171 ext4 leaf {leaf!r} rejected", not errs, ",".join(errs))
+                check(f"171 ext4 leaf {leaf!r} image unchanged",
+                      open(work, "rb").read() == before)
+
+        # ext4: destination inside the moved directory must not be deleted
+        # before the move-into-itself check rejects the rename.
+        if os.path.exists(ext_src):
+            work = os.path.join(td, "ext_subtree.img")
+            shutil.copyfile(ext_src, work)
+            fs = q.open(work, writable=True).filesystem()
+            fs.mkdir("/a")
+            fs.mkdir("/a/empty")
+            fs.write_file("/a/keep", b"k")
+            fs = None
+            gc.collect()
+            fs = q.open(work, writable=True).filesystem()
+            rejected = False
+            try:
+                fs.rename("/a", "/a/empty")
+            except RuntimeError as e:
+                rejected = "itself" in str(e)
+            check("171 ext4 move-into-itself rejected", rejected)
+            check("171 ext4 move-into-itself keeps dst",
+                  fs.exists("/a/empty") and fs.read_file("/a/keep") == b"k")
+            fs = None
+            gc.collect()
+            fsck = _which_or_sbin("e2fsck")
+            if fsck:
+                rc, out = _run([fsck, "-fn", work])
+                check("171 ext4 move-into-itself e2fsck clean", rc == 0, out[-160:])
+
+        nt_src = os.path.join(IMG, "ntfs.img")
+        if os.path.exists(nt_src):
+            work = os.path.join(td, "ntfs_parent.img")
+            shutil.copyfile(nt_src, work)
+            fs = q.open(work, writable=True).filesystem()
+            fs.create("/probe", b"12345")
+            fs.create("/src.txt", b"src")
+            fs = None
+            gc.collect()
+            before = open(work, "rb").read()
+            fs = q.open(work, writable=True).filesystem()
+            ok = False
+            try:
+                fs.rename("/src.txt", "/probe/child")
+            except RuntimeError as e:
+                ok = "not a directory" in str(e)
+            fs = None
+            gc.collect()
+            check("171 ntfs rename under file rejected", ok)
+            check("171 ntfs rename under file image unchanged",
+                  open(work, "rb").read() == before)
+            for leaf in (".", ".."):
+                work = os.path.join(td, "ntfs_dot.img")
+                shutil.copyfile(nt_src, work)
+                fs = q.open(work, writable=True).filesystem()
+                fs.mkdir("/x")
+                fs = None
+                gc.collect()
+                before = open(work, "rb").read()
+                fs = q.open(work, writable=True).filesystem()
+                ok = False
+                try:
+                    fs.rename("/hello.txt", "/x/" + leaf)
+                except RuntimeError:
+                    ok = True
+                fs = None
+                gc.collect()
+                check(f"171 ntfs leaf {leaf!r} rejected", ok)
+                check(f"171 ntfs leaf {leaf!r} image unchanged",
+                      open(work, "rb").read() == before)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def _ntfs_tool(name):
+    w = _which(name)
+    if w:
+        return w
+    base = os.environ.get("NTFS_TOOLS")
+    if base:
+        for rel in (name, os.path.join("ntfsprogs", name), os.path.join("bin", name), os.path.join("sbin", name)):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                return cand
+    return None
+
+
+def _ntfs_tool_env(tool):
+    env = os.environ.copy()
+    # NTFS_TOOLS may point at a source/install tree whose shared library is
+    # under libntfs-3g/.libs (build tree) or lib (installed tree).
+    base = os.environ.get("NTFS_TOOLS")
+    roots = []
+    if base:
+        roots.append(os.path.dirname(os.path.dirname(tool)))
+        roots.append(base)
+    for root in roots:
+        for sub in (os.path.join("libntfs-3g", ".libs"), "lib", "lib64"):
+            d = os.path.join(root, sub)
+            if os.path.isdir(d):
+                env["LD_LIBRARY_PATH"] = d + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+                return env
+    return env
+
+
+def t_ntfs_64k_171():
+    """1.7.1: 64 KiB clusters with 4 KiB index blocks (index_block_size <
+    cluster_size): multi-leaf directory rebuilds must use 4 KiB blocks and
+    sector-based INDX VCNs, and the result must pass ntfs-3g ntfsfix."""
+    print("ntfs 64K cluster / 4K index block (1.7.1)")
+    mk = _ntfs_tool("mkntfs")
+    nfix = _ntfs_tool("ntfsfix")
+    if not mk:
+        print("  SKIP ntfs 64k (no mkntfs)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_171_ntfs64k_")
+    try:
+        img = os.path.join(td, "ntfs64k.img")
+        with open(img, "wb") as f:
+            f.seek((1 << 30) - 1)
+            f.write(b"\0")
+        rc, out = _run([mk, "-F", "-Q", "-s", "512", "-c", "65536", "-L", "QFS64K", img])
+        check("171 ntfs 64k mkntfs", rc == 0, out[-160:])
+        if rc != 0:
+            return
+        fs = q.open(img, writable=True).filesystem()
+        fs.mkdir("/big")
+        for i in range(40):
+            fs.create(f"/big/name_{i:04d}_longname.txt", f"payload {i}".encode())
+        names = [e.name for e in fs.ls("/big")]
+        check("171 ntfs 64k multi-leaf create", len(names) == 40, str(len(names)))
+        fs.rename("/big/name_0010_longname.txt", "/big/RENAMED.txt")
+        fs.remove("/big/name_0020_longname.txt")
+        fs.mkdir("/Case64")
+        fs.create("/Case64/a.txt", b"a")
+        fs.rename("/Case64", "/CASE64")
+        check("171 ntfs 64k rename/remove/case",
+              fs.read_text("/big/RENAMED.txt") == "payload 10" and
+              not fs.exists("/big/name_0020_longname.txt") and
+              fs.read_text("/CASE64/a.txt") == "a")
+        fs = None
+        gc.collect()
+        # Reopen read-only and check persisted entries.
+        fs = q.open(img).filesystem()
+        check("171 ntfs 64k reopen", len(fs.ls("/big")) == 39 and
+              fs.read_text("/big/name_0039_longname.txt") == "payload 39")
+        fs = None
+        gc.collect()
+        if nfix:
+            env = _ntfs_tool_env(nfix)
+            p = subprocess.run([nfix, "-n", img], capture_output=True, text=True, env=env)
+            check("171 ntfs 64k ntfsfix clean",
+                  p.returncode == 0 and "processed successfully" in (p.stdout + p.stderr).lower(),
+                  (p.stdout + p.stderr)[-240:])
+        else:
+            print("  SKIP ntfs 64k ntfsfix (no ntfsfix)")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_ntfs_171():
+    """1.7.1 P2: NTFS case-only rename, UTF-16/$UpCase collation, non-BMP
+    surrogate handling, and hard-link delete/rename safety."""
+    print("ntfs 1.7.1 fixes")
+    src = os.path.join(IMG, "ntfs.img")
+    if not os.path.exists(src):
+        print("  SKIP ntfs 1.7.1 (no image)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_171_ntfs_")
+    try:
+        work = os.path.join(td, "ntfs.img")
+        shutil.copyfile(src, work)
+        fs = q.open(work, writable=True).filesystem()
+        fs.create("/Case.txt", b"case payload")
+        fs.rename("/Case.txt", "/CASE.TXT")
+        names = [e.name for e in fs.ls("/")]
+        check("171 ntfs case-only rename updates name",
+              "CASE.TXT" in names and "Case.txt" not in names, str(names[-12:]))
+        check("171 ntfs case-only rename content",
+              fs.read_text("/CASE.TXT") == "case payload")
+        # same-directory case-only rename of a directory
+        fs.mkdir("/caseDir")
+        fs.create("/caseDir/inside.txt", b"inside")
+        fs.rename("/caseDir", "/CASEDIR")
+        names = [e.name for e in fs.ls("/")]
+        check("171 ntfs dir case-only rename updates name",
+              "CASEDIR" in names and "caseDir" not in names)
+        check("171 ntfs dir case-only rename child readable",
+              fs.read_text("/casedir/INSIDE.TXT") == "inside")
+
+        # non-BMP names (surrogate pairs) and 1:1 upcase collisions
+        payloads = {
+            "straße.txt": b"s",
+            "strasse.txt": b"ss",
+            "😀emoji.txt": b"emoji",
+            "\ue000pua.txt": b"pua",
+        }
+        for name, data in payloads.items():
+            fs.create("/" + name, data)
+        fs.mkdir("/sub")
+        fs.rename("/😀emoji.txt", "/sub/😀EMOJI.TXT")
+        fs.rename("/straße.txt", "/sub/straße.TXT")
+        check("171 ntfs non-BMP rename", fs.read_file("/sub/😀EMOJI.TXT") == b"emoji")
+        check("171 ntfs sharp-s rename", fs.read_file("/sub/straße.TXT") == b"s")
+        check("171 ntfs sharp-s not merged",
+              fs.read_file("/strasse.txt") == b"ss" and
+              fs.read_file("/\ue000pua.txt") == b"pua")
+        fs = None
+        gc.collect()
+        # Reopen read-only to ensure directory entries and names persist.
+        fs = q.open(work).filesystem()
+        check("171 ntfs reopen names",
+              fs.read_file("/CASE.TXT") == b"case payload" and
+              fs.read_file("/sub/😀EMOJI.TXT") == b"emoji" and
+              fs.read_file("/casedir/inside.txt") == b"inside")
+        fs = None
+        gc.collect()
+
+        # Hard-link safety if the optional fixture exists (created with
+        # ntfs-3g / a crafted record): deleting or renaming one link is refused.
+        hl_src = os.path.join(IMG, "ntfs_hardlink.img")
+        if os.path.exists(hl_src):
+            hw = os.path.join(td, "hl.img")
+            shutil.copyfile(hl_src, hw)
+            fs = q.open(hw, writable=True).filesystem()
+            for label, fn in (
+                ("remove", lambda: fs.remove("/link2.txt")),
+                ("rename", lambda: fs.rename("/link2.txt", "/link3.txt")),
+                ("overwrite", lambda: fs.create("/link2.txt", b"new")),
+            ):
+                ok = False
+                try:
+                    fn()
+                except RuntimeError as e:
+                    ok = "hard-link" in str(e) or "hard link" in str(e)
+                check(f"171 ntfs hardlink {label} rejected", ok)
+            check("171 ntfs hardlink still readable",
+                  fs.read_file("/link1.txt") == b"hardlink-data" and
+                  fs.read_file("/link2.txt") == b"hardlink-data")
+            fs = None
+            gc.collect()
+        else:
+            print("  SKIP ntfs hardlink delete (no ntfs_hardlink.img fixture)")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main():
     def run(fn, *a, **kw):
         """A fixture that needs qemu-img/mkfs/find is not a code failure:
@@ -4807,6 +5201,10 @@ def main():
     run(t_exfat)
     run(t_lvm)
     run(t_ext4_rename_truncate)
+    run(t_ext4_sparse_truncate_171)
+    run(t_path_parent_validation_171)
+    run(t_ntfs_171)
+    run(t_ntfs_64k_171)
     run(t_ext4_sparse)
     run(t_squashfs_bigdir)
     run(t_qcow2_zero_cluster)

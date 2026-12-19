@@ -1304,6 +1304,12 @@ impl FsKind {
         if name.is_empty() {
             return Err(Error::new("empty file name"));
         }
+        if name == "." || name == ".." {
+            return Err(Error::new(format!(
+                "{}: '.' and '..' are reserved names",
+                self.kind()
+            )));
+        }
         Ok(())
     }
 
@@ -1389,6 +1395,7 @@ impl FsKind {
     /// Remove a file or an empty directory.
     pub fn remove(&self, path: &str) -> Result<()> {
         let real = self.resolve_parent(path)?;
+        self.check_name_len(Self::leaf_name(path))?;
         match self {
             FsKind::Fat(f) => f.remove(&real),
             FsKind::Ext(e) => e.remove(&real),
@@ -1403,6 +1410,11 @@ impl FsKind {
     /// Rename/move a file or directory (POSIX overwrite semantics where the
     /// underlying filesystem supports it).
     pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        if src.trim_end_matches('/').is_empty() || dst.trim_end_matches('/').is_empty() {
+            return Err(Error::new("cannot rename the root directory"));
+        }
+        self.check_name_len(Self::leaf_name(src))?;
+        self.check_name_len(Self::leaf_name(dst))?;
         let sp = self.resolve_parent(src)?;
         let dp = self.resolve_parent(dst)?;
         match self {
@@ -1502,6 +1514,11 @@ impl FsKind {
     /// Hard links are ext-only: FAT has no link count, NTFS would need an
     /// extra FILE_NAME attribute.
     pub fn link(&self, src: &str, dst: &str) -> Result<()> {
+        if src.trim_end_matches('/').is_empty() || dst.trim_end_matches('/').is_empty() {
+            return Err(Error::new("cannot link the root directory"));
+        }
+        self.check_name_len(Self::leaf_name(src))?;
+        self.check_name_len(Self::leaf_name(dst))?;
         let dst_real = self.resolve_parent(dst)?;
         match self {
             FsKind::Ext(e) => e.link(&self.resolve_parent(src)?, &dst_real),
@@ -1523,6 +1540,10 @@ impl FsKind {
             Some(0) | None => Ok(format!("/{}", p.trim_start_matches('/'))),
             Some(i) => {
                 let parent = self.resolve(&p[..i], true)?;
+                let st = self.stat(&parent)?;
+                if !st.is_dir {
+                    return Err(Error::new(format!("{parent}: not a directory")));
+                }
                 Ok(format!("{}/{}", parent.trim_end_matches('/'), &p[i + 1..]))
             }
         }

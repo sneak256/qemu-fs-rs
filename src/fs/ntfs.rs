@@ -28,10 +28,12 @@ pub struct Ntfs {
     pub total_sectors: u64,
     pub serial: u64,
     pub mft_lcn: u64,
+    mftmirr_lcn: u64,
     pub mft_record_size: u32,
     pub index_block_size: u32,
     pub volume_label: String,
     mft_runs: Vec<(u64, u64)>, // (lcn, cluster count)
+    upcase: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -43,6 +45,7 @@ pub struct Attr {
     pub value: Vec<u8>,
     pub runs: Vec<(u64, u64)>,
     pub real_size: u64,
+    pub allocated_size: u64,
     /// compression unit as a power of two clusters (only for compressed streams)
     pub comp_unit: u16,
 }
@@ -80,15 +83,74 @@ fn filetime_to_unix(ft: u64) -> u32 {
 }
 
 fn utf16_name(b: &[u8]) -> String {
-    let mut s = String::new();
+    let mut units = Vec::with_capacity(b.len() / 2);
     for c in b.chunks_exact(2) {
         let u = u16::from_le_bytes([c[0], c[1]]);
         if u == 0 {
             break;
         }
-        s.push(char::from_u32(u as u32).unwrap_or('\u{fffd}'));
+        units.push(u);
     }
-    s
+    String::from_utf16_lossy(&units)
+}
+
+fn default_upcase_table() -> Vec<u16> {
+    (0..=0xffffu32)
+        .map(|u| {
+            if (0x61..=0x7a).contains(&u) {
+                (u - 0x20) as u16
+            } else {
+                u as u16
+            }
+        })
+        .collect()
+}
+
+fn index_name_units(key: &[u8]) -> Option<Vec<u16>> {
+    if key.len() < 66 {
+        return None;
+    }
+    let nl = key[64] as usize;
+    if 66 + nl * 2 > key.len() {
+        return None;
+    }
+    Some(
+        key[66..66 + nl * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect(),
+    )
+}
+
+/// NTFS `$I30` collation: compare UTF-16 code units 1:1 through the volume's
+/// `$UpCase` table, then (for case-only ties) raw UTF-16 code units, matching
+/// ntfs-3g's `ntfs_file_values_compare`.
+fn compare_index_keys_with_upcase(upcase: &[u16], a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let up = |u: u16| upcase.get(u as usize).copied().unwrap_or(u);
+    let ua = index_name_units(a).unwrap_or_default();
+    let ub = index_name_units(b).unwrap_or_default();
+    let n = ua.len().min(ub.len());
+    for i in 0..n {
+        match up(ua[i]).cmp(&up(ub[i])) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    match ua.len().cmp(&ub.len()) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+    for i in 0..n {
+        match ua[i].cmp(&ub[i]) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    match a.get(65).cmp(&b.get(65)) {
+        Ordering::Equal => a.cmp(b),
+        ord => ord,
+    }
 }
 
 fn parse_runlist(b: &[u8]) -> Vec<(u64, u64)> {
@@ -143,6 +205,7 @@ impl Ntfs {
         let sectors_per_cluster = b[13] as u32;
         let total_sectors = rd_le64(&b, 0x28);
         let mft_lcn = rd_le64(&b, 0x30);
+        let mftmirr_lcn = rd_le64(&b, 0x38);
         let clusters_per_record = b[0x40] as i8;
         let clusters_per_index = b[0x41] as i8;
         let serial = rd_le64(&b, 0x48);
@@ -177,10 +240,12 @@ impl Ntfs {
             total_sectors,
             serial,
             mft_lcn,
+            mftmirr_lcn,
             mft_record_size: record_size,
             index_block_size: index_block,
             volume_label: String::new(),
             mft_runs: vec![(mft_lcn, 0)],
+            upcase: default_upcase_table(),
         };
         // Bootstrap $MFT from record 0 (assume the first record is contiguous),
         // then replace the mapping with $MFT's own $DATA runlist.
@@ -201,7 +266,50 @@ impl Ntfs {
                 }
             }
         }
+        // $UpCase (MFT record 10): 65536 little-endian u16 entries mapping each
+        // UTF-16 code unit 1:1. NTFS collation compares these code units, not
+        // Rust Unicode scalar values or multi-character uppercase expansions.
+        if let Ok(rec) = fs.record(10) {
+            if let Some(a) = rec.attrs.iter().find(|a| a.kind == ATTR_DATA && a.name.is_empty()) {
+                if let Ok(data) = fs.read_stream(a) {
+                    let n = (data.len() / 2).min(65536);
+                    if n > 0 {
+                        let mut table = default_upcase_table();
+                        for i in 0..n {
+                            table[i] = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]);
+                        }
+                        fs.upcase = table;
+                    }
+                }
+            }
+        }
+        // The authoritative index block size for directories is in the root
+        // directory's $INDEX_ROOT. On volumes whose cluster is 64 KiB mkntfs
+        // leaves the boot byte as 0 while $INDEX_ROOT says 4096 bytes.
+        if let Ok(root) = fs.record(5) {
+            let bs = fs.effective_index_block_size(&root);
+            let bps = fs.bytes_per_sector as usize;
+            if bs >= bps && bs.is_power_of_two() && bs % bps == 0 {
+                fs.index_block_size = bs as u32;
+            }
+        }
         Ok(fs)
+    }
+
+    fn upcase_unit(&self, u: u16) -> u16 {
+        self.upcase.get(u as usize).copied().unwrap_or(u)
+    }
+
+    fn names_equal(&self, a: &str, b: &str) -> bool {
+        let mut ia = a.encode_utf16();
+        let mut ib = b.encode_utf16();
+        loop {
+            match (ia.next(), ib.next()) {
+                (Some(x), Some(y)) if self.upcase_unit(x) == self.upcase_unit(y) => {}
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
     }
 
     fn lcn_to_offset(&self, lcn: u64) -> u64 {
@@ -320,6 +428,7 @@ impl Ntfs {
                 value: Vec::new(),
                 runs: Vec::new(),
                 real_size: 0,
+                allocated_size: 0,
                 comp_unit: 0,
             };
             if non_resident {
@@ -329,6 +438,7 @@ impl Ntfs {
                 // clamp to the volume: a forged size must not drive allocation
                 let vol = self.total_sectors.saturating_mul(self.bytes_per_sector as u64);
                 attr.real_size = rd_le64(a, 48).min(vol);
+                attr.allocated_size = rd_le64(a, 40).min(vol).max(attr.real_size);
                 attr.comp_unit = rd_le16(a, 34);
                 if run_off < a.len() {
                     attr.runs = parse_runlist(&a[run_off..]);
@@ -340,6 +450,7 @@ impl Ntfs {
                     attr.value = a[voff..voff + vlen].to_vec();
                 }
                 attr.real_size = (vlen as u64).min(a.len() as u64);
+                attr.allocated_size = attr.real_size;
             }
             attrs.push(attr);
             pos += length;
@@ -477,7 +588,7 @@ impl Ntfs {
         let alloc = rec.attrs.iter().find(|a| a.kind == ATTR_INDEX_ALLOCATION);
         if let Some(a) = alloc {
             let data = self.read_stream(a)?;
-            let bs = self.index_block_size as usize;
+            let bs = self.effective_index_block_size(rec);
             let mut pos = 0usize;
             while bs >= 0x30 && pos + bs <= data.len() {
                 let blk = &data[pos..pos + bs];
@@ -570,7 +681,7 @@ impl Ntfs {
             let items = self.dir_items(&rec)?;
             let it = items
                 .iter()
-                .find(|i| i.name.eq_ignore_ascii_case(part))
+                .find(|i| self.names_equal(&i.name, part))
                 .ok_or_else(|| Error::new(format!("ntfs: not found: {part}")))?;
             rec = self.record(it.mft_ref)?;
         }
@@ -602,7 +713,7 @@ impl Ntfs {
         let a = rec
             .attrs
             .iter()
-            .find(|a| a.kind == ATTR_DATA && a.name.eq_ignore_ascii_case(stream))
+            .find(|a| a.kind == ATTR_DATA && self.names_equal(&a.name, stream))
             .ok_or_else(|| Error::new(format!("ntfs: {path} has no stream {stream:?}")))?;
         self.read_stream(a)
     }
@@ -746,7 +857,60 @@ impl Ntfs {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_runlist;
+    use super::{
+        compare_index_keys_with_upcase, default_upcase_table, parse_runlist, utf16_name,
+    };
+    use std::cmp::Ordering;
+
+    fn key_of(name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut k = vec![0u8; 66];
+        k[64] = units.len() as u8;
+        for u in units {
+            k.extend_from_slice(&u.to_le_bytes());
+        }
+        k
+    }
+
+    #[test]
+    fn collation_is_one_to_one_upcase_not_full_uppercase() {
+        let up = default_upcase_table();
+        // "strasse" vs "straße": naive to_uppercase() expands ß->SS and ties;
+        // NTFS compares one UTF-16 code unit at a time: 'S' (0x53) < 'ß' (0xdf).
+        assert_eq!(
+            compare_index_keys_with_upcase(&up, &key_of("strasse"), &key_of("straße")),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn collation_non_bmp_uses_utf16_code_units() {
+        let up = default_upcase_table();
+        // U+1F600 encodes as D83D DE00, which sorts before U+E000 by UTF-16
+        // code unit (but after it by Unicode scalar value).
+        assert_eq!(
+            compare_index_keys_with_upcase(&up, &key_of("😀"), &key_of("\u{e000}")),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn collation_uses_volume_upcase_then_raw_case() {
+        let mut up = default_upcase_table();
+        // Map 'x' -> 'B' so upcase comparison ties, then raw code units break
+        // the tie: 'x' (0x78) > 'B' (0x42).
+        up['x' as usize] = 'B' as u16;
+        assert_eq!(
+            compare_index_keys_with_upcase(&up, &key_of("x"), &key_of("B")),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn utf16_name_preserves_surrogate_pairs() {
+        let bytes: Vec<u8> = "😀x\0".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(utf16_name(&bytes), "😀x");
+    }
 
     #[test]
     fn runlist_single() {
@@ -850,6 +1014,50 @@ impl Ntfs {
     /// Read an attribute's bytes (resident or through its runlist).
     fn attr_bytes(&self, a: &Attr) -> Result<Vec<u8>> {
         self.read_stream(a)
+    }
+
+    /// Read the whole allocated range of a non-resident attribute (used for
+    /// $INDEX_ALLOCATION where real_size can be smaller than allocated_size,
+    /// e.g. one 4 KiB index block in a 64 KiB cluster).
+    fn attr_allocated_bytes(&self, a: &Attr) -> Result<Vec<u8>> {
+        let mut b = a.clone();
+        if b.non_resident && b.allocated_size > b.real_size {
+            b.real_size = b.allocated_size;
+        }
+        self.read_stream(&b)
+    }
+
+    fn set_nonresident_real_size(&self, number: u64, kind: u32, name: &str, real: u64) -> Result<()> {
+        let raw = self.read_mft_bytes(number)?;
+        let mut attrs = self.collect_attributes(&raw)?;
+        let mut found = false;
+        for a in attrs.iter_mut() {
+            if rd_le32(a, 0) != kind || a[8] == 0 {
+                continue;
+            }
+            let nl = a[9] as usize;
+            let no = rd_le16(a, 10) as usize;
+            let an = if nl > 0 && no + nl * 2 <= a.len() {
+                utf16_name(&a[no..no + nl * 2])
+            } else {
+                String::new()
+            };
+            if an != name {
+                continue;
+            }
+            let alloc = rd_le64(a, 40);
+            if real > alloc {
+                return Err(Error::new("ntfs: real size exceeds allocated size"));
+            }
+            a[48..56].copy_from_slice(&real.to_le_bytes());
+            a[56..64].copy_from_slice(&real.to_le_bytes());
+            found = true;
+            break;
+        }
+        if !found {
+            return Err(Error::new("ntfs: non-resident attribute not found"));
+        }
+        self.write_attribute_list(number, &raw, &attrs)
     }
 
     /// Write into an attribute's stream at a logical offset.
@@ -991,7 +1199,23 @@ impl Ntfs {
         if off == 0 {
             return Err(Error::new("ntfs: cannot write sparse MFT record"));
         }
-        self.dev.write_at(&buf, off)
+        self.dev.write_at(&buf, off)?;
+        // Keep $MFTMirr in sync for the mirrored prefix (4 records, or
+        // cluster_size/mft_record_size records when one cluster holds more).
+        let mirror_count = if (self.cluster_size as u64) <= 4 * self.mft_record_size as u64 {
+            4
+        } else {
+            (self.cluster_size / self.mft_record_size) as u64
+        };
+        if number < mirror_count && self.mftmirr_lcn != 0 {
+            let moff = self.lcn_to_offset(self.mftmirr_lcn)
+                + number * self.mft_record_size as u64;
+            let vol = self.total_sectors.saturating_mul(self.bytes_per_sector as u64);
+            if moff + self.mft_record_size as u64 <= vol {
+                self.dev.write_at(&buf, moff)?;
+            }
+        }
+        Ok(())
     }
 
     fn volume_bitmap(&self) -> Result<(Attr, Vec<u8>)> {
@@ -1209,7 +1433,12 @@ impl Ntfs {
             v.extend_from_slice(&ATTR_FILE_NAME.to_le_bytes()); // indexed attribute type
             v.extend_from_slice(&1u32.to_le_bytes()); // collation: file name
             v.extend_from_slice(&self.index_block_size.to_le_bytes());
-            v.push(1);
+            let cpi: u8 = if self.cluster_size <= self.index_block_size {
+                (self.index_block_size / self.cluster_size) as u8
+            } else {
+                (self.index_block_size / self.bytes_per_sector) as u8
+            };
+            v.push(cpi);
             v.extend_from_slice(&[0, 0, 0]);
             // INDEX_HEADER
             v.extend_from_slice(&0x10u32.to_le_bytes()); // entries start right after header
@@ -1338,14 +1567,15 @@ impl Ntfs {
     /// every entry, the resident root shrinks to a subnode pointer.
     fn create_index_allocation(&self, dir_rec: &Record, entries: &[u8]) -> Result<()> {
         let cs = self.cluster_size as usize;
-        let mut bs = self.index_block_size as usize;
-        if bs < cs {
-            bs = cs;
-        }
-        bs = ((bs + cs - 1) / cs) * cs;
-        let nclusters = (bs / cs) as u64;
-        let clusters = self.alloc_clusters(nclusters)?;
         let bps = self.bytes_per_sector as usize;
+        // Keep the index block size from $INDEX_ROOT. It may be smaller than
+        // the cluster; allocation is still rounded up to whole clusters.
+        let bs = self.effective_index_block_size(dir_rec);
+        if bs < bps || bs % bps != 0 || cs == 0 {
+            return Err(Error::new("ntfs: bad index block size"));
+        }
+        let nclusters = ((bs + cs - 1) / cs).max(1) as u64;
+        let clusters = self.alloc_clusters(nclusters)?;
         let usa_off = 0x28usize;
         let usa_cnt = bs / bps + 1;
         let entry_off = ((usa_off + usa_cnt * 2 + 7) & !7usize) - 0x18;
@@ -1511,7 +1741,7 @@ impl Ntfs {
             .iter()
             .find(|a| a.kind == ATTR_INDEX_ALLOCATION)
             .ok_or_else(|| Error::new("ntfs: directory index is full (no $INDEX_ALLOCATION)"))?;
-        let bs = self.index_block_size as usize;
+        let bs = self.effective_index_block_size(dir_rec);
         let mut data = self.attr_bytes(alloc)?;
         let mut off = 0usize;
         while off + bs <= data.len() {
@@ -1737,7 +1967,7 @@ impl Ntfs {
 
     fn find_child(&self, dir: &Record, name: &str) -> Result<Option<u64>> {
         for it in self.dir_items(dir)? {
-            if it.name.eq_ignore_ascii_case(name) {
+            if self.names_equal(&it.name, name) {
                 return Ok(Some(it.mft_ref));
             }
         }
@@ -1745,25 +1975,23 @@ impl Ntfs {
     }
 
 
-    fn index_name_of_key(key: &[u8]) -> Option<(String, u8)> {
-        if key.len() < 66 {
-            return None;
-        }
-        let nl = key[64] as usize;
-        let ns = key[65];
-        if 66 + nl * 2 > key.len() {
-            return None;
-        }
-        let mut s = String::new();
-        for c in key[66..66 + nl * 2].chunks_exact(2) {
-            s.push(char::from_u32(u16::from_le_bytes([c[0], c[1]]) as u32).unwrap_or('\u{fffd}'));
-        }
-        Some((s, ns))
+    fn compare_index_keys(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        compare_index_keys_with_upcase(&self.upcase, a, b)
     }
 
-    fn flat_sort_key(key: &[u8]) -> (String, u8, Vec<u8>) {
-        let (name, ns) = Self::index_name_of_key(key).unwrap_or_default();
-        (name.to_uppercase(), ns, key.to_vec())
+    /// The directory's actual index block size comes from its $INDEX_ROOT
+    /// header (offset 8); fall back to the boot-sector value if malformed.
+    fn effective_index_block_size(&self, rec: &Record) -> usize {
+        let bps = self.bytes_per_sector as usize;
+        if let Some(a) = rec.attrs.iter().find(|a| a.kind == ATTR_INDEX_ROOT) {
+            if a.value.len() >= 12 {
+                let bs = rd_le32(&a.value, 8) as usize;
+                if bs >= bps && bs.is_power_of_two() && bs % bps == 0 {
+                    return bs;
+                }
+            }
+        }
+        self.index_block_size as usize
     }
 
     /// Collect every real index entry (file_ref, $FILE_NAME key) from a
@@ -1805,7 +2033,7 @@ impl Ntfs {
         }
         if let Some(alloc) = dir.attrs.iter().find(|a| a.kind == ATTR_INDEX_ALLOCATION) {
             let data = self.attr_bytes(alloc)?;
-            let bs = self.index_block_size as usize;
+            let bs = self.effective_index_block_size(dir);
             let block = self.bytes_per_sector as usize;
             let mut off = 0usize;
             while bs >= 0x40 && off + bs <= data.len() {
@@ -1865,7 +2093,7 @@ impl Ntfs {
     fn rebuild_dir_index(&self, dir_number: u64, entries: &[(u64, Vec<u8>)]) -> Result<()> {
         let dir = self.record(dir_number)?;
         let mut entries = entries.to_vec();
-        entries.sort_by_key(|(_, k)| Self::flat_sort_key(k));
+        entries.sort_by(|a, b| self.compare_index_keys(&a.1, &b.1));
         let root_attr = dir
             .attrs
             .iter()
@@ -1915,23 +2143,38 @@ impl Ntfs {
             .find(|a| a.kind == ATTR_INDEX_ALLOCATION)
             .cloned()
             .ok_or_else(|| Error::new("ntfs: missing $INDEX_ALLOCATION"))?;
-        let mut data = self.attr_bytes(&alloc)?;
+        let mut data = self.attr_allocated_bytes(&alloc)?;
+        let bps = self.bytes_per_sector as usize;
         let cs = self.cluster_size as usize;
-        let mut bs = self.index_block_size as usize;
-        if bs < cs {
-            bs = cs;
+        // The index block size lives in $INDEX_ROOT (offset 8); it may be
+        // smaller than the cluster size (e.g. 4 KiB blocks on a 64 KiB cluster
+        // volume). In that case INDEX_BLOCK VCNs are counted in sectors, not
+        // clusters (ntfs-3g: vcn_size_bits = sector bits when cluster > block).
+        let root_bs = rd_le32(&old_root_val, 8) as usize;
+        let bs = if root_bs >= bps && root_bs.is_power_of_two() {
+            root_bs
+        } else {
+            self.index_block_size as usize
+        };
+        if bs < bps || bs % bps != 0 {
+            return Err(Error::new("ntfs: bad index block size"));
         }
-        bs = ((bs + cs - 1) / cs) * cs;
+        let vcn_unit = if cs <= bs { cs } else { bps };
+        if vcn_unit == 0 || bs % vcn_unit != 0 {
+            return Err(Error::new("ntfs: index block size is not aligned"));
+        }
+        let vcn_step = (bs / vcn_unit) as u64;
         let max_blocks = data.len() / bs;
         if max_blocks == 0 {
             return Err(Error::new("ntfs: empty $INDEX_ALLOCATION"));
         }
-        let bps = self.bytes_per_sector as usize;
         let usa_off = 0x28usize;
         let usa_cnt = bs / bps + 1;
         let blk_eoff = ((usa_off + usa_cnt * 2 + 7) & !7usize) - 0x18;
+        if blk_eoff + 0x18 + 16 > bs {
+            return Err(Error::new("ntfs: index block is too small"));
+        }
         let leaf_cap = bs.saturating_sub(0x18 + blk_eoff + 16);
-        let vcn_step = (bs / cs).max(1) as u64;
         // Pack sorted entries greedily into leaf blocks; entries between two
         // leaves become root separator entries whose subnode points at the
         // preceding leaf.
@@ -2056,6 +2299,10 @@ impl Ntfs {
         val[28..32].copy_from_slice(&1u32.to_le_bytes());
         val.extend_from_slice(&root_body);
         val.truncate(16 + used);
+        let used_real = leaves.len() as u64 * bs as u64;
+        if alloc.real_size != used_real {
+            self.set_nonresident_real_size(dir_number, ATTR_INDEX_ALLOCATION, "$I30", used_real)?;
+        }
         self.rewrite_attribute(dir_number, ATTR_INDEX_ROOT, &val)
     }
 
@@ -2063,6 +2310,38 @@ impl Ntfs {
         let mut entries = self.flatten_dir_entries(dir)?;
         entries.retain(|(fr, _)| (fr & 0x0000_ffff_ffff_ffff) != child_no);
         Ok(entries)
+    }
+
+    /// Number of directory names/links referencing an MFT record. The MFT
+    /// header link_count is authoritative; multiple non-DOS $FILE_NAME
+    /// attributes are also treated as hard links (namespace 2 is the optional
+    /// DOS 8.3 companion name of the same link).
+    fn record_link_count(&self, number: u64, rec: &Record) -> Result<u32> {
+        let raw = self.read_mft_bytes(number)?;
+        let links = rd_le16(&raw, 18) as u32;
+        let names = rec
+            .attrs
+            .iter()
+            .filter(|a| {
+                a.kind == ATTR_FILE_NAME && a.value.len() >= 66 && a.value[65] != 2
+            })
+            .count() as u32;
+        Ok(links.max(names))
+    }
+
+    fn reject_hard_links(&self, number: u64, rec: &Record, action: &str) -> Result<()> {
+        // Directories cannot be hard-linked in NTFS; record 2 in the header
+        // link_count field is the directory convention used by build_record.
+        if rec.is_dir {
+            return Ok(());
+        }
+        let n = self.record_link_count(number, rec)?;
+        if n > 1 {
+            return Err(Error::new(format!(
+                "ntfs: cannot {action} a hard-linked file ({n} links)"
+            )));
+        }
+        Ok(())
     }
 
     fn free_record_runs(&self, rec: &Record) -> Result<()> {
@@ -2092,6 +2371,11 @@ impl Ntfs {
     fn clear_mft_record_inuse(&self, number: u64) -> Result<()> {
         let mut raw = self.read_mft_bytes(number)?;
         let flags = rd_le16(&raw, 22);
+        if flags & 0x2 == 0 && rd_le16(&raw, 18) > 1 {
+            return Err(Error::new(
+                "ntfs: refusing to free an MFT record with multiple hard links",
+            ));
+        }
         raw[22..24].copy_from_slice(&(flags & !1u16).to_le_bytes());
         self.write_record(number, &raw)?;
         let links = rd_le16(&raw, 18);
@@ -2109,6 +2393,7 @@ impl Ntfs {
             .find_child(parent, name)?
             .ok_or_else(|| Error::new(format!("ntfs: {name}: no such file or directory")))?;
         let rec = self.record(child)?;
+        self.reject_hard_links(child, &rec, "remove")?;
         if rec.is_dir {
             let items = self.dir_items(&rec)?;
             if items.iter().any(|it| it.name != ".") {
@@ -2166,6 +2451,7 @@ impl Ntfs {
             if crec.is_dir {
                 return Err(Error::new(format!("ntfs: {path} is a directory")));
             }
+            self.reject_hard_links(child, &crec, "overwrite")?;
             // overwrite: drop the old $DATA clusters, write a new record
             let old = crec.attrs.iter().find(|a| a.kind == ATTR_DATA && a.name.is_empty());
             if let Some(a) = old {
@@ -2306,8 +2592,8 @@ impl Ntfs {
         {
             return Err(Error::new("ntfs: cannot rename the root directory"));
         }
-        if sparent == dparent && sname.eq_ignore_ascii_case(&dname) {
-            return Ok(());
+        if sname == "." || sname == ".." || dname == "." || dname == ".." {
+            return Err(Error::new("ntfs: '.' and '..' are reserved names"));
         }
         let sp = self.resolve_record(&sparent)?;
         let dp = self.resolve_record(&dparent)?;
@@ -2317,9 +2603,13 @@ impl Ntfs {
         let src_child = self
             .find_child(&sp, &sname)?
             .ok_or_else(|| Error::new(format!("ntfs: {src}: no such file or directory")))?;
+        if sp.number == dp.number && sname == dname {
+            return Ok(());
+        }
         let src_rec = self.record(src_child)?;
+        self.reject_hard_links(src_child, &src_rec, "rename")?;
         if src_rec.is_dir {
-            // reject moving a directory into its own subtree
+            // reject moving a directory into its own subtree before any write
             let mut cur = dp.number;
             let mut guard = 0;
             while cur != 5 && guard < 128 {
@@ -2337,25 +2627,29 @@ impl Ntfs {
                 return Err(Error::new("ntfs: cannot move a directory into itself"));
             }
         }
-        // POSIX rename overwrite semantics.
+        // POSIX rename overwrite semantics. A case-only rename resolves to the
+        // same MFT record; keep it and rewrite its directory entry / $FILE_NAME.
         if let Some(dst_child) = self.find_child(&dp, &dname)? {
             if dst_child == src_child {
-                return Ok(());
-            }
-            let drec = self.record(dst_child)?;
-            if drec.is_dir != src_rec.is_dir {
-                return Err(Error::new(
-                    "ntfs: cannot overwrite a directory with a file or a file with a directory",
-                ));
-            }
-            if drec.is_dir {
-                let items = self.dir_items(&drec)?;
-                if items.iter().any(|it| it.name != ".") {
-                    return Err(Error::new("ntfs: destination directory is not empty"));
+                if sp.number != dp.number {
+                    return Ok(());
                 }
+            } else {
+                let drec = self.record(dst_child)?;
+                if drec.is_dir != src_rec.is_dir {
+                    return Err(Error::new(
+                        "ntfs: cannot overwrite a directory with a file or a file with a directory",
+                    ));
+                }
+                if drec.is_dir {
+                    let items = self.dir_items(&drec)?;
+                    if items.iter().any(|it| it.name != ".") {
+                        return Err(Error::new("ntfs: destination directory is not empty"));
+                    }
+                }
+                // remove destination entry from its parent and free its record
+                self.remove_child_entry(&dp, &dname, true)?;
             }
-            // remove destination entry from its parent and free its record
-            self.remove_child_entry(&dp, &dname, true)?;
         }
         // Reload parents after any overwrite removed an entry.
         let sp = self.record(sp.number)?;

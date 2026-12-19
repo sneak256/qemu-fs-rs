@@ -862,11 +862,13 @@ impl Ext {
         Ok(())
     }
 
-    fn set_extents(&self, ino: u32, inode: &mut [u8], runs: &[(u64, u64)], size: u64, blocks512: u64) -> Result<()> {
+    /// `runs` are (logical block, physical block, length); logical holes are
+    /// represented by gaps between the logical starts of adjacent runs.
+    fn set_extents(&self, ino: u32, inode: &mut [u8], runs: &[(u64, u64, u64)], size: u64, blocks512: u64) -> Result<()> {
         let bs = self.block_size as usize;
         let per = (bs - 12) / 12;
         let mut meta = 0u64;
-        fn chunks_len(runs: &[(u64, u64)], per: usize) -> usize {
+        fn chunks_len(runs: &[(u64, u64, u64)], per: usize) -> usize {
             (runs.len() + per - 1) / per
         }
         for b in inode[40..100].iter_mut() {
@@ -877,22 +879,19 @@ impl Ext {
             inode[42..44].copy_from_slice(&(runs.len() as u16).to_le_bytes());
             inode[44..46].copy_from_slice(&4u16.to_le_bytes());
             inode[46..48].copy_from_slice(&0u16.to_le_bytes());
-            let mut logical = 0u64;
-            for (i, (start, len)) in runs.iter().enumerate() {
+            for (i, (logical, start, len)) in runs.iter().enumerate() {
                 let o = 52 + i * 12;
-                inode[o..o + 4].copy_from_slice(&(logical as u32).to_le_bytes());
+                inode[o..o + 4].copy_from_slice(&(*logical as u32).to_le_bytes());
                 inode[o + 4..o + 6].copy_from_slice(&(*len as u16).to_le_bytes());
                 inode[o + 6..o + 8].copy_from_slice(&((*start >> 32) as u16).to_le_bytes());
                 inode[o + 8..o + 12].copy_from_slice(&(*start as u32).to_le_bytes());
-                logical += *len;
             }
         } else {
             // Leaves carry up to `per` extents; the root holds 4 index entries, so
             // 4 leaves can hang straight off it (depth 1). Beyond that one index
             // block is inserted (depth 2). eh_depth = depth of the subtree below.
-            let chunks: Vec<&[(u64, u64)]> = runs.chunks(per).collect();
+            let chunks: Vec<&[(u64, u64, u64)]> = runs.chunks(per).collect();
             let leaf_blocks = self.alloc_blocks(chunks.len() as u64)?;
-            let mut logical = 0u64;
             let mut leaves: Vec<(u32, u64)> = Vec::new();
             for (li, chunk) in chunks.iter().enumerate() {
                 let mut blk = vec![0u8; bs];
@@ -900,14 +899,13 @@ impl Ext {
                 blk[2..4].copy_from_slice(&(chunk.len() as u16).to_le_bytes());
                 blk[4..6].copy_from_slice(&(per as u16).to_le_bytes());
                 blk[6..8].copy_from_slice(&0u16.to_le_bytes());
-                let first = logical;
-                for (i, (start, len)) in chunk.iter().enumerate() {
+                let first = chunk[0].0;
+                for (i, (logical, start, len)) in chunk.iter().enumerate() {
                     let o = 12 + i * 12;
-                    blk[o..o + 4].copy_from_slice(&(logical as u32).to_le_bytes());
+                    blk[o..o + 4].copy_from_slice(&(*logical as u32).to_le_bytes());
                     blk[o + 4..o + 6].copy_from_slice(&(*len as u16).to_le_bytes());
                     blk[o + 6..o + 8].copy_from_slice(&((*start >> 32) as u16).to_le_bytes());
                     blk[o + 8..o + 12].copy_from_slice(&(*start as u32).to_le_bytes());
-                    logical += *len;
                 }
                 self.csum_ext_block(ino, rd_le32(inode, 100), &mut blk);
                 self.write_block(leaf_blocks[li], &blk)?;
@@ -1020,12 +1018,14 @@ impl Ext {
         };
         let nblocks = (data.len() as u64 + self.block_size as u64 - 1) / self.block_size as u64;
         let blocks = self.alloc_blocks(nblocks)?;
-        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut runs: Vec<(u64, u64, u64)> = Vec::new(); // (logical, physical, len)
+        let mut logical = 0u64;
         for b in &blocks {
             match runs.last_mut() {
-                Some((s, l)) if *s + *l == *b => *l += 1,
-                _ => runs.push((*b, 1)),
+                Some((l, st, len)) if *l + *len == logical && *st + *len == *b => *len += 1,
+                _ => runs.push((logical, *b, 1)),
             }
+            logical += 1;
         }
         for (i, b) in blocks.iter().enumerate() {
             let start = i * self.block_size as usize;
@@ -1430,6 +1430,9 @@ impl Ext {
                 name.len()
             )));
         }
+        if name == "." || name == ".." {
+            return Err(Error::new("ext: '.' and '..' are reserved file names"));
+        }
         if name.contains('/') || name.contains('\0') {
             return Err(Error::new("ext: file name contains an illegal character"));
         }
@@ -1795,7 +1798,7 @@ impl Ext {
             let runs = self.extent_runs(&raw)?;
             let old_meta = self.extent_meta_blocks(&raw)?;
             let new_blocks = (new_size + bs - 1) / bs;
-            let mut kept: Vec<(u64, u64)> = Vec::new(); // (physical start, count)
+            let mut kept: Vec<(u64, u64, u64)> = Vec::new(); // (logical start, physical start, count)
             let mut kept_count = 0u64;
             for (logical, phys, len) in &runs {
                 if *logical >= new_blocks {
@@ -1806,8 +1809,8 @@ impl Ext {
                     continue;
                 }
                 match kept.last_mut() {
-                    Some((p, c)) if *p + *c == *phys => *c += take,
-                    _ => kept.push((*phys, take)),
+                    Some((l, p, c)) if *l + *c == *logical && *p + *c == *phys => *c += take,
+                    _ => kept.push((*logical, *phys, take)),
                 }
                 kept_count += take;
             }
@@ -1835,7 +1838,7 @@ impl Ext {
             raw[16..20].copy_from_slice(&t.to_le_bytes());
             self.write_inode(ino, &mut raw)?;
             let mut kept_set = std::collections::HashSet::new();
-            for (p, c) in &kept {
+            for (_, p, c) in &kept {
                 for k in 0..*c {
                     kept_set.insert(*p + k);
                 }
@@ -1955,21 +1958,10 @@ impl Ext {
         let mut sraw = self.inode_raw(sino)?;
         let smode = rd_le16(&sraw, 0);
         let is_dir = smode & S_IFDIR != 0;
-        if let Some(dino) = self.lookup(dpino, &dname)? {
-            if dino == sino {
-                return Ok(());
-            }
-            let draw = self.inode_raw(dino)?;
-            let d_is_dir = rd_le16(&draw, 0) & S_IFDIR != 0;
-            if d_is_dir != is_dir {
-                return Err(Error::new(
-                    "ext: cannot overwrite a directory with a file or a file with a directory",
-                ));
-            }
-            self.remove(dst)?;
-        }
         if is_dir {
-            // Reject moving a directory into its own subtree.
+            // Reject moving a directory into its own subtree before touching
+            // the destination: an overwrite would otherwise delete a child of
+            // the source directory before this check fails.
             let mut cur = dpino;
             let mut guard = 0;
             while cur != 2 && guard < 100000 {
@@ -1985,6 +1977,19 @@ impl Ext {
             if cur == sino || dpino == sino {
                 return Err(Error::new("ext: cannot move a directory into itself"));
             }
+        }
+        if let Some(dino) = self.lookup(dpino, &dname)? {
+            if dino == sino {
+                return Ok(());
+            }
+            let draw = self.inode_raw(dino)?;
+            let d_is_dir = rd_le16(&draw, 0) & S_IFDIR != 0;
+            if d_is_dir != is_dir {
+                return Err(Error::new(
+                    "ext: cannot overwrite a directory with a file or a file with a directory",
+                ));
+            }
+            self.remove(dst)?;
         }
         let ftype: u8 = match smode & S_IFMT {
             0x4000 => 2,
