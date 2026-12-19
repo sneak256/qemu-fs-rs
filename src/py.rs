@@ -20,6 +20,13 @@ fn err(e: io::Error) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
 
+fn super_replay_err() -> PyErr {
+    PyRuntimeError::new_err(
+        "journal replay/force is not supported on Android super logical partitions; \
+         open the partition read-only or use a raw extracted image",
+    )
+}
+
 /// Accept bytes-like objects and report `str` as a user error, not a PyO3
 /// extraction failure such as "Can't extract 'str' to 'Vec'".
 fn bytes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
@@ -1031,16 +1038,24 @@ impl Image {
             ));
         }
         if (replay || force) && (super_partition.is_some() || super_slot.is_some()) {
-            return Err(PyRuntimeError::new_err(
-                "journal replay/force is not supported on Android super logical partitions; \
-                 open the partition read-only or use a raw extracted image",
-            ));
+            return Err(super_replay_err());
         }
         if (replay || force) && !self.dev.writable() {
             if self.format == "android_sparse" || self.format == "android_super" {
+                let is_super = android_super::scan(&self.dev, None)
+                    .map(|p| !p.is_empty())
+                    .unwrap_or(false);
+                if is_super {
+                    return Err(super_replay_err());
+                }
                 return Err(PyRuntimeError::new_err(
                     "journal replay/force is not supported inside read-only Android sparse/super images",
                 ));
+            }
+            // Reject raw/wrapped super images before replay_on_copy makes a
+            // full temporary copy of a possibly huge image.
+            if !android_super::scan(&self.dev, None).map_err(err)?.is_empty() {
+                return Err(super_replay_err());
             }
             if !replay_copy {
                 return Err(PyRuntimeError::new_err(
@@ -1154,10 +1169,7 @@ fn fs_from_dev(
     let super_parts = android_super::scan(&dev, None).map_err(err)?;
     if !super_parts.is_empty() {
         if opts.replay_journal || opts.force {
-            return Err(PyRuntimeError::new_err(
-                "journal replay/force is not supported on Android super logical partitions; \
-                 open the partition read-only or use a raw extracted image",
-            ));
+            return Err(super_replay_err());
         }
         let mut fs_found: Vec<(String, FsKind)> = Vec::new();
         for sp in &super_parts {
@@ -1199,6 +1211,10 @@ fn fs_from_super(
             "image contains no Android super LP metadata (see .super_partitions())",
         ));
     }
+    let slot_desc = match slot {
+        Some(n) => format!("slot {n}"),
+        None => "the selected metadata slot".to_string(),
+    };
     let name = match name {
         Some(n) => n,
         None => {
@@ -1224,12 +1240,12 @@ fn fs_from_super(
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(PyRuntimeError::new_err(format!(
-                    "multiple filesystems found in Android super metadata slot {slot:?} ({list}); \
+                    "multiple filesystems found in Android super metadata {slot_desc} ({list}); \
                      pass super_partition='NAME' to choose one explicitly (see .super_partitions())"
                 )));
             }
             return Err(PyRuntimeError::new_err(format!(
-                "no supported filesystem found in Android super metadata slot {slot:?}; \
+                "no supported filesystem found in Android super metadata {slot_desc}; \
                  partitions: {}",
                 parts
                     .iter()

@@ -77,7 +77,7 @@ fn usage() -> ExitCode {
          \x20 --partition N    operate inside partition N\n\
          \x20 --lv NAME        operate inside LVM2 logical volume NAME (or vg/name)\n\
          \x20 --super-partition NAME  operate inside Android super logical partition NAME\n\
-         \x20 --super-slot N   Android super metadata slot (0 or 1)\n\
+         \x20 --super-slot N   Android super metadata slot index\n\
          \x20 --no-follow      stat the symlink itself\n\
          \x20 --xattr NAME=VALUE  set an xattr on put (repeatable)\n\
          \x20 --preserve-xattr copy the source file's host xattrs on put\n\
@@ -172,8 +172,25 @@ fn open_fs(
     write: bool,
     allow_backing: bool,
 ) -> std::result::Result<fs::FsKind, String> {
-    let dev = format::open_ext_opts(file, fmt, write || replay || force, allow_backing)
-        .map_err(|e| e.to_string())?;
+    let dev = match format::open_ext_opts(file, fmt, write || replay || force, allow_backing) {
+        Ok(d) => d,
+        Err(e) if !write && (replay || force) => {
+            // Replay/force imply a writable open, which read-only wrappers
+            // such as android_sparse reject before super detection. Reopen
+            // read-only once so a sparse-wrapped super reports the same
+            // super-specific error as a raw one.
+            if let Ok(ro) = format::open_ext_opts(file, fmt, false, allow_backing) {
+                let is_super = android_super::scan(&ro, None)
+                    .map(|p| !p.is_empty())
+                    .unwrap_or(false);
+                if is_super {
+                    return Err("journal replay/force is not supported on Android super logical partitions; open the partition read-only or use a raw extracted image".to_string());
+                }
+            }
+            return Err(e.to_string());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let opts = qemu_fs::fs::ext::OpenOptions {
         replay_journal: replay,
         force,
@@ -219,6 +236,10 @@ fn open_fs(
         if found.len() == 1 {
             return Ok(found.remove(0).1);
         }
+        let slot_desc = match super_slot {
+            Some(n) => format!("slot {n}"),
+            None => "the selected metadata slot".to_string(),
+        };
         if found.len() > 1 {
             let list = found
                 .iter()
@@ -226,13 +247,11 @@ fn open_fs(
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(format!(
-                "multiple filesystems found in Android super metadata slot {:?} ({list}); pass --super-partition NAME",
-                super_slot
+                "multiple filesystems found in Android super metadata {slot_desc} ({list}); pass --super-partition NAME"
             ));
         }
         return Err(format!(
-            "no supported filesystem found in Android super metadata slot {:?}; partitions: {available}",
-            super_slot
+            "no supported filesystem found in Android super metadata {slot_desc}; partitions: {available}"
         ));
     }
     if let Some(name) = lv {

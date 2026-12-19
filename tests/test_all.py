@@ -4771,14 +4771,23 @@ def t_android_super():
             check(f"super {label} slot-only no fs rejected", False)
         except Exception as e:
             check(f"super {label} slot-only no fs rejected",
-                  "no supported filesystem" in str(e) and "slotp_b" in str(e), str(e)[:140])
+                  "no supported filesystem" in str(e) and "slot 1" in str(e) and
+                  "Some(" not in str(e) and "slotp_b" in str(e), str(e)[:160])
         for kw in ({"replay": True}, {"force": True}):
             try:
                 img.filesystem(**kw)
                 check(f"super {label} auto {list(kw)[0]} rejected", False)
             except Exception as e:
                 check(f"super {label} auto {list(kw)[0]} rejected",
-                      "journal replay/force is not supported" in str(e), str(e)[:120])
+                      "journal replay/force is not supported on Android super logical partitions" in str(e),
+                      str(e)[:140])
+        try:
+            img.filesystem(replay=True, replay_copy=False)
+            check(f"super {label} auto replay no-copy rejected", False)
+        except Exception as e:
+            check(f"super {label} auto replay no-copy rejected",
+                  "journal replay/force is not supported on Android super logical partitions" in str(e),
+                  str(e)[:140])
         try:
             img.filesystem(super_partition="missing")
             check(f"super {label} missing partition error", False)
@@ -5108,6 +5117,14 @@ def t_android_super():
                   "system_b: erofs" in msg and "super_partition" in msg, msg[:160])
         check("super explicit second fs", mi.filesystem(super_partition="system_b")
               .read_file("/hello.txt") == b"hello erofs\n")
+        try:
+            mi.filesystem(super_slot=0)
+            check("super slot multiple fs rejected", False)
+        except Exception as e:
+            msg = str(e)
+            check("super slot multiple fs rejected",
+                  "multiple filesystems found in Android super metadata slot 0" in msg and
+                  "Some(" not in msg and "super_partition" in msg, msg[:180])
 
         # CLI superls / --super-partition / --super-slot, including JSON.
         rc = _run
@@ -5139,10 +5156,11 @@ def t_android_super():
                      sp_path + ":/hello.txt", "--super-slot", "0"], rc=True)
         check("cli --super-slot alone auto fs",
               c == 0 and out == "hello erofs\n", repr(out[:80]))
-        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "superls", super_path,
-                     "--super-slot", "abc"], rc=True)
-        check("cli invalid --super-slot rejected", c != 0 and "invalid int" in out.lower(),
-              out.strip()[:140])
+        for bad_slot in ("abc", "-1", "4294967296"):
+            c, out = rc([sys.executable, "-m", "qemu_fs_cli", "superls", super_path,
+                         "--super-slot", bad_slot], rc=True)
+            check(f"cli invalid --super-slot {bad_slot} rejected",
+                  c == 2 and "invalid --super-slot value" in out, out.strip()[:160])
         c, out = rc([sys.executable, "-m", "qemu_fs_cli", "ls", super_path, "/",
                      "--super-partition", "system_a"], rc=True)
         check("cli --super-partition ls", c == 0 and "hello.txt" in out and "big.bin" in out,
@@ -5187,6 +5205,7 @@ def t_android_super():
                 (["superls", super_path, "--super-slot"], "--super-slot requires a value"),
                 (["--super-slot", "abc", "superls", super_path], "invalid --super-slot value"),
                 (["--super-slot"], "--super-slot requires a value"),
+                (["superls", super_path, "--super-slot", "4294967296"], "invalid --super-slot value"),
             ):
                 c, out = rc([binp] + bad_args, rc=True)
                 check(f"rust cli bad slot {bad_args[-2:]} rejected",
@@ -5200,6 +5219,10 @@ def t_android_super():
             c, out = rc([binp, "cat", super_path + ":/hello.txt", "--force"], rc=True)
             check("rust cli auto super force rejected",
                   c != 0 and "not supported on Android super" in out, out.strip()[:140])
+            for flag in ("--replay-journal", "--force"):
+                c, out = rc([binp, "cat", sp_path + ":/hello.txt", flag], rc=True)
+                check(f"rust cli sparse super {flag} rejected",
+                      c != 0 and "not supported on Android super" in out, out.strip()[:140])
 
         # qfs_http: multi-fs super without flag exits and lists candidates.
         http = os.path.join(os.path.dirname(HERE), "examples", "qfs_http.py")

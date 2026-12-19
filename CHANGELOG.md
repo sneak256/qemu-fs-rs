@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.9.2
+
+Cleanup release for 1.9.1 (the `v1.9.1` and earlier tags and releases are unchanged). Addresses the non-blocking observations from the 1.9.1 review.
+
+- **Super replay/force rejects before copying**: `Image.filesystem(replay=True/force=True)` on a read-only raw/auto-detected super image now scans for LP metadata before `replay_on_copy`, so a huge super image is rejected immediately instead of first copying the whole file. Sparse-wrapped super images now report the same `journal replay/force is not supported on Android super logical partitions` error as raw ones (Rust CLI reopens a sparse image read-only to classify a sparse-wrapped super during `--replay-journal`/`--force`; non-super sparse images still report the read-only sparse error).
+- **Slot-only error wording**: slot-scoped errors now render `Android super metadata slot 1` / `the selected metadata slot` instead of Rust debug formatting (`Some(1)` / `None`). CLI help and README/README.zh-CN describe `--super-slot N` as a metadata slot index rather than only `0/1`.
+- **Python CLI `--super-slot` validation**: non-numeric, negative or greater-than-u32 values are rejected by argparse with `invalid --super-slot value ...` and exit status 2, matching the Rust CLI, instead of surfacing a PyO3 overflow error with status 1.
+- **Tests**: added regressions for the unified super replay/force message on raw and sparse-wrapped super images, `replay_copy=False`, slot-only multi/no-fs messages without debug formatting, Python CLI negative/overflowing slot values, and Rust CLI sparse-super replay/force rejection. Full Python suite: `1283 passed / 0 failed` in the verification environment (5 SKIPs: `ntfs 64k (no mkntfs)` and 4 ntfs-3g checks); `cargo test --release --offline` passes (10 unit tests, `fuzz_malformed`, doc-test); zero compiler warnings. Bumped `qemu-fs` and `qemu-fs-cli` to 1.9.2 (`qemu-fs-cli` requires `qemu-fs>=1.9.2`).
+
 ## 1.9.1
 
 Bug-fix release for 1.9.0 (the `v1.9.0` and earlier tags and releases are unchanged). Addresses the review findings in the Rust CLI, Android super/sparse handling and documentation.

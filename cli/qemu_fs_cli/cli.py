@@ -42,6 +42,14 @@ def _version():
         return getattr(qemu_fs, "__version__", "unknown")
 
 
+def _slot_type(value):
+    if not value.isdigit() or int(value) > 0xFFFFFFFF:
+        raise argparse.ArgumentTypeError(
+            f"invalid --super-slot value {value!r} (expected a non-negative integer)"
+        )
+    return int(value)
+
+
 def _entry(e):
     return {
         "name": e.name,
@@ -751,8 +759,8 @@ def main(argv=None):
                    help="operate inside LVM2 logical volume NAME (name or vg/name)")
     p.add_argument("--super-partition", default=None, metavar="NAME",
                    help="operate inside Android super logical partition NAME")
-    p.add_argument("--super-slot", type=int, default=None, metavar="N",
-                   help="metadata slot for Android super images (0 or 1)")
+    p.add_argument("--super-slot", type=_slot_type, default=None, metavar="N",
+                   help="metadata slot index for Android super images")
     p.add_argument("--allow-backing", action="store_true", help="open qcow2 backing files")
     p.add_argument("-f", "--format", default=None, help="force image format instead of probing")
     sub = p.add_subparsers(dest="cmd", required=True)
