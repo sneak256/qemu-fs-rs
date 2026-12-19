@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.9.1
+
+Bug-fix release for 1.9.0 (the `v1.9.0` and earlier tags and releases are unchanged). Addresses the review findings in the Rust CLI, Android super/sparse handling and documentation.
+
+- **Rust CLI global options and `--super-slot` validation (P2)**: global options (`--json`, `--allow-backing`, `--lv`, `--super-partition`, `--super-slot`, `--format`/`-f`, `--partition`) are now accepted before or after the subcommand. Invalid or missing `--super-slot` values (`abc`, `-1`, trailing flag without value) exit with status 2 and a clear error instead of silently falling back to slot 0. Added `-f` as the documented short form of `--format`.
+- **Slot-only `super_slot` auto-selection (P2)**: `Image.filesystem(super_slot=N)` and the Rust CLI `--super-slot N` no longer require `super_partition`: when exactly one logical partition in that metadata slot has a supported filesystem it is selected automatically, otherwise the error lists the multiple candidates (with filesystem kinds) or the slot's partitions. The README `qfs_http.py super_sparse.img --super-slot 0` example now runs as written; `superls` still rejects `--super-partition` explicitly in both Python and Rust CLIs.
+- **Android super metadata slots above 1 (P3)**: `adjust_for_slot()` now requires a 0/1 slot suffix only when a partition, group or block device actually carries `SLOT_SUFFIXED`. Slots 2..63 without suffix flags are readable, and `slot=None` skips a slot whose suffix flags are invalid and keeps scanning later slots (with backup metadata fallback).
+- **Android sparse strict payload lengths (P3)**: RAW chunks require `data_len == output`, FILL and CRC32 chunks require exactly 4 payload bytes, and DONT_CARE chunks require 0 payload bytes; extra payload is rejected at open time. CRC32 checksums are still skipped by design (documented in README) to keep lazy reads.
+- **Auto super path rejects replay/force (P3)**: `Image.filesystem(replay=True/force=True)` on an auto-detected raw or sparse super image now raises `journal replay/force is not supported on Android super logical partitions` (explicit `super_partition=` and both CLIs behave the same); the underlying logical partition remains read-only as before.
+- **Documentation**: README/README.zh-CN now list 13 image formats (including read-only `android_sparse`), describe the sparse payload as a raw supported filesystem, MBR/GPT-partitioned filesystem or raw Android super LP metadata (no nested qcow2/etc.), and document slot-suffix, payload-length, CRC32 and replay/force semantics.
+- **Tests and packaging**: added regressions for sparse extra payloads, 4-slot LP images (slot 2 readable, slot 3 selected after invalid slot 2 suffix), slot-only auto-selection and errors, auto replay/force rejection, Python/Rust CLI option placement and strict `--super-slot`, `superls` rejection, and `qfs_http.py --super-slot` serving. Full Python suite: `1275 passed / 0 failed` in the verification environment (5 SKIPs: `ntfs 64k (no mkntfs)` and 4 ntfs-3g checks); `cargo test --release --offline` passes (10 unit tests, `fuzz_malformed`, doc-test); zero compiler warnings. Bumped `qemu-fs` and `qemu-fs-cli` to 1.9.1 (`qemu-fs-cli` requires `qemu-fs>=1.9.1`).
+
 ## 1.9.0
 
 Feature release: read Android sparse images and Android `super.img` logical partitions directly, without `simg2img` or `lpunpack`. The `v1.8.0` and earlier tags and releases are unchanged.

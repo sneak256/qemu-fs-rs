@@ -4655,6 +4655,18 @@ def t_android_sparse():
             "fill chunk missing pattern")
         bad("crc_no_data", hdr(0, 1) + struct.pack("<HHII", 0xCAC4, 0, 0, 12),
             "crc32 chunk missing")
+        bad("raw_extra_payload", hdr(1, 1) +
+            struct.pack("<HHII", 0xCAC1, 0, 1, 12 + 4096 + 4) + b"A" * 4096 + b"junk",
+            "raw chunk data")
+        bad("fill_extra_payload", hdr(1, 1) +
+            struct.pack("<HHII", 0xCAC2, 0, 1, 20) + b"\xde\xad\xbe\xef" + b"junk",
+            "fill chunk payload must be 4")
+        bad("dontcare_payload", hdr(1, 1) +
+            struct.pack("<HHII", 0xCAC3, 0, 1, 16) + b"junk",
+            "dont-care chunk has unexpected payload")
+        bad("crc_extra_payload", hdr(0, 1) +
+            struct.pack("<HHII", 0xCAC4, 0, 0, 20) + b"\0" * 8,
+            "crc32 chunk payload must be 4")
         bad("chunk_hdr_small", hdr(1, 1) + struct.pack("<HHII", 0xCAC3, 0, 1, 8),
             "smaller than header")
         bad("truncated_chunks", hdr(1, 2) + struct.pack("<HHII", 0xCAC3, 0, 1, 12),
@@ -4751,6 +4763,22 @@ def t_android_super():
               afs.read_file("/hello.txt") == b"hello erofs\n")
         efs = img.filesystem(super_partition="system_a")
         check(f"super {label} explicit fs", efs.read_file("/hello.txt") == b"hello erofs\n")
+        efs0 = img.filesystem(super_slot=0)
+        check(f"super {label} slot-only fs auto", efs0.kind_name == "erofs" and
+              efs0.read_file("/hello.txt") == b"hello erofs\n")
+        try:
+            img.filesystem(super_slot=1)
+            check(f"super {label} slot-only no fs rejected", False)
+        except Exception as e:
+            check(f"super {label} slot-only no fs rejected",
+                  "no supported filesystem" in str(e) and "slotp_b" in str(e), str(e)[:140])
+        for kw in ({"replay": True}, {"force": True}):
+            try:
+                img.filesystem(**kw)
+                check(f"super {label} auto {list(kw)[0]} rejected", False)
+            except Exception as e:
+                check(f"super {label} auto {list(kw)[0]} rejected",
+                      "journal replay/force is not supported" in str(e), str(e)[:120])
         try:
             img.filesystem(super_partition="missing")
             check(f"super {label} missing partition error", False)
@@ -4773,6 +4801,24 @@ def t_android_super():
         except Exception as e:
             check(f"super {label} slot1 no fs rejected",
                   "no supported filesystem" in str(e), str(e)[:100])
+
+    wimg = q.open(super_path, writable=True)
+    for kw in ({"replay": True}, {"force": True}):
+        try:
+            wimg.filesystem(**kw)
+            check(f"super writable auto {list(kw)[0]} rejected", False)
+        except Exception as e:
+            check(f"super writable auto {list(kw)[0]} rejected",
+                  "journal replay/force is not supported on Android super logical partitions" in str(e),
+                  str(e)[:140])
+        try:
+            wimg.filesystem(super_partition="system_a", **kw)
+            check(f"super writable explicit {list(kw)[0]} rejected", False)
+        except Exception as e:
+            check(f"super writable explicit {list(kw)[0]} rejected",
+                  "journal replay/force is not supported on Android super logical partitions" in str(e),
+                  str(e)[:140])
+    del wimg
 
     td = tempfile.mkdtemp(prefix="qfs_super_bad_")
     try:
@@ -4890,7 +4936,56 @@ def t_android_super():
                 f.write(b)
             return fp
 
+        def four_slots(name, blobs):
+            b = bytearray(orig)
+            for off in (4096, 8192):
+                g = bytearray(b[off:off + 52])
+                struct.pack_into("<I", g, 44, 4)
+                g[8:40] = b"\0" * 32
+                g[8:40] = hashlib.sha256(bytes(g)).digest()
+                b[off:off + 52] = g
+            base = 12288
+            b[base:base + 4 * 4096 * 2] = b"\0" * (4 * 4096 * 2)
+            for slot, blob in blobs.items():
+                assert len(blob) <= 4096
+                for off in (base + slot * 4096, base + 4 * 4096 + slot * 4096):
+                    b[off:off + 4096] = blob + b"\0" * (4096 - len(blob))
+            fp = os.path.join(td, name)
+            with open(fp, "wb") as f:
+                f.write(b)
+            return fp
+
         bdev = (2048, 4096, 0, 2097152, "super", 0)
+        # Metadata slots above 1 work when no partition/group/device asks for
+        # a slot suffix; slot=None skips slots whose suffix flags are invalid.
+        blob2 = ma.metadata_blob(
+            [("slot2p", 1, 0, 1, 0)], [(128, 0, 2048, 0)],
+            [("g2", 0, 0)], [bdev], minor=2)
+        p4 = four_slots("four_slots.img", {2: blob2})
+        ps4 = q.open(p4).super_partitions(slot=2)
+        check("super slot2 unsuffixed accepted",
+              len(ps4) == 1 and ps4[0].name == "slot2p" and ps4[0].slot == 2 and
+              ps4[0].size == 65536 and ps4[0].open().read(0, 16) == erofs[:16],
+              str([(p.name, p.slot, p.size) for p in ps4]))
+        check("super slot2 auto selects slot2",
+              q.open(p4).filesystem().read_file("/hello.txt") == b"hello erofs\n")
+        bad_suf = ma.metadata_blob(
+            [("p", 2, 0, 1, 0)], [(128, 0, 2048, 0)],
+            [("g", 0, 0)], [bdev], minor=2)
+        blob3 = ma.metadata_blob(
+            [("slot3p", 1, 0, 1, 0)], [(128, 0, 2048, 0)],
+            [("g3", 0, 0)], [bdev], minor=2)
+        p4b = four_slots("four_slots_skip.img", {2: bad_suf, 3: blob3})
+        ps4b = q.open(p4b).super_partitions()
+        check("super slot3 selected after invalid slot2 suffix",
+              len(ps4b) == 1 and ps4b[0].name == "slot3p" and ps4b[0].slot == 3,
+              str([(p.name, p.slot) for p in ps4b]))
+        try:
+            q.open(p4b).super_partitions(slot=2)
+            check("super slot2 suffix flag rejected", False)
+        except Exception as e:
+            check("super slot2 suffix flag rejected",
+                  "only defined for slot 0/1" in str(e), str(e)[:140])
         # v10.0 header (128 bytes) and linear mapping.
         blob = ma.metadata_blob(
             [("p0", 0, 0, 1, 0)], [(8, 0, 2048, 0)],
@@ -5032,6 +5127,22 @@ def t_android_super():
                      "--super-slot", "1"], rc=True)
         check("cli superls slot 1", c == 0 and "slotp_b" in out and "slotgrp_b" in out,
               out.strip()[:140])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "superls", super_path,
+                     "--super-partition", "system_a"], rc=True)
+        check("cli superls rejects --super-partition",
+              c != 0 and "cannot be used with superls" in out, out.strip()[:140])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "--super-partition", "system_a",
+                     "ls", super_path, "/"], rc=True)
+        check("cli --super-partition before subcommand",
+              c == 0 and "hello.txt" in out, out.strip()[:140])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "cat",
+                     sp_path + ":/hello.txt", "--super-slot", "0"], rc=True)
+        check("cli --super-slot alone auto fs",
+              c == 0 and out == "hello erofs\n", repr(out[:80]))
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "superls", super_path,
+                     "--super-slot", "abc"], rc=True)
+        check("cli invalid --super-slot rejected", c != 0 and "invalid int" in out.lower(),
+              out.strip()[:140])
         c, out = rc([sys.executable, "-m", "qemu_fs_cli", "ls", super_path, "/",
                      "--super-partition", "system_a"], rc=True)
         check("cli --super-partition ls", c == 0 and "hello.txt" in out and "big.bin" in out,
@@ -5061,6 +5172,34 @@ def t_android_super():
                   repr(out[:80]))
             c, out = rc([binp, "superls", sp_path, "--super-slot", "1"], rc=True)
             check("rust cli superls slot1", c == 0 and "slotp_b" in out, out.strip()[:120])
+            c, out = rc([binp, "--super-partition", "system_a", "ls", super_path, "/"], rc=True)
+            check("rust cli global --super-partition before command",
+                  c == 0 and "hello.txt" in out, out.strip()[:140])
+            c, out = rc([binp, "--super-slot", "1", "superls", super_path], rc=True)
+            check("rust cli global --super-slot before command",
+                  c == 0 and "slotp_b" in out, out.strip()[:120])
+            c, out = rc([binp, "cat", super_path + ":/hello.txt", "--super-slot", "0"], rc=True)
+            check("rust cli --super-slot alone auto fs",
+                  c == 0 and out == "hello erofs\n", repr(out[:80]))
+            for bad_args, needle in (
+                (["superls", super_path, "--super-slot", "abc"], "invalid --super-slot value"),
+                (["superls", super_path, "--super-slot", "-1"], "invalid --super-slot value"),
+                (["superls", super_path, "--super-slot"], "--super-slot requires a value"),
+                (["--super-slot", "abc", "superls", super_path], "invalid --super-slot value"),
+                (["--super-slot"], "--super-slot requires a value"),
+            ):
+                c, out = rc([binp] + bad_args, rc=True)
+                check(f"rust cli bad slot {bad_args[-2:]} rejected",
+                      c != 0 and needle in out, out.strip()[:140])
+            c, out = rc([binp, "superls", super_path, "--super-partition", "system_a"], rc=True)
+            check("rust cli superls rejects --super-partition",
+                  c != 0 and "cannot be used with superls" in out, out.strip()[:140])
+            c, out = rc([binp, "cat", super_path + ":/hello.txt", "--replay-journal"], rc=True)
+            check("rust cli auto super replay rejected",
+                  c != 0 and "not supported on Android super" in out, out.strip()[:140])
+            c, out = rc([binp, "cat", super_path + ":/hello.txt", "--force"], rc=True)
+            check("rust cli auto super force rejected",
+                  c != 0 and "not supported on Android super" in out, out.strip()[:140])
 
         # qfs_http: multi-fs super without flag exits and lists candidates.
         http = os.path.join(os.path.dirname(HERE), "examples", "qfs_http.py")
@@ -5106,6 +5245,51 @@ def t_android_super():
             else:
                 check("qfs_http serves super file", False,
                       f"server not ready rc={proc.poll()}")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        # qfs_http with only --super-slot 0: auto-pick system_a in that slot.
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        proc = subprocess.Popen(
+            [sys.executable, http, sp_path, "--super-slot", "0",
+             "--bind", "127.0.0.1", "--port", str(port)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            ready = False
+            for _ in range(50):
+                if proc.poll() is not None:
+                    break
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            if ready:
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+                    conn.sendall(b"GET /hello.txt HTTP/1.0\r\nHost: x\r\n\r\n")
+                    resp = b""
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        resp += chunk
+                body = resp.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in resp else b""
+                check("qfs_http serves super slot-only", body == b"hello erofs\n",
+                      repr(resp[:120]))
+            else:
+                err = proc.stderr.read() if proc.poll() is not None else ""
+                check("qfs_http serves super slot-only", False,
+                      f"server not ready rc={proc.poll()} {err[:120]}")
         finally:
             if proc.poll() is None:
                 proc.terminate()

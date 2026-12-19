@@ -192,19 +192,48 @@ fn open_fs(
         if parts.is_empty() {
             return Err("image contains no Android super LP metadata".to_string());
         }
-        let name = super_part.ok_or_else(|| {
-            format!(
-                "--super-partition NAME is required with --super-slot; partitions: {}",
-                parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
-            )
-        })?;
-        let sp = parts
-            .into_iter()
-            .find(|p| p.name == name)
-            .ok_or_else(|| format!("super partition '{name}' not found"))?;
-        let pdev = sp.device().map_err(|e| e.to_string())?;
-        return fs::detect_with(pdev, opts)
-            .map_err(|e| format!("super partition {name}: {e}"));
+        let available = parts
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(name) = super_part {
+            let sp = parts
+                .into_iter()
+                .find(|p| p.name == name)
+                .ok_or_else(|| format!("super partition '{name}' not found; available: {available}"))?;
+            let pdev = sp.device().map_err(|e| e.to_string())?;
+            return fs::detect_with(pdev, opts)
+                .map_err(|e| format!("super partition {name}: {e}"));
+        }
+        // --super-slot without --super-partition: pick the single logical
+        // partition in that slot that carries a supported filesystem.
+        let mut found = Vec::new();
+        for sp in &parts {
+            if let Ok(pdev) = sp.device() {
+                if let Ok(k) = fs::detect_with(pdev, opts) {
+                    found.push((sp.name.clone(), k));
+                }
+            }
+        }
+        if found.len() == 1 {
+            return Ok(found.remove(0).1);
+        }
+        if found.len() > 1 {
+            let list = found
+                .iter()
+                .map(|(n, k)| format!("{n}: {}", k.kind()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "multiple filesystems found in Android super metadata slot {:?} ({list}); pass --super-partition NAME",
+                super_slot
+            ));
+        }
+        return Err(format!(
+            "no supported filesystem found in Android super metadata slot {:?}; partitions: {available}",
+            super_slot
+        ));
     }
     if let Some(name) = lv {
         if part.is_some() {
@@ -257,6 +286,9 @@ fn open_fs(
     }
     let super_parts = android_super::scan(&dev, None).map_err(|e| e.to_string())?;
     if !super_parts.is_empty() {
+        if replay || force {
+            return Err("journal replay/force is not supported on Android super logical partitions; open the partition read-only or use a raw extracted image".to_string());
+        }
         let mut found = Vec::new();
         for sp in super_parts {
             if let Ok(pdev) = sp.device() {
@@ -489,15 +521,61 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+fn arg_error(msg: &str) -> ExitCode {
+    eprintln!("qemu-fs: error: {msg}");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         return usage();
     }
-    if args[0] == "--version" || args[0] == "-V" {
-        println!("qemu-fs {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
+    // Global options may precede the subcommand, as in the Python CLI.
+    let mut prefix: Vec<String> = Vec::new();
+    let mut first = 0usize;
+    while first < args.len() {
+        let a = args[first].as_str();
+        match a {
+            "--version" | "-V" => {
+                println!("qemu-fs {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--json" | "--allow-backing" => {
+                prefix.push(args[first].clone());
+                first += 1;
+            }
+            "--lv" | "--super-partition" | "--super-slot" | "--format" | "-f" | "--partition" => {
+                if first + 1 >= args.len() {
+                    return arg_error(&format!("{a} requires a value"));
+                }
+                if a == "--super-slot" {
+                    let v = &args[first + 1];
+                    if v.parse::<u32>().is_err() {
+                        return arg_error(&format!(
+                            "invalid --super-slot value {v:?} (expected a non-negative integer)"
+                        ));
+                    }
+                }
+                prefix.push(args[first].clone());
+                prefix.push(args[first + 1].clone());
+                first += 2;
+            }
+            _ => break,
+        }
     }
+    if first >= args.len() {
+        return usage();
+    }
+    let reordered = {
+        let cmd = args[first].clone();
+        let mut v = Vec::with_capacity(args.len());
+        v.push(cmd);
+        v.extend(prefix);
+        v.extend(args.drain(first + 1..));
+        v
+    };
+    let args = reordered;
     let cmd = args[0].as_str();
     let mut fmt: Option<String> = None;
     let mut part: Option<usize> = None;
@@ -537,7 +615,7 @@ fn main() -> ExitCode {
                 no_follow = true;
                 i += 1;
             }
-            "--format" if i + 1 < args.len() => {
+            "--format" | "-f" if i + 1 < args.len() => {
                 fmt = Some(args[i + 1].clone());
                 i += 2;
             }
@@ -553,9 +631,24 @@ fn main() -> ExitCode {
                 super_part = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--super-slot" if i + 1 < args.len() => {
-                super_slot = args[i + 1].parse().ok();
-                i += 2;
+            "--super-slot" => {
+                let Some(v) = args.get(i + 1) else {
+                    return arg_error("--super-slot requires a value");
+                };
+                match v.parse::<u32>() {
+                    Ok(n) => {
+                        super_slot = Some(n);
+                        i += 2;
+                    }
+                    Err(_) => {
+                        return arg_error(&format!(
+                            "invalid --super-slot value {v:?} (expected a non-negative integer)"
+                        ))
+                    }
+                }
+            }
+            "--format" | "-f" | "--lv" | "--partition" | "--super-partition" => {
+                return arg_error(&format!("{} requires a value", args[i]));
             }
             "--replay-journal" => {
                 replay = true;
@@ -743,6 +836,9 @@ fn main() -> ExitCode {
                 }
             }
             "superls" => {
+                if super_part.is_some() {
+                    return Err("--super-partition cannot be used with superls (use --super-slot to choose a metadata slot)".to_string());
+                }
                 let (file, _) = split_target(&target);
                 let dev = format::open_ext_opts(&file, fmt.as_deref(), false, allow_backing)
                     .map_err(|e| e.to_string())?;

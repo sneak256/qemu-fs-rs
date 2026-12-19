@@ -524,7 +524,10 @@ fn load_metadata(
     let mut first_err: Option<String> = None;
     for &s in &slots {
         for backup in [false, true] {
-            match parse_metadata_at(dev, &geometry, s, backup) {
+            match parse_metadata_at(dev, &geometry, s, backup).and_then(|mut m| {
+                adjust_for_slot(&mut m, s)?;
+                Ok(m)
+            }) {
                 Ok(m) => return Ok(Some((geometry, m, s))),
                 Err(e) => {
                     if first_err.is_none() {
@@ -549,9 +552,7 @@ fn slot_suffix(slot: u32) -> std::result::Result<&'static str, String> {
 }
 
 fn adjust_for_slot(metadata: &mut Metadata, slot: u32) -> std::result::Result<(), String> {
-    let suffix = slot_suffix(slot)?;
-    let mut adjusted = false;
-    if metadata
+    let adjusted = metadata
         .partitions
         .iter()
         .any(|p| p.attributes & LP_PARTITION_ATTR_SLOT_SUFFIXED != 0)
@@ -559,13 +560,11 @@ fn adjust_for_slot(metadata: &mut Metadata, slot: u32) -> std::result::Result<()
         || metadata
             .block_devices
             .iter()
-            .any(|d| d.flags & LP_BLOCK_DEVICE_SLOT_SUFFIXED != 0)
-    {
-        adjusted = true;
+            .any(|d| d.flags & LP_BLOCK_DEVICE_SLOT_SUFFIXED != 0);
+    if !adjusted {
+        return Ok(());
     }
-    if adjusted && slot > 1 {
-        return Err("slot suffix requires slot 0 or 1".into());
-    }
+    let suffix = slot_suffix(slot)?;
     for p in &mut metadata.partitions {
         if p.attributes & LP_PARTITION_ATTR_SLOT_SUFFIXED == 0 {
             continue;
@@ -723,10 +722,9 @@ impl SuperPartition {
 fn build_partitions(
     dev: &Arc<dyn BlockDevice>,
     geometry: &Geometry,
-    mut metadata: Metadata,
+    metadata: Metadata,
     slot: u32,
 ) -> Result<Vec<SuperPartition>> {
-    adjust_for_slot(&mut metadata, slot).map_err(Error::new)?;
     let mut out = Vec::with_capacity(metadata.partitions.len());
     for p in &metadata.partitions {
         let group = metadata.groups[p.group_index as usize].name.clone();

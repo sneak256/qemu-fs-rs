@@ -1153,6 +1153,12 @@ fn fs_from_dev(
     // filesystem; otherwise tell the caller to choose super_partition=.
     let super_parts = android_super::scan(&dev, None).map_err(err)?;
     if !super_parts.is_empty() {
+        if opts.replay_journal || opts.force {
+            return Err(PyRuntimeError::new_err(
+                "journal replay/force is not supported on Android super logical partitions; \
+                 open the partition read-only or use a raw extracted image",
+            ));
+        }
         let mut fs_found: Vec<(String, FsKind)> = Vec::new();
         for sp in &super_parts {
             if let Ok(pdev) = sp.device() {
@@ -1196,8 +1202,35 @@ fn fs_from_super(
     let name = match name {
         Some(n) => n,
         None => {
+            let mut found: Vec<(String, FsKind)> = Vec::new();
+            for sp in &parts {
+                if let Ok(pdev) = sp.device() {
+                    if let Ok(k) = fs::detect_with(pdev, opts) {
+                        found.push((sp.name.clone(), k));
+                    }
+                }
+            }
+            if found.len() == 1 {
+                let (_, k) = found.pop().unwrap();
+                return Ok(Filesystem {
+                    kind_name: k.kind().to_string(),
+                    fs: std::sync::Arc::new(k),
+                });
+            }
+            if found.len() > 1 {
+                let list = found
+                    .iter()
+                    .map(|(n, k)| format!("{n}: {}", k.kind()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(PyRuntimeError::new_err(format!(
+                    "multiple filesystems found in Android super metadata slot {slot:?} ({list}); \
+                     pass super_partition='NAME' to choose one explicitly (see .super_partitions())"
+                )));
+            }
             return Err(PyRuntimeError::new_err(format!(
-                "super_partition=NAME is required when super_slot= is given; partitions: {}",
+                "no supported filesystem found in Android super metadata slot {slot:?}; \
+                 partitions: {}",
                 parts
                     .iter()
                     .map(|p| p.name.as_str())

@@ -139,6 +139,11 @@ impl AndroidSparse {
                             "android_sparse: raw chunk data {data_len} < output {out_len}"
                         )));
                     }
+                    if data_len != out_len {
+                        return Err(Error::new(format!(
+                            "android_sparse: raw chunk data {data_len} != output {out_len} (extra payload)"
+                        )));
+                    }
                     let end = out_pos
                         .checked_add(out_len)
                         .ok_or_else(|| Error::new("android_sparse: output offset overflow"))?;
@@ -157,6 +162,11 @@ impl AndroidSparse {
                     if data_len < 4 {
                         return Err(Error::new("android_sparse: fill chunk missing pattern"));
                     }
+                    if data_len != 4 {
+                        return Err(Error::new(format!(
+                            "android_sparse: fill chunk payload must be 4 bytes, got {data_len}"
+                        )));
+                    }
                     let mut pattern = [0u8; 4];
                     dev.read_at(&mut pattern, data_off)?;
                     let end = out_pos
@@ -174,6 +184,11 @@ impl AndroidSparse {
                     fill_chunks += 1;
                 }
                 CHUNK_TYPE_DONT_CARE => {
+                    if data_len != 0 {
+                        return Err(Error::new(format!(
+                            "android_sparse: dont-care chunk has unexpected payload {data_len}"
+                        )));
+                    }
                     let end = out_pos
                         .checked_add(out_len)
                         .ok_or_else(|| Error::new("android_sparse: output offset overflow"))?;
@@ -193,6 +208,11 @@ impl AndroidSparse {
                 CHUNK_TYPE_CRC32 => {
                     if data_len < 4 {
                         return Err(Error::new("android_sparse: crc32 chunk missing checksum"));
+                    }
+                    if data_len != 4 {
+                        return Err(Error::new(format!(
+                            "android_sparse: crc32 chunk payload must be 4 bytes, got {data_len}"
+                        )));
                     }
                     crc32_chunks += 1;
                 }

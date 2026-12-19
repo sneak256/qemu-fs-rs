@@ -206,6 +206,8 @@ def _cmd_lvs(args):
 
 
 def _cmd_superls(args):
+    if getattr(args, "super_partition", None) is not None:
+        raise SystemExit("qemu-fs: error: --super-partition cannot be used with superls (use --super-slot to choose a metadata slot)")
     img = _open(args)
     slot = getattr(args, "super_slot", None)
     rows = []
