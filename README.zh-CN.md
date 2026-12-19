@@ -4,7 +4,7 @@
 
 **A disk image filesystem tool** — read and write ext4/FAT/NTFS, format ext4/FAT, and read exFAT/EROFS/SquashFS/APFS *inside* qcow2, raw, vmdk and vhdx images, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
 
-**磁盘镜像文件系统工具**：直接读写镜像**内部**的文件系统（ext4、FAT、NTFS 可读写，ext4/FAT 可从零格式化，exFAT、EROFS、SquashFS、APFS 只读），同时支持 LVM2 逻辑卷扫描——支持 qcow2 / raw / vmdk / vhdx 等容器。**不需要 root，不需要 mount，不需要 FUSE，也不需要 qemu-img。**
+**磁盘镜像文件系统工具**：直接读写镜像**内部**的文件系统（ext4、FAT、NTFS 可读写，ext4/FAT 可从零格式化，exFAT、EROFS、SquashFS、APFS 只读），同时支持 LVM2 逻辑卷扫描和 Android `super.img` 逻辑分区——支持 qcow2 / raw / vmdk / vhdx 以及 Android sparse 等容器。**不需要 root，不需要 mount，不需要 FUSE，也不需要 qemu-img。**
 
 >>> from qemu_fs import open as qopen
 >>> fs = qopen("sdcard.img").filesystem()
@@ -30,6 +30,7 @@ b'ro.product.model=Pixel'
 - **分区表**：MBR（含扩展分区链）、GPT（类型名、分区名、GUID）
 - **文件系统读**：FAT12/16/32、exFAT（多段 UTF-16 文件名、upcase 表、FAT 链与 NoFatChain、ValidDataLength，只读）、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、SquashFS 4.0（gzip/xz/lz4/zstd、fragment、稀疏块、符号链接、`user./trusted./security.` xattr 表，只读）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）、APFS（未加密卷：目录、符号链接、xattr、稀疏/多段 extent、多卷容器、带 64 位系统卷 inode 的卷组、sealed 卷、decmpfs 透明压缩；只读）
 - **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除与重命名；ext4 另支持稀疏截断/扩容、chmod/set_meta、目录跨父级重命名并更新 `..` 与父目录链接数；NTFS 另支持稀疏截断/扩容、硬链接、Windows 符号链接 reparse point、`$STANDARD_INFORMATION`/`$FILE_NAME` mtime 更新、备用数据流（ADS 读写/截断/删除）与扩展属性（`$EA_INFORMATION`/`$EA`，驻留或非驻留）；`import_tree` / `extract` 整目录搬运，ext4 透传权限、mtime 与符号链接，NTFS 透传 mtime 与符号链接，不需要 root、不需要 FUSE
+- **Android sparse 与 super**：可读 Android sparse 镜像（RAW/FILL/DONT_CARE/CRC32 chunk，按需虚拟展开，不整盘分配内存）及其 raw 内容；解析 Android `super.img` 的 LP 元数据（v10.0–10.2、主/备份 geometry 与 metadata slot、`_a`/`_b` 槽位后缀、linear/zero extent、group 与 block device），每个逻辑分区都以只读 `BlockDevice` 暴露，并自动探测其中的文件系统——无需先跑 `simg2img` / `lpunpack`（`Image.super_partitions()` / `SuperPartition`）
 - **LVM2 逻辑卷**：从裸 PV 及 MBR/GPT 分区扫描 LVM2 label/MDA 元数据（含环绕 metadata），按 PV UUID 跨盘解析 VG，读取 linear 与单条带（`stripe_count=1`）segment；thin、多条带/RAID 与缺失 PV 会列出但标记 `available=False` 并说明原因。逻辑卷只读（`Image.logical_volumes()` / `LvmVolume`）
 - **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 在首次写入时生成稀疏、原子的 `.bak`；只读镜像回放日志自动在临时副本上做
 - **Python 原生 API**；**可从零格式化 ext4 / FAT12 / FAT16 / FAT32**。命令行工具是独立分发包 [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
@@ -109,6 +110,17 @@ fs = img.filesystem(1)
 print(fs.stat("/var/log/syslog").mtime)
 ```
 
+Android `super.img`（raw 或外层带 Android sparse 封装）可以直接打开：
+
+```python
+img = qemu_fs.open("super.img")
+print([(p.name, p.group, p.size, p.readonly, p.available) for p in img.super_partitions()])
+fs = img.filesystem(super_partition="system_a")
+print(fs.kind_name, fs.read_file("/hello.txt"))
+```
+
+当恰好只有一个逻辑分区含受支持的文件系统时，`filesystem()` 会自动选中它；有多个候选时会报错并列出它们，提示用 `super_partition="NAME"`（或 `super_slot=0/1` 选择 metadata 槽位）。
+
 ## 写入
 
 写入必须显式 `writable=True`；默认只读。建议先 `backup=True`，再改镜像。
@@ -180,12 +192,15 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 | | `.write(offset, data)` | 镜像层原始写（qcow2 会做簇分配与 COW） |
 | | `.partitions()` `.slice(offset, length)` | 分区表 / 子视图 |
 | | `.logical_volumes()` `.lvm_volumes()` | 扫描 LVM2 PV 元数据并返回只读 `LvmVolume` 列表；不支持的 segment 会标记 `available=False` 并附 `reason` |
-| | `.filesystem(partition=None, replay=False, force=False, replay_copy=True)` | 打开文件系统；多分区候选时报错，需显式 `partition=N`；只读镜像回放自动用临时副本 |
+| | `.super_partitions(slot=None)` | 扫描 Android super LP 元数据并返回 `SuperPartition` 列表；不指定 `slot` 时使用第一个可读槽位 |
+| | `.filesystem(partition=None, replay=False, force=False, replay_copy=True, *, super_partition=None, super_slot=None)` | 打开文件系统；多候选时报错，需显式 `partition=N` 或 `super_partition="NAME"`；只读镜像回放自动用临时副本（Android sparse/super 只读，不支持回放） |
 | | `.format_fs(fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=False)` | 在整个镜像上原地格式化，返回新的 `Filesystem`；必须可写，已有内容需 `force=True` |
 | `Partition` | `.index` `.scheme` `.kind` `.label` `.start` `.length` `.bootable` `.uuid` | |
 | | `.open()` / `.filesystem()` | 作为独立设备打开 |
 | `LvmVolume` | `.vg` `.name` `.uuid` `.size` `.status` `.available` `.reason` | 从 LVM2 元数据扫描到的逻辑卷，只读 |
 | | `.open()` / `.filesystem()` / `.info()` | 作为原始 `Image` 打开、自动探测其中的文件系统，或返回元数据 |
+| `SuperPartition` | `.name` `.group` `.slot` `.attributes` `.size` `.readonly` `.disabled` `.available` `.reason` | 从 Android super 元数据解析出的逻辑分区（已应用 `_a`/`_b` 后缀），只读；不可用项给出原因 |
+| | `.open()` / `.filesystem()` / `.info()` | 作为只读 `android_super` `Image` 打开、探测其中的文件系统，或返回元数据 |
 | `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_range(path, offset, length)` `.open(path)` `.stream(path, chunk_size)` `.read_text()` `.walk(path, max_depth=2)` | 读取；`read_range`/`open`/`stream` 只取需要的块，大文件不再整读；`walk` 深度只接受 1..32 |
 | | `.streams()` `.read_stream()` `.write_stream(path, name, data)` `.truncate_stream(path, name, size)` `.delete_stream(path, name)` `.read_link()` | NTFS 备用数据流（读/写/截断/删除；空名表示默认流）/ 符号链接目标 |
 | | `.writable()` `.capabilities()` `.supports(op)` | `writable()` 表示当前打开方式可写；`capabilities()` 是格式级逐项支持（`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/truncate/xattr/link`）外加 `open_writable`，`supports(op)` 返回单项布尔值 |
@@ -208,6 +223,11 @@ qemu-fs partitions disk.img
 qemu-fs lvs vg.img                    # 列出 LVM2 逻辑卷
 qemu-fs lvs vg.img --json
 qemu-fs --lv root ls vg.img /          # 在 LVM2 逻辑卷内操作
+qemu-fs superls super.img              # 列出 Android super 逻辑分区
+qemu-fs superls super.img --json --super-slot 1
+qemu-fs --super-partition system_a ls super.img /
+qemu-fs --super-partition system_a cat super.img /hello.txt
+qemu-fs --super-partition system_a fsinfo super_sparse.img
 qemu-fs ls disk.img /etc
 qemu-fs ls disk.img:/etc            # same thing, guestfish style
 qemu-fs cat disk.img /etc/hostname
@@ -238,7 +258,7 @@ qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs --json ls disk.img /
 ```
 
-每个带路径的命令都接受两种写法：`image path` 与 `image:/path`，两种同时给会直接报错。`stat`/`xattr`/`getxattr`/`readlink`/`lvs` 只读；`put`/`import-tree`/`mkdir`/`rm`/`link`/`rename`/`chmod`/`truncate`/`symlink`/`setxattr`/`rmxattr`/`setstream`/`putstream`/`truncstream`/`rmstream` 以可写方式打开镜像（LVM2 逻辑卷内的文件系统仍只读）。`lvs` 列出 LVM2 逻辑卷；`--lv NAME`（也可写在子命令之后）按 name 或 `vg/name` 选择逻辑卷，不能与 `--partition` 同时使用。
+每个带路径的命令都接受两种写法：`image path` 与 `image:/path`，两种同时给会直接报错。`stat`/`xattr`/`getxattr`/`readlink`/`lvs` 只读；`put`/`import-tree`/`mkdir`/`rm`/`link`/`rename`/`chmod`/`truncate`/`symlink`/`setxattr`/`rmxattr`/`setstream`/`putstream`/`truncstream`/`rmstream` 以可写方式打开镜像（LVM2 逻辑卷内的文件系统仍只读）。`lvs` 列出 LVM2 逻辑卷；`--lv NAME`（也可写在子命令之后）按 name 或 `vg/name` 选择逻辑卷，不能与 `--partition` 同时使用。`superls` 列出 Android super 逻辑分区及其内部文件系统（支持 `--json`）；`--super-partition NAME` 选择逻辑分区，`--super-slot 0/1` 选择 metadata 槽位。这两个选项也可写在子命令之后，且不能与 `--lv` 或 `--partition` 同时使用。
 
 `put` **默认不复制宿主文件的扩展属性**：源文件带 xattr 时会在 stderr 提示 `not copied`，需要保留（例如 `security.selinux`）就加 `--preserve-xattr`，或用 `--xattr NAME=VALUE` 显式指定。镜像侧的 xattr 由 ext2/3/4 与 NTFS（读写；NTFS 用 `$EA_INFORMATION`/`$EA`，支持驻留与非驻留 `$EA`）以及 APFS/SquashFS（只读）支持，其他格式会报错。NTFS 备用数据流可通过 `streams`、`getstream`、`setstream`、`putstream`、`truncstream`、`rmstream` 操作（`streams` 支持 `--json`）。
 
@@ -252,7 +272,11 @@ qemu-fs --json ls disk.img /
 python3 examples/qfs_http.py disk.qcow2                 # http://<本机>:8000/
 python3 examples/qfs_http.py disk.qcow2 -b 0.0.0.0 -p 8000
 python3 examples/qfs_http.py dual.img --partition 2
+python3 examples/qfs_http.py super.img --super-partition system_a
+python3 examples/qfs_http.py super_sparse.img --super-slot 0
 ```
+
+多文件系统的 `super.img` 不指定 `--super-partition` 时，程序会打印形如 `--super-partition <name>   super:<group> <fs kind>` 的候选列表，而不是自行猜测。
 
 把打印出的地址给局域网里其他机器打开即可。支持目录列表、带 `Range` 的文件下载，符号链接在镜像内部解析；只支持 GET/HEAD，不写入。没有鉴权——能连上端口的人都能读镜像里的文件。
 
@@ -272,8 +296,9 @@ python3 examples/qfs_http.py dual.img --partition 2
 | cloop | ✅ | ✅ | ✅ | zlib 块 | |
 | dmg (UDIF) | ✅ | ✅ plist/blkx | ✅ | raw / zlib / zero / ignored mish 块；虚拟大小取 koly SectorCount；LBA1 的 GPT 不要求扇区 0 有 0x55AA MBR | bzip2/ADC/lzfse 块与分段 DMG 不支持 |
 | parallels | ✅ | ✅ | ✅ | v2/v3 头 | 差异盘不支持 |
+| android_sparse | ✅ | ✅ total/chunks | ✅ | RAW / FILL / DONT_CARE / CRC32 chunk，按需虚拟展开 | 只读封装；内部可以是任意受支持的镜像/文件系统 |
 
-分区/文件系统：MBR、GPT、FAT12/16/32、exFAT（只读）、ext2/3/4、NTFS、EROFS、SquashFS、APFS（只读），并支持 LVM2 PV 扫描（裸盘与 MBR/GPT 分区；Linux LVM 类型 GUID `e6d6d379-...`）。LVM2 只映射 linear 与单条带（`stripe_count=1`）segment；thin、`stripe_count>1` 的 striped/RAID 与缺失 PV 会列出并标记 `available=False` 及原因。
+分区/文件系统：MBR、GPT、FAT12/16/32、exFAT（只读）、ext2/3/4、NTFS、EROFS、SquashFS、APFS（只读），并支持 LVM2 PV 扫描（裸盘与 MBR/GPT 分区；Linux LVM 类型 GUID `e6d6d379-...`）与 Android super LP 元数据（raw 或 Android sparse；逻辑分区经由 linear/zero extent 只读映射）。LVM2 只映射 linear 与单条带（`stripe_count=1`）segment；thin、`stripe_count>1` 的 striped/RAID 与缺失 PV 会列出并标记 `available=False` 及原因。
 
 文件系统读写对照：
 
@@ -293,9 +318,10 @@ python3 examples/qfs_http.py dual.img --partition 2
 qemu-fs-rs/
 ├── src/
 │   ├── io.rs            # BlockDevice、FileDevice、SubDevice、flock/F_GETLK、字节序工具
-│   ├── format/          # 每个格式一个文件，对照 QEMU block/*.c
+│   ├── format/          # 每个格式一个文件，对照 QEMU block/*.c；android_sparse.rs
 │   ├── partition.rs     # MBR / GPT
 │   ├── lvm.rs           # LVM2 PV/MDA/CRC + 文本 metadata 扫描与 LV 映射
+│   ├── android_super.rs # Android super LP geometry/metadata/extent 与只读分区设备
 │   ├── fs/              # fat.rs、exfat.rs、ext.rs、ext_write.rs、erofs.rs、squashfs.rs、ntfs.rs、apfs.rs、mkfs.rs、mod.rs
 │   ├── py.rs            # PyO3 绑定
 │   ├── bin/qemu-fs.rs   # cargo 版 CLI，与 wheel 版同一套子命令（t_cli_bin 直接测它）
@@ -303,7 +329,7 @@ qemu-fs-rs/
 ├── python/qemu_fs/      # qemu-fs wheel 内 Python 包：__init__.py、__main__.py
 ├── cli/                 # 独立分发包 qemu-fs-cli：pyproject.toml、qemu_fs_cli/cli.py
 ├── tests/
-│   ├── make_images.py、make_qcow2.py、make_qcow2_variants.py
+│   ├── make_images.py、make_qcow2.py、make_qcow2_variants.py、make_android.py
 │   └── test_all.py
 ├── examples/            # demo.py、qfs_http.py（只读 HTTP 文件浏览）
 └── docs/qemu-mapping.md
@@ -315,10 +341,11 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp；exFAT 需 mkfs.exfat（EXFAT_TOOLS）；SquashFS xattr 需 mksquashfs（SQUASHFS_TOOLS）；LVM 夹具为纯 Python 生成
-python3 tests/test_all.py        # 1.8.0 验证环境（有 mkntfs/ntfsfix）1128 passed, 0 failed；fsck.fat/mkfs.exfat/mksquashfs 相关检查在工具可用时自动追加
+python3 tests/make_android.py    # 纯 Python 生成 Android sparse/super 夹具
+python3 tests/test_all.py        # 1.9.0 验证环境 1239 passed, 0 failed（缺少 mkntfs/ntfsfix 时跳过 6 项可选 64 KiB NTFS 检查；fsck.fat/mkfs.exfat/mksquashfs 检查在工具可用时自动追加）
 ```
 
-覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/exFAT/ext4/NTFS/SquashFS/APFS 读取（跨 extent、跨 runlist、80 项索引目录、SquashFS 四压缩器与 300 项目录、SquashFS xattr 含二进制/空值/长 OOL 值、测试生成的 APFS 未封存/封存/多卷/卷组/64 位 inode/Unicode/加密/损坏镜像，含 xattr、符号链接与 decmpfs 压缩、UDIF raw/zlib/ignored 块与无 MBR 的 GPT 分区）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，1.7.0 新增的 SquashFS xattr 表解析、exFAT 只读支持、LVM2 裸盘/MBR/GPT PV 扫描与 LV 映射（含环绕 MDA、thin/striped 不可用原因、LV 内 ext4）、NTFS 删除/重命名与索引重建及 `ntfsfix -n` 校验、ext4 rename/chmod/truncate（含 inline 镜像）与 `e2fsck -fn` 校验，以及 wheel 与 cargo 两套 CLI 的 `lvs`/`--lv`/`rename`/`chmod`/`truncate`/`symlink`/`readlink` 用例；1.7.1 回归覆盖 ext4 稀疏 truncate（`debugfs punch` + `e2fsck -fn`）、普通文件父路径与 `.`/`..` 叶子名拒绝（镜像字节不变）、NTFS 仅改大小写重命名、UTF-16/`$UpCase` 排序与硬链接拒绝，以及可选的 64 KiB 簇 / 4 KiB 索引块 NTFS 多块重建（`ntfsfix -n` 校验）。1.7.2 回归（`t_ntfs_172`）使用独立原始 NTFS 解析器断言新建目录的常驻 `$INDEX_ROOT` 与恰好首次溢出到 INDX 的目录块在创建时即按卷 `$UpCase` 表排序（`strasse` < `straße` < `😀emoji`）。1.8.0 回归（`t_ntfs_180`）通过 Python API、原始 MFT/索引/EA/reparse 解析、Python CLI 与 ntfs-3g（`ntfsfix -n`、`ntfsls`、`ntfscat`、`ntfsinfo`）覆盖完整 NTFS 写路径：文件/目录/硬链接的 mtime、驻留/非驻留/稀疏 truncate 与补零、ADS 增删改查与截断、驻留与非驻留 EA（最大 60 KiB）、硬链接语义、经父路径与叶路径的符号链接解析、压缩流拒绝与重写为未压缩、常驻索引顺序与目录属性位。
+覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/exFAT/ext4/NTFS/SquashFS/APFS 读取（跨 extent、跨 runlist、80 项索引目录、SquashFS 四压缩器与 300 项目录、SquashFS xattr 含二进制/空值/长 OOL 值、测试生成的 APFS 未封存/封存/多卷/卷组/64 位 inode/Unicode/加密/损坏镜像，含 xattr、符号链接与 decmpfs 压缩、UDIF raw/zlib/ignored 块与无 MBR 的 GPT 分区）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，1.7.0 新增的 SquashFS xattr 表解析、exFAT 只读支持、LVM2 裸盘/MBR/GPT PV 扫描与 LV 映射（含环绕 MDA、thin/striped 不可用原因、LV 内 ext4）、NTFS 删除/重命名与索引重建及 `ntfsfix -n` 校验、ext4 rename/chmod/truncate（含 inline 镜像）与 `e2fsck -fn` 校验，以及 wheel 与 cargo 两套 CLI 的 `lvs`/`--lv`/`rename`/`chmod`/`truncate`/`symlink`/`readlink` 用例；1.7.1 回归覆盖 ext4 稀疏 truncate（`debugfs punch` + `e2fsck -fn`）、普通文件父路径与 `.`/`..` 叶子名拒绝（镜像字节不变）、NTFS 仅改大小写重命名、UTF-16/`$UpCase` 排序与硬链接拒绝，以及可选的 64 KiB 簇 / 4 KiB 索引块 NTFS 多块重建（`ntfsfix -n` 校验）。1.7.2 回归（`t_ntfs_172`）使用独立原始 NTFS 解析器断言新建目录的常驻 `$INDEX_ROOT` 与恰好首次溢出到 INDX 的目录块在创建时即按卷 `$UpCase` 表排序（`strasse` < `straße` < `😀emoji`）。1.8.0 回归（`t_ntfs_180`）通过 Python API、原始 MFT/索引/EA/reparse 解析、Python CLI 与 ntfs-3g（`ntfsfix -n`、`ntfsls`、`ntfscat`、`ntfsinfo`）覆盖完整 NTFS 写路径：文件/目录/硬链接的 mtime、驻留/非驻留/稀疏 truncate 与补零、ADS 增删改查与截断、驻留与非驻留 EA（最大 60 KiB）、硬链接语义、经父路径与叶路径的符号链接解析、压缩流拒绝与重写为未压缩、常驻索引顺序与目录属性位。1.9.0 新增（`t_android_sparse`、`t_android_super`）覆盖 Android sparse 的 RAW/FILL/DONT_CARE/CRC32 chunk、跨 chunk 与镜像末尾读取、畸形 header/chunk、sparse 封装的 EROFS 与 super 镜像，LP geometry/metadata 主备回退、10.0–10.2 版本头、槽位后缀、linear/zero extent、不可用分区原因、自动探测与冲突报错，以及 Python/Rust 两套 CLI 的 `superls`/`--super-partition`/`--super-slot` 和 `qfs_http.py` 从逻辑分区提供文件。sparse 夹具与 AOSP `simg2img` 解包结果逐字节一致；`super.img` 元数据与提取出的逻辑分区已用 AOSP `liblp`（`ReadMetadata`）交叉核对。
 
 健壮性：仓库自带三层模糊测试，全部要求“损坏镜像只能报错，不能 panic/越界/超大分配”。
 
@@ -346,6 +373,7 @@ python fuzz/atheris_qemu_fs.py fuzz/corpus
 - **ext4 稀疏文件**：逻辑大小可以大于卷大小，`stat().size` 与 `read_range()` 一致，超出卷的块按零返回；`read_file()` 对超过 1 GiB 的文件会报错，请改用 `read_range()`/`open()`。
 - **SquashFS 边界**：目录流上限 64 MiB；lzma/lzo 压缩在 `open()` 时明确报不支持；`extract()` 只处理普通文件/目录/符号链接，遇到 fifo/设备节点会报错；xattr 只读（`listxattr`/`getxattr`，支持 `user.`/`trusted.`/`security.` 等前缀），每 inode 最多 4096 个属性、单值上限 16 MiB，支持 OOL（out-of-line）值。
 - **exFAT 边界**：只读——写入报 `exfat: filesystem is read-only`。支持目录枚举、UTF-16 多段长文件名、upcase 表大小写不敏感查找、FAT 链与 NoFatChain 连续流、`ValidDataLength < DataLength` 尾部补零、时间戳与只读属性识别；不实现 TexFAT/事务 exFAT、加密与分配位图一致性校验；夹具覆盖 512 字节扇区。
+- **Android sparse / super 边界**：两层均只读（wrapper 拒绝 `writable=True`，逻辑分区始终只读）。sparse 只接受标准 28 字节头，CRC32 chunk 校验边界后跳过。super 解析支持 LP 元数据 10.0–10.2、最多 64 个槽位、单内嵌 block device 的 linear 与 zero extent、槽位后缀 `_a`/`_b`；引用其它 block device（`target_source != 0`）或未知 target 类型、被禁用、空分区会以 `available=False` + `reason` 列出；属性非法、缺 block device、extent/group 索引越界、metadata 区重叠会直接拒绝；SHA-256 校验头与各表。不支持 journal 回放或写入 super 内部，请用分区的 `open()`/`filesystem()` 读取。
 - **LVM2 边界**：元数据扫描只读，支持整盘 PV 与带 Linux LVM 类型 GUID 的 MBR/GPT 分区；同一 VG 的多个 PV 按规范化 PV UUID 匹配，取元数据 `seqno` 最大的一份。仅映射 linear 与单条带（`stripe_count=1`）segment；thin/thin-pool、`stripe_count>1` 的 striped、RAID/mirror/snapshot/cache 及缺失 PV 在 `logical_volumes()` 中列出并给出 `available=False` 与 `reason`。解析 LVM 文本元数据但不写回；不实现设备映射标签、重复 PV 消歧策略与测试未覆盖的非常规 extent_size。逻辑卷为只读 `BlockDevice` 视图（`LvmVolume.open()` 返回 `Image`，`LvmVolume.filesystem()` 探测其内文件系统）。
 - **APFS 边界**：只读——所有写操作报 `apfs: filesystem is read-only`。加密卷会出现在顶层目录但访问时明确报 `apfs: volume '...' is encrypted; encrypted APFS volumes are not supported`（不尝试解密）。不支持 Fusion 容器与快照。卷组通过“根 inode 恒为 2、内部全程保留完整 64 位 file id”支持（保留系统卷 inode 空间 bit 59；`Entry.inode` 是低 32 位兼容视图，完整值看 `Entry.inode64`）。hashed 目录查找对名字做 Unicode 完整大小写折叠（大小写不敏感卷）与规范 NFD 分解；极少数码点上 Apple 特定版本的 Unicode 表可能不同。`read_file()` 拒绝大于 1 GiB 的文件（改用 `read_range()`）；内联 decmpfs 超过 16 MiB、xattr 数据流超过 64 MiB 会直接报错而不分配。LZVN/LZFSE 解压依赖 `ferrosys-lzfse`，但当前测试生成器只覆盖 zlib、plain 与 LZBITMAP（测试环境没有 LZVN/LZFSE 压缩器）。
 - **流式读取**：`fs.read_range(path, offset, length)` 只取覆盖该范围的块；`with fs.open(path) as f:` 得到 `File`，支持 `read(n)`（默认 1 MiB，内部按 1 MiB 切片）、`seek`/`tell`、`chunks(n)`、迭代与 `stream(path, chunk_size)`。ext4 按 extent（含间接块）定位，FAT 走簇链跳过不相关簇，NTFS 走 $DATA runlist，EROFS 未压缩布局按块直读；EROFS 压缩 inode 与 NTFS 压缩流仍要整文件解码后切片（压缩单元不可独立寻址）。

@@ -19,6 +19,7 @@ pub fn exercise_bytes(data: &[u8]) {
         if let Ok(img) = format::open_dev(dev.clone(), name) {
             let mut buf = vec![0u8; 4096.min(img.size() as usize)];
             let _ = img.read_at(&mut buf, 0);
+            exercise_super(&img);
             exercise_fs(img);
         }
     }
@@ -56,5 +57,17 @@ fn exercise_fs(dev: Arc<dyn BlockDevice>) {
                 }
             }
         }
+    }
+}
+
+fn exercise_super(dev: &Arc<dyn BlockDevice>) {
+    let Ok(parts) = crate::android_super::scan(dev, None) else { return };
+    for part in parts.iter().take(16) {
+        let Ok(pdev) = part.device() else { continue };
+        let mut buf = vec![0u8; 4096.min(pdev.size() as usize)];
+        let _ = pdev.read_at(&mut buf, 0);
+        let tail = pdev.size().saturating_sub(4096);
+        let _ = pdev.read_at(&mut buf, tail);
+        exercise_fs(pdev);
     }
 }

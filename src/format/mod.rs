@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Format probing and the image stack.
 
+pub mod android_sparse;
 pub mod bochs;
 pub mod cloop;
 pub mod dmg;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 pub const FORMATS: &[&str] = &[
     "raw", "qcow2", "qcow", "vmdk", "vdi", "vpc", "qed", "bochs", "cloop", "dmg", "parallels",
-    "vhdx",
+    "vhdx", "android_sparse",
 ];
 
 pub struct ProbeResult {
@@ -39,6 +40,10 @@ pub fn probe_dev(dev: &dyn BlockDevice) -> Result<Vec<ProbeResult>> {
     let m32 = |o: usize| rd_le32(&head, o);
     let b32 = |o: usize| rd_be32(&head, o);
 
+    // Android sparse image wrapper.
+    if rd_le32(&head, 0) == android_sparse::SPARSE_MAGIC {
+        out.push(ProbeResult { format: "android_sparse", confidence: 100 });
+    }
     // qcow2 / qcow
     if b32(0) == 0x5146_49fb {
         match b32(4) {
@@ -124,6 +129,7 @@ fn open_with(
         "dmg" => Arc::new(dmg::Dmg::open(dev)?),
         "parallels" => Arc::new(parallels::Parallels::open(dev)?),
         "vhdx" => Arc::new(vhdx::Vhdx::open(dev)?),
+        "android_sparse" => Arc::new(android_sparse::AndroidSparse::open(dev)?),
         other => return Err(Error::new(format!("unsupported format '{other}'"))),
     };
     Ok(d)

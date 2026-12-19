@@ -11,6 +11,7 @@
 //!   qemu-fs setxattr disk.qcow2:/init security.selinux u:object_r:init_exec:s0 --nul
 //!   qemu-fs import-tree disk.qcow2:/system ./rootfs
 
+use qemu_fs::android_super;
 use qemu_fs::format;
 use qemu_fs::fs;
 use qemu_fs::lvm;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 fn usage() -> ExitCode {
     eprintln!(
         "qemu-fs - read, write and format the filesystems inside disk images\n\
-         (ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS in qcow2, raw, vmdk, vhdx; ext4/FAT/NTFS read-write; exFAT/EROFS/SquashFS/APFS read-only; mkfs formats ext4/FAT; LVM2 scan; no root, no mount, no FUSE)\n\
+         (ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS in qcow2, raw, vmdk, vhdx, Android sparse; ext4/FAT/NTFS read-write; exFAT/EROFS/SquashFS/APFS read-only; mkfs formats ext4/FAT; LVM2 and Android super partitions; no root, no mount, no FUSE)\n\
          \n\
          usage: qemu-fs <command> [args]\n\
          \n\
@@ -33,6 +34,7 @@ fn usage() -> ExitCode {
          \x20 info <file>                      format metadata\n\
          \x20 partitions <file>                MBR/GPT partition table\n\
          \x20 lvs <file>                       list LVM2 logical volumes\n\
+         \x20 superls <file>                   list Android super logical partitions\n\
          \x20 fsinfo <file[:path]>             filesystem superblock metadata\n\
          \x20 ls <file[:path]>                 list a directory\n\
          \x20 stat <file:/path>                inode, nlink, mode, xattrs\n\
@@ -74,6 +76,8 @@ fn usage() -> ExitCode {
          \x20 --format F       force image format\n\
          \x20 --partition N    operate inside partition N\n\
          \x20 --lv NAME        operate inside LVM2 logical volume NAME (or vg/name)\n\
+         \x20 --super-partition NAME  operate inside Android super logical partition NAME\n\
+         \x20 --super-slot N   Android super metadata slot (0 or 1)\n\
          \x20 --no-follow      stat the symlink itself\n\
          \x20 --xattr NAME=VALUE  set an xattr on put (repeatable)\n\
          \x20 --preserve-xattr copy the source file's host xattrs on put\n\
@@ -161,6 +165,8 @@ fn open_fs(
     fmt: Option<&str>,
     part: Option<usize>,
     lv: Option<&str>,
+    super_part: Option<&str>,
+    super_slot: Option<u32>,
     replay: bool,
     force: bool,
     write: bool,
@@ -172,6 +178,34 @@ fn open_fs(
         replay_journal: replay,
         force,
     };
+    if (lv.is_some()) && (super_part.is_some() || super_slot.is_some()) {
+        return Err("--lv cannot be combined with --super-partition/--super-slot".to_string());
+    }
+    if part.is_some() && (super_part.is_some() || super_slot.is_some()) {
+        return Err("--partition cannot be combined with --super-partition/--super-slot".to_string());
+    }
+    if super_part.is_some() || super_slot.is_some() {
+        if replay || force {
+            return Err("journal replay/force is not supported on Android super logical partitions".to_string());
+        }
+        let parts = android_super::scan(&dev, super_slot).map_err(|e| e.to_string())?;
+        if parts.is_empty() {
+            return Err("image contains no Android super LP metadata".to_string());
+        }
+        let name = super_part.ok_or_else(|| {
+            format!(
+                "--super-partition NAME is required with --super-slot; partitions: {}",
+                parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+            )
+        })?;
+        let sp = parts
+            .into_iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("super partition '{name}' not found"))?;
+        let pdev = sp.device().map_err(|e| e.to_string())?;
+        return fs::detect_with(pdev, opts)
+            .map_err(|e| format!("super partition {name}: {e}"));
+    }
     if let Some(name) = lv {
         if part.is_some() {
             return Err("--partition cannot be combined with --lv".to_string());
@@ -219,6 +253,30 @@ fn open_fs(
             Arc::new(SubDevice::new(dev.clone(), p.start, p.length, "partition"));
         if let Ok(f) = fs::detect_with(sub, opts) {
             return Ok(f);
+        }
+    }
+    let super_parts = android_super::scan(&dev, None).map_err(|e| e.to_string())?;
+    if !super_parts.is_empty() {
+        let mut found = Vec::new();
+        for sp in super_parts {
+            if let Ok(pdev) = sp.device() {
+                if let Ok(k) = fs::detect_with(pdev, opts) {
+                    found.push((sp.name.clone(), k));
+                }
+            }
+        }
+        if found.len() == 1 {
+            return Ok(found.remove(0).1);
+        }
+        if found.len() > 1 {
+            let list = found
+                .iter()
+                .map(|(n, k)| format!("{n}: {}", k.kind()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "multiple filesystems found in Android super image ({list}); pass --super-partition NAME"
+            ));
         }
     }
     Err("no supported filesystem found".to_string())
@@ -444,6 +502,8 @@ fn main() -> ExitCode {
     let mut fmt: Option<String> = None;
     let mut part: Option<usize> = None;
     let mut lv_arg: Option<String> = None;
+    let mut super_part: Option<String> = None;
+    let mut super_slot: Option<u32> = None;
     let mut depth = 2usize;
     let mut replay = false;
     let mut force = false;
@@ -487,6 +547,14 @@ fn main() -> ExitCode {
             }
             "--lv" if i + 1 < args.len() => {
                 lv_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--super-partition" if i + 1 < args.len() => {
+                super_part = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--super-slot" if i + 1 < args.len() => {
+                super_slot = args[i + 1].parse().ok();
                 i += 2;
             }
             "--replay-journal" => {
@@ -674,13 +742,57 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "superls" => {
+                let (file, _) = split_target(&target);
+                let dev = format::open_ext_opts(&file, fmt.as_deref(), false, allow_backing)
+                    .map_err(|e| e.to_string())?;
+                let sps = android_super::scan(&dev, super_slot).map_err(|e| e.to_string())?;
+                if json {
+                    let rows: Vec<String> = sps
+                        .iter()
+                        .map(|p| {
+                            let fs_name = p.device().ok().and_then(|d| fs::detect(d).ok()).map(|k| k.kind().to_string());
+                            format!(
+                                "{{\"name\":{},\"group\":{},\"slot\":{},\"attributes\":{},\"size\":{},\"readonly\":{},\"disabled\":{},\"available\":{},\"reason\":{},\"filesystem\":{}}}",
+                                js(&p.name),
+                                js(&p.group),
+                                p.slot,
+                                p.attributes,
+                                p.size,
+                                p.readonly,
+                                p.disabled,
+                                p.available,
+                                match &p.reason { Some(r) => js(r), None => "null".to_string() },
+                                match fs_name { Some(f) => js(&f), None => "null".to_string() }
+                            )
+                        })
+                        .collect();
+                    println!("[{}]", rows.join(","));
+                } else {
+                    if sps.is_empty() {
+                        println!("no Android super LP metadata found");
+                    }
+                    for p in &sps {
+                        let found_fs = p.device().ok().and_then(|d| fs::detect(d).ok()).map(|k| k.kind().to_string());
+                        let mut flags = Vec::new();
+                        if p.readonly { flags.push("readonly"); }
+                        if p.disabled { flags.push("disabled"); }
+                        let fl = if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(",")) };
+                        let fst = found_fs.map(|f| format!(" fs={f}")).unwrap_or_default();
+                        match &p.reason {
+                            Some(r) => println!("{} group={} slot={} size={}{} unavailable ({}){}", p.name, p.group, p.slot, p.size, fl, r, fst),
+                            None => println!("{} group={} slot={} size={}{} ok{}", p.name, p.group, p.slot, p.size, fl, fst),
+                        }
+                    }
+                }
+            }
             "ls" | "stat" | "cat" | "walk" | "fsinfo" | "xattr" | "getxattr" | "readlink" | "streams" | "getstream" => {
                 let (file, paths) = resolve(&target, &rest);
                 if cmd != "fsinfo" && paths.is_empty() {
                     return Err(format!("{cmd} needs a path inside the image"));
                 }
                 let path = paths.first().cloned().unwrap_or_else(|| "/".to_string());
-                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), replay, force, false, allow_backing)?;
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, false, allow_backing)?;
                 match cmd {
                     "fsinfo" => {
                         if json {
@@ -914,7 +1026,7 @@ fn main() -> ExitCode {
                 if paths.is_empty() && cmd != "import-tree" {
                     return Err(format!("{cmd} needs a path inside the image"));
                 }
-                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), replay, force, true, allow_backing)?;
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, true, allow_backing)?;
                 match cmd {
                     "mkdir" => {
                         fsk.mkdir(&paths[0]).map_err(|e| e.to_string())?;
@@ -1065,7 +1177,7 @@ fn main() -> ExitCode {
             "extract" => {
                 let (file, paths) = resolve(&target, &rest);
                 let dest = paths.get(1).ok_or("extract needs a host directory".to_string())?;
-                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), replay, force, false, allow_backing)?;
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, false, allow_backing)?;
                 let n = fsk
                     .extract(std::path::Path::new(dest))
                     .map_err(|e| e.to_string())?;

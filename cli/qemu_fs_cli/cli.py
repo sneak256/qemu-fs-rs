@@ -19,11 +19,11 @@ import sys
 import qemu_fs
 
 SUMMARY = (
-    "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the "
-    "ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS filesystems inside them "
-    "(ext4/FAT/NTFS read-write; exFAT/EROFS/SquashFS/APFS read-only; "
-    "mkfs formats ext4/FAT), plus LVM2 logical volume lookup - "
-    "no root, no mount, no FUSE."
+    "Read, write and format disk images (qcow2, raw, vmdk, vhdx, Android "
+    "sparse) and the ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS filesystems "
+    "inside them (ext4/FAT/NTFS read-write; exFAT/EROFS/SquashFS/APFS "
+    "read-only; mkfs formats ext4/FAT), plus LVM2 logical volumes and "
+    "Android super logical partitions - no root, no mount, no FUSE."
 )
 
 
@@ -131,11 +131,21 @@ def _select_lv(img, name):
 def _fs(args, writable=False, backup=False):
     img = _open(args, writable=writable, backup=backup)
     lv = getattr(args, "lv", None)
+    sp = getattr(args, "super_partition", None)
+    ss = getattr(args, "super_slot", None)
     if lv:
         if getattr(args, "partition", None) is not None:
             raise SystemExit("qemu-fs: error: --partition cannot be combined with --lv")
+        if sp is not None or ss is not None:
+            raise SystemExit("qemu-fs: error: --lv cannot be combined with --super-partition/--super-slot")
         return _select_lv(img, lv).open().filesystem()
-    return img.filesystem(partition=getattr(args, "partition", None))
+    if getattr(args, "partition", None) is not None and (sp is not None or ss is not None):
+        raise SystemExit("qemu-fs: error: --partition cannot be combined with --super-partition/--super-slot")
+    return img.filesystem(
+        partition=getattr(args, "partition", None),
+        super_partition=sp,
+        super_slot=ss,
+    )
 
 
 # ---------------------------------------------------------------- read side
@@ -193,6 +203,47 @@ def _cmd_lvs(args):
         state = "ok" if v["available"] else f"unavailable ({v['reason']})"
         status = ",".join(v["status"]) if isinstance(v["status"], (list, tuple)) else v["status"]
         print(f"{v['vg']}/{v['name']} size={v['size']} status={status} {state}")
+
+
+def _cmd_superls(args):
+    img = _open(args)
+    slot = getattr(args, "super_slot", None)
+    rows = []
+    for sp in img.super_partitions(slot=slot):
+        row = {
+            "name": sp.name,
+            "group": sp.group,
+            "slot": sp.slot,
+            "attributes": sp.attributes,
+            "size": sp.size,
+            "readonly": bool(sp.readonly),
+            "disabled": bool(sp.disabled),
+            "available": bool(sp.available),
+            "reason": sp.reason,
+        }
+        if sp.available:
+            try:
+                row["filesystem"] = sp.filesystem().kind_name
+            except Exception:
+                row["filesystem"] = None
+        rows.append(row)
+    if args.json:
+        _print_json(rows)
+        return
+    if not rows:
+        print("no Android super LP metadata found")
+        return
+    for r in rows:
+        state = "ok" if r["available"] else f"unavailable ({r['reason']})"
+        fsname = r.get("filesystem")
+        suffix = f" fs={fsname}" if fsname else ""
+        flags = []
+        if r["readonly"]:
+            flags.append("readonly")
+        if r["disabled"]:
+            flags.append("disabled")
+        fl = (" [" + ",".join(flags) + "]") if flags else ""
+        print(f"{r['name']} group={r['group']} slot={r['slot']} size={r['size']}{fl} {state}{suffix}")
 
 
 def _cmd_ls(args):
@@ -668,25 +719,27 @@ def main(argv=None):
     # --json is a global switch, but people type it after the subcommand.
     argv = list(argv)
     # Hoist global switches that people commonly type after the subcommand.
-    lv_opt = []
+    hoist = {"--lv", "--super-partition", "--super-slot"}
+    hoisted = []
     rest_argv = []
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a == "--lv":
+        name = a.split("=", 1)[0]
+        if name in hoist:
+            if "=" in a:
+                hoisted.append(a)
+                i += 1
+                continue
             if i + 1 >= len(argv):
-                argv = argv[:i]
+                rest_argv.extend(argv[i:])
                 break
-            lv_opt = ["--lv", argv[i + 1]]
+            hoisted.extend([a, argv[i + 1]])
             i += 2
-            continue
-        if a.startswith("--lv="):
-            lv_opt = [a]
-            i += 1
             continue
         rest_argv.append(a)
         i += 1
-    argv = lv_opt + rest_argv
+    argv = hoisted + rest_argv
     if "--json" in argv:
         argv = ["--json"] + [a for a in argv if a != "--json"]
     p = argparse.ArgumentParser(prog="qemu-fs", description=SUMMARY)
@@ -694,6 +747,10 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="machine readable output")
     p.add_argument("--lv", default=None, metavar="NAME",
                    help="operate inside LVM2 logical volume NAME (name or vg/name)")
+    p.add_argument("--super-partition", default=None, metavar="NAME",
+                   help="operate inside Android super logical partition NAME")
+    p.add_argument("--super-slot", type=int, default=None, metavar="N",
+                   help="metadata slot for Android super images (0 or 1)")
     p.add_argument("--allow-backing", action="store_true", help="open qcow2 backing files")
     p.add_argument("-f", "--format", default=None, help="force image format instead of probing")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -709,6 +766,7 @@ def main(argv=None):
     q = cmd("info", "show format metadata", _cmd_info, paths=False)
     q = cmd("partitions", "list partitions", _cmd_partitions, paths=False)
     q = cmd("lvs", "list LVM2 logical volumes", _cmd_lvs, paths=False)
+    q = cmd("superls", "list Android super logical partitions", _cmd_superls, paths=False)
     q = cmd("probe", "show candidate formats", _cmd_probe, paths=False)
 
     q = cmd("ls", "list a directory", _cmd_ls)

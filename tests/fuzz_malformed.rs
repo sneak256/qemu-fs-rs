@@ -63,6 +63,18 @@ fn exercise_fs(dev: Arc<dyn BlockDevice>) {
     }
 }
 
+fn exercise_super(dev: &Arc<dyn BlockDevice>) {
+    let Ok(parts) = qemu_fs::android_super::scan(dev, None) else { return };
+    for part in parts.iter().take(16) {
+        let Ok(pdev) = part.device() else { continue };
+        let mut buf = vec![0u8; 4096.min(pdev.size() as usize)];
+        let _ = pdev.read_at(&mut buf, 0);
+        let tail = pdev.size().saturating_sub(4096);
+        let _ = pdev.read_at(&mut buf, tail);
+        exercise_fs(pdev);
+    }
+}
+
 fn exercise_image(bytes: Vec<u8>, container: Option<&str>) -> bool {
     catch_unwind(AssertUnwindSafe(move || {
         let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice::new(bytes));
@@ -73,6 +85,7 @@ fn exercise_image(bytes: Vec<u8>, container: Option<&str>) -> bool {
                 if let Ok(img) = qemu_fs::format::open_dev(dev.clone(), name) {
                     let mut buf = vec![0u8; 4096.min(img.size() as usize)];
                     let _ = img.read_at(&mut buf, 0);
+                    exercise_super(&img);
                     exercise_fs(img);
                 }
             }
@@ -81,6 +94,7 @@ fn exercise_image(bytes: Vec<u8>, container: Option<&str>) -> bool {
                     if let Ok(img) = qemu_fs::format::open_dev(dev.clone(), name) {
                         let mut buf = vec![0u8; 4096.min(img.size() as usize)];
                         let _ = img.read_at(&mut buf, 0);
+                        exercise_super(&img);
                         exercise_fs(img);
                     }
                 }
@@ -108,6 +122,8 @@ fn hotspots(name: &str) -> &'static [(usize, usize)] {
         "fat" => &[(0, 64), (11, 2), (13, 1), (14, 2), (16, 1), (17, 2), (19, 2),
                    (22, 2), (32, 4), (36, 4), (39, 4), (43, 4), (510, 2)],
         "erofs" => &[(0, 64), (1024, 128), (1024 + 4, 4), (1024 + 8, 4)],
+        "android-sparse" | "android-sparse-crc" | "erofs-sparse" | "android-super-sparse" => &[(0, 28)],
+        "android-super" => &[(4096, 52), (8192, 52), (12288, 256), (12288 + 4096, 256)],
         "squashfs" | "squashfs-nofrag" => &[(0, 96), (32, 8), (64, 32)],
         "vpc" => &[(0, 512)],
         "vhdx" => &[(0, 64), (64, 512)],
@@ -206,6 +222,11 @@ fn seeds() -> Vec<Seed> {
         ("erofs_compact_14bit.img", "erofs-compact", Some("raw")),
         ("erofs_lz4.img", "erofs-lz4", Some("raw")),
         ("erofs_chunk.img", "erofs-chunk", Some("raw")),
+        ("android_sparse.img", "android-sparse", Some("android_sparse")),
+        ("android_sparse_crc.img", "android-sparse-crc", Some("android_sparse")),
+        ("erofs_sparse.img", "erofs-sparse", Some("android_sparse")),
+        ("super.img", "android-super", Some("raw")),
+        ("super_sparse.img", "android-super-sparse", Some("android_sparse")),
     ] {
         let p = format!("{base}/{file}");
         if std::path::Path::new(&p).exists() {

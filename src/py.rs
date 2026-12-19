@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Python bindings (PyO3).
 
+use crate::android_super;
 use crate::format;
 use crate::fs::{self, ext::OpenOptions as ExtOpenOptions, mkfs as mkfs_impl, FsKind};
 
@@ -262,6 +263,68 @@ impl LvmVolume {
     }
 
     /// Format-specific metadata as a dict.
+    fn info(&self, py: Python) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        for (k, v) in self.inner.describe() {
+            d.set_item(k, v)?;
+        }
+        Ok(d.unbind())
+    }
+}
+
+/// A logical partition discovered inside an Android `super` image.
+/// Read-only; use `.open()` for an Image view or `.filesystem()` to detect
+/// the filesystem inside it.
+#[pyclass(module = "qemu_fs")]
+pub struct SuperPartition {
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub group: String,
+    #[pyo3(get)]
+    pub slot: u32,
+    #[pyo3(get)]
+    pub attributes: u32,
+    #[pyo3(get)]
+    pub size: u64,
+    #[pyo3(get)]
+    pub readonly: bool,
+    #[pyo3(get)]
+    pub disabled: bool,
+    #[pyo3(get)]
+    pub available: bool,
+    #[pyo3(get)]
+    pub reason: Option<String>,
+    inner: android_super::SuperPartition,
+}
+
+#[pymethods]
+impl SuperPartition {
+    fn __repr__(&self) -> String {
+        format!(
+            "<SuperPartition {} group={} size={} available={}>",
+            self.name, self.group, self.size, self.available
+        )
+    }
+
+    /// Open this logical partition as an independent read-only Image.
+    fn open(&self) -> PyResult<Image> {
+        let dev = self.inner.device().map_err(err)?;
+        Ok(Image {
+            dev,
+            path: format!("super://{}", self.name),
+            format: "android_super".into(),
+        })
+    }
+
+    /// Auto-detect and open the filesystem inside this logical partition.
+    fn filesystem(&self) -> PyResult<Filesystem> {
+        let dev = self.inner.device().map_err(err)?;
+        let k = fs::detect(dev).map_err(err)?;
+        Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) })
+    }
+
+    /// Metadata as a dict.
     fn info(&self, py: Python) -> PyResult<Py<PyDict>> {
         let d = PyDict::new(py);
         for (k, v) in self.inner.describe() {
@@ -921,6 +984,29 @@ impl Image {
         self.logical_volumes()
     }
 
+    /// Scan Android dynamic-partition LP metadata and return its logical
+    /// partitions. `slot=None` uses the first valid metadata slot (normally
+    /// slot 0); pass slot=0/1 to select explicitly.
+    #[pyo3(signature = (slot=None))]
+    fn super_partitions(&self, slot: Option<u32>) -> PyResult<Vec<SuperPartition>> {
+        let parts = android_super::scan(&self.dev, slot).map_err(err)?;
+        Ok(parts
+            .into_iter()
+            .map(|inner| SuperPartition {
+                name: inner.name.clone(),
+                group: inner.group.clone(),
+                slot: inner.slot,
+                attributes: inner.attributes,
+                size: inner.size,
+                readonly: inner.readonly,
+                disabled: inner.disabled,
+                available: inner.available,
+                reason: inner.reason.clone(),
+                inner,
+            })
+            .collect())
+    }
+
     /// Open a filesystem. With no argument, the whole image is used when it
     /// holds a filesystem directly; otherwise exactly one partition with a
     /// recognisable filesystem is selected. Several candidates raise an
@@ -928,16 +1014,34 @@ impl Image {
     ///
     /// Journal replay on a read-only image is done on a temporary copy by
     /// default; the original file is never modified.
-    #[pyo3(signature = (partition=None, replay=false, force=false, replay_copy=true))]
+    #[pyo3(signature = (partition=None, replay=false, force=false, replay_copy=true, *, super_partition=None, super_slot=None))]
     fn filesystem(
         &self,
         partition: Option<usize>,
         replay: bool,
         force: bool,
         replay_copy: bool,
+        super_partition: Option<&str>,
+        super_slot: Option<u32>,
     ) -> PyResult<Filesystem> {
         let opts = qemu_fs_ext_opts(replay, force);
+        if partition.is_some() && (super_partition.is_some() || super_slot.is_some()) {
+            return Err(PyRuntimeError::new_err(
+                "partition= cannot be combined with super_partition=/super_slot=",
+            ));
+        }
+        if (replay || force) && (super_partition.is_some() || super_slot.is_some()) {
+            return Err(PyRuntimeError::new_err(
+                "journal replay/force is not supported on Android super logical partitions; \
+                 open the partition read-only or use a raw extracted image",
+            ));
+        }
         if (replay || force) && !self.dev.writable() {
+            if self.format == "android_sparse" || self.format == "android_super" {
+                return Err(PyRuntimeError::new_err(
+                    "journal replay/force is not supported inside read-only Android sparse/super images",
+                ));
+            }
             if !replay_copy {
                 return Err(PyRuntimeError::new_err(
                     "image opened read-only; replay would modify it. Use replay_copy=True (default) \
@@ -945,6 +1049,9 @@ impl Image {
                 ));
             }
             return replay_on_copy(&self.path, &self.format, partition, opts);
+        }
+        if super_partition.is_some() || super_slot.is_some() {
+            return fs_from_super(self.dev.clone(), super_partition, super_slot, opts);
         }
         fs_from_dev(self.dev.clone(), partition, opts)
     }
@@ -1041,7 +1148,79 @@ fn fs_from_dev(
     if let Some((_, k)) = found.pop() {
         return Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) });
     }
+    // Android dynamic-partition super images have no MBR/GPT at offset 0.
+    // Auto-select when exactly one logical partition carries a supported
+    // filesystem; otherwise tell the caller to choose super_partition=.
+    let super_parts = android_super::scan(&dev, None).map_err(err)?;
+    if !super_parts.is_empty() {
+        let mut fs_found: Vec<(String, FsKind)> = Vec::new();
+        for sp in &super_parts {
+            if let Ok(pdev) = sp.device() {
+                if let Ok(k) = fs::detect_with(pdev, opts) {
+                    fs_found.push((sp.name.clone(), k));
+                }
+            }
+        }
+        if fs_found.len() == 1 {
+            let (_, k) = fs_found.pop().unwrap();
+            return Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) });
+        }
+        if fs_found.len() > 1 {
+            let list = fs_found
+                .iter()
+                .map(|(n, k)| format!("{n}: {}", k.kind()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PyRuntimeError::new_err(format!(
+                "multiple filesystems found in Android super image ({list}); \
+                 pass super_partition='NAME' to choose one explicitly (see .super_partitions())"
+            )));
+        }
+    }
     let k = fs::detect_with(dev, opts).map_err(err)?;
+    Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) })
+}
+
+fn fs_from_super(
+    dev: Arc<dyn BlockDevice>,
+    name: Option<&str>,
+    slot: Option<u32>,
+    opts: ExtOpenOptions,
+) -> PyResult<Filesystem> {
+    let parts = android_super::scan(&dev, slot).map_err(err)?;
+    if parts.is_empty() {
+        return Err(PyRuntimeError::new_err(
+            "image contains no Android super LP metadata (see .super_partitions())",
+        ));
+    }
+    let name = match name {
+        Some(n) => n,
+        None => {
+            return Err(PyRuntimeError::new_err(format!(
+                "super_partition=NAME is required when super_slot= is given; partitions: {}",
+                parts
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    };
+    let available = parts
+        .iter()
+        .map(|p| p.name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sp = parts
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "super partition '{name}' not found; available: {available}"
+            ))
+        })?;
+    let pdev = sp.device().map_err(err)?;
+    let k = fs::detect_with(pdev, opts).map_err(err)?;
     Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) })
 }
 
@@ -1225,6 +1404,7 @@ fn qemu_fs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Image>()?;
     m.add_class::<Partition>()?;
     m.add_class::<LvmVolume>()?;
+    m.add_class::<SuperPartition>()?;
     m.add_class::<Filesystem>()?;
     m.add_class::<Entry>()?;
     m.add_class::<File>()?;

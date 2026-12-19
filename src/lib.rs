@@ -7,6 +7,7 @@
 //! println!("{} bytes, format {}", img.size(), img.format_name());
 //! ```
 
+pub mod android_super;
 pub mod format;
 #[doc(hidden)]
 pub mod fuzz;

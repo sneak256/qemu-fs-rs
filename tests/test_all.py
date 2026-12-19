@@ -4562,6 +4562,562 @@ def t_api_contract():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def t_android_sparse():
+    """Android sparse wrapper: RAW/FILL/DONT_CARE/CRC32 chunks, sparse-wrapped
+    EROFS, writable rejection, and malformed header/chunk validation."""
+    print("android sparse")
+    path = os.path.join(IMG, "android_sparse.img")
+    rawp = os.path.join(IMG, "android_sparse.raw")
+    if not (os.path.exists(path) and os.path.exists(rawp)):
+        print("  SKIP android sparse fixtures missing (run tests/make_android.py)")
+        return
+    raw = open(rawp, "rb").read()
+    img = q.open(path)
+    check("sparse format detected", img.format == "android_sparse", img.format)
+    check("sparse probe first", q.probe(path)[0]["format"] == "android_sparse", str(q.probe(path)[:1]))
+    check("sparse virtual size", img.size == len(raw) == 49152, str(img.size))
+    check("sparse full decode", img.read(0, img.size) == raw)
+    check("sparse cross-chunk read", img.read(4000, 2500) == raw[4000:6500])
+    check("sparse fill pattern", img.read(8192, 16) == b"\xde\xad\xbe\xef" * 4,
+          repr(img.read(8192, 16)))
+    check("sparse dont-care zeros", img.read(16384, 64) == b"\0" * 64)
+    check("sparse past-eof padding",
+          img.read(img.size - 4, 16, allow_past_eof=True) == raw[-4:] + b"\0" * 12)
+    try:
+        img.read(img.size - 4, 16)
+        check("sparse past-eof rejected", False)
+    except Exception as e:
+        check("sparse past-eof rejected", "past the image size" in str(e), str(e))
+    details = img.info()["details"]
+    check("sparse info chunk counts",
+          details.get("raw_chunks") == "3" and details.get("fill_chunks") == "2" and
+          details.get("dont_care_chunks") == "2" and details.get("crc32_chunks") == "0" and
+          details.get("block_size") == "4096" and details.get("total_blocks") == "12",
+          str(details))
+    try:
+        q.open(path, writable=True)
+        check("sparse writable rejected", False)
+    except Exception as e:
+        check("sparse writable rejected",
+              "android_sparse" in str(e) and "writable" in str(e), str(e))
+    crc_path = os.path.join(IMG, "android_sparse_crc.img")
+    crc_raw = open(os.path.join(IMG, "android_sparse_crc.raw"), "rb").read()
+    ci = q.open(crc_path)
+    check("sparse crc chunk accepted", ci.format == "android_sparse" and ci.size == 12288,
+          f"{ci.format} {ci.size}")
+    check("sparse crc chunk data", ci.read(0, ci.size) == crc_raw)
+    check("sparse crc chunk count", ci.info()["details"].get("crc32_chunks") == "1",
+          str(ci.info()["details"]))
+    fs = q.open(os.path.join(IMG, "erofs_sparse.img")).filesystem()
+    check("sparse erofs detected", fs.kind_name == "erofs", fs.kind_name)
+    check("sparse erofs read hello", fs.read_file("/hello.txt") == b"hello erofs\n")
+    check("sparse erofs read nested", len(fs.read_file("/dir/nested.txt")) == 5000)
+    check("sparse erofs read big", len(fs.read_file("/big.bin")) == 9000)
+    check("non-super has no super partitions",
+          q.open(path).super_partitions() == [])
+
+    td = tempfile.mkdtemp(prefix="qfs_sparse_bad_")
+    try:
+        def bad(name, data, needle):
+            fp = os.path.join(td, name)
+            with open(fp, "wb") as f:
+                f.write(data)
+            try:
+                q.open(fp)
+                check(f"sparse malformed {name}", False, "no error raised")
+            except Exception as e:
+                check(f"sparse malformed {name}", needle in str(e), str(e)[:140])
+
+        good = bytearray(open(path, "rb").read())
+
+        def mut(off, data):
+            b = bytearray(good)
+            b[off:off + len(data)] = data
+            return bytes(b)
+
+        bad("short_hdr", good[:20], "truncated file header")
+        bad("bad_major", mut(4, struct.pack("<H", 2)), "unsupported version")
+        bad("bad_hdrsz", mut(8, struct.pack("<H", 20)), "invalid header sizes")
+        bad("bad_blksz0", mut(12, struct.pack("<I", 0)), "invalid block size")
+        bad("bad_blksz_align", mut(12, struct.pack("<I", 4095)), "invalid block size")
+        bad("too_many_chunks", mut(20, struct.pack("<I", 4000001)), "too many chunks")
+        bad("unknown_chunk", mut(28, struct.pack("<H", 0x1234)), "unknown chunk type")
+        bad("raw_data_short", mut(28 + 8, struct.pack("<I", 0x7fffffff)), "truncated chunk data")
+        bad("raw_decl_short", mut(28 + 4, struct.pack("<I", 2)), "raw chunk data")
+        bad("output_exceeds", mut(16, struct.pack("<I", 0)), "raw chunk exceeds total_blks")
+        bad("output_short", mut(16, struct.pack("<I", 13)), "chunks expand")
+
+        def hdr(total_blks, total_chunks, blk=4096):
+            return struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, blk,
+                               total_blks, total_chunks, 0)
+
+        bad("fill_no_pattern", hdr(1, 1) + struct.pack("<HHII", 0xCAC2, 0, 1, 12),
+            "fill chunk missing pattern")
+        bad("crc_no_data", hdr(0, 1) + struct.pack("<HHII", 0xCAC4, 0, 0, 12),
+            "crc32 chunk missing")
+        bad("chunk_hdr_small", hdr(1, 1) + struct.pack("<HHII", 0xCAC3, 0, 1, 8),
+            "smaller than header")
+        bad("truncated_chunks", hdr(1, 2) + struct.pack("<HHII", 0xCAC3, 0, 1, 12),
+            "truncated chunk header")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_android_super():
+    """Android super LP metadata: geometry/backup, metadata slots, slot
+    suffixes, split + zero extents, sparse-wrapped super, malformed inputs,
+    Python API, CLI and qfs_http integration."""
+    print("android super")
+    sys.path.insert(0, HERE) if HERE not in sys.path else None
+    import make_android as ma
+
+    def pat(n, seed=0):
+        return bytes(((i * 37 + seed * 53 + (i >> 3) * 11) & 0xFF) for i in range(n))
+
+    super_path = os.path.join(IMG, "super.img")
+    sp_path = os.path.join(IMG, "super_sparse.img")
+    if not (os.path.exists(super_path) and os.path.exists(sp_path)):
+        print("  SKIP android super fixtures missing (run tests/make_android.py)")
+        return
+    orig = open(super_path, "rb").read()
+    erofs = open(os.path.join(IMG, "erofs.img"), "rb").read()
+    v1 = (b"VENDOR-A-EXTENT-1|" * 6000)[:20 * 512]
+    v2 = pat(8 * 512, seed=7)
+    s1 = (b"SLOT-B-SLOTP!|" * 300)[:4 * 512]
+
+    for label, fn in (("raw", super_path), ("sparse", sp_path)):
+        img = q.open(fn)
+        if label == "sparse":
+            check("super sparse wrapper format", img.format == "android_sparse" and img.size == 2097152,
+                  f"{img.format} {img.size}")
+        check(f"super {label} raw bytes", img.read(0, img.size) == orig)
+        sps = img.super_partitions()
+        check(f"super {label} lists two partitions", [p.name for p in sps] == ["system_a", "vendor_a"],
+              str([p.name for p in sps]))
+        sysp, vend = sps
+        check(f"super {label} system attrs",
+              sysp.group == "default" and sysp.slot == 0 and sysp.attributes == 1 and
+              sysp.readonly and not sysp.disabled and sysp.available and sysp.reason is None and
+              sysp.size == 65536,
+              str(sysp.info()))
+        sinfo = sysp.open().info()
+        check(f"super {label} system open info",
+              sinfo["format"] == "android_super" and sinfo["size"] == 65536 and
+              sinfo["details"].get("partition") == "system_a" and
+              sinfo["details"].get("group") == "default" and
+              sinfo["details"].get("slot") == "0" and
+              sinfo["details"].get("logical_block_size") == "4096" and
+              "linear:0+128@2048" in sinfo["details"].get("extents", ""),
+              str(sinfo))
+        sfs = sysp.filesystem()
+        check(f"super {label} system erofs", sfs.kind_name == "erofs" and
+              sfs.read_file("/hello.txt") == b"hello erofs\n")
+        check(f"super {label} system nested", len(sfs.read_file("/dir/nested.txt")) == 5000)
+        check(f"super {label} system big", len(sfs.read_file("/big.bin")) == 9000)
+        check(f"super {label} vendor meta",
+              vend.group == "qti_dynamic_partitions_a" and vend.size == 16384 and
+              vend.available and not vend.readonly,
+              str(vend.info()))
+        vd = vend.open()
+        check(f"super {label} vendor extent 1", vd.read(0, 20 * 512) == v1)
+        check(f"super {label} vendor extent 2", vd.read(20 * 512, 8 * 512) == v2)
+        check(f"super {label} vendor boundary cross",
+              vd.read(20 * 512 - 16, 32) == v1[-16:] + v2[:16])
+        check(f"super {label} vendor zero extent",
+              vd.read(28 * 512, 4 * 512) == b"\0" * (4 * 512))
+        check(f"super {label} vendor past-eof zero",
+              vd.read(16384 - 8, 32, allow_past_eof=True) ==
+              b"\0" * 8 + b"\0" * 24)
+        try:
+            vend.filesystem()
+            check(f"super {label} vendor no fs rejected", False)
+        except Exception as e:
+            check(f"super {label} vendor no fs rejected",
+                  "no supported filesystem" in str(e), str(e)[:100])
+        slot1 = img.super_partitions(slot=1)
+        check(f"super {label} slot1 suffix",
+              len(slot1) == 1 and slot1[0].name == "slotp_b" and
+              slot1[0].group == "slotgrp_b" and slot1[0].slot == 1 and
+              slot1[0].attributes == 1 and slot1[0].readonly and slot1[0].size == 2048,
+              str([(p.name, p.group, p.attributes, p.size) for p in slot1]))
+        check(f"super {label} slot1 data", slot1[0].open().read(0, 2048) == s1)
+        try:
+            img.super_partitions(slot=2)
+            check(f"super {label} bad slot rejected", False)
+        except Exception as e:
+            check(f"super {label} bad slot rejected", "out of range" in str(e), str(e)[:100])
+        afs = img.filesystem()
+        check(f"super {label} auto single fs", afs.kind_name == "erofs" and
+              afs.read_file("/hello.txt") == b"hello erofs\n")
+        efs = img.filesystem(super_partition="system_a")
+        check(f"super {label} explicit fs", efs.read_file("/hello.txt") == b"hello erofs\n")
+        try:
+            img.filesystem(super_partition="missing")
+            check(f"super {label} missing partition error", False)
+        except Exception as e:
+            check(f"super {label} missing partition error",
+                  "not found" in str(e) and "system_a" in str(e) and "vendor_a" in str(e), str(e)[:120])
+        try:
+            img.filesystem(partition=1, super_partition="system_a")
+            check(f"super {label} partition conflict", False)
+        except Exception as e:
+            check(f"super {label} partition conflict", "cannot be combined" in str(e), str(e)[:120])
+        try:
+            img.filesystem(partition=1, super_slot=0)
+            check(f"super {label} slot conflict", False)
+        except Exception as e:
+            check(f"super {label} slot conflict", "cannot be combined" in str(e), str(e)[:120])
+        try:
+            img.filesystem(super_partition="slotp_b", super_slot=1)
+            check(f"super {label} slot1 no fs rejected", False)
+        except Exception as e:
+            check(f"super {label} slot1 no fs rejected",
+                  "no supported filesystem" in str(e), str(e)[:100])
+
+    td = tempfile.mkdtemp(prefix="qfs_super_bad_")
+    try:
+        def variant(name, mutate):
+            b = bytearray(orig)
+            mutate(b)
+            fp = os.path.join(td, name)
+            with open(fp, "wb") as f:
+                f.write(b)
+            return fp
+
+        def patch_geom(b, max_size=None, slots=None, lbs=None, struct_size=None):
+            for off in (4096, 8192):
+                g = bytearray(b[off:off + 52])
+                if struct_size is not None:
+                    struct.pack_into("<I", g, 4, struct_size)
+                if max_size is not None:
+                    struct.pack_into("<I", g, 40, max_size)
+                if slots is not None:
+                    struct.pack_into("<I", g, 44, slots)
+                if lbs is not None:
+                    struct.pack_into("<I", g, 48, lbs)
+                g[8:40] = b"\0" * 32
+                g[8:40] = hashlib.sha256(bytes(g)).digest()
+                b[off:off + 52] = g
+
+        # Primary geometry checksum damage falls back to backup geometry.
+        p = variant("geom_primary_bad.img",
+                    lambda b: b.__setitem__(4096 + 48, b[4096 + 48] ^ 1))
+        check("super backup geometry fallback",
+              [x.name for x in q.open(p).super_partitions()] == ["system_a", "vendor_a"])
+        # Both geometry copies corrupt -> clear error.
+        def both_geom_checksum(b):
+            b[4096 + 48] ^= 1
+            b[8192 + 48] ^= 1
+        p = variant("geom_both_bad.img", both_geom_checksum)
+        try:
+            q.open(p).super_partitions()
+            check("super both geometry checksum rejected", False)
+        except Exception as e:
+            check("super both geometry checksum rejected",
+                  "invalid geometry" in str(e) and "checksum" in str(e), str(e)[:120])
+        # Both geometry magic gone -> not a super image.
+        def both_geom_magic(b):
+            b[4096] ^= 1
+            b[8192] ^= 1
+        p = variant("geom_no_magic.img", both_geom_magic)
+        check("super absent geometry empty", q.open(p).super_partitions() == [])
+        # Geometry field validation with correct checksums.
+        for nm, kw, needle in (
+            ("max_nonaligned", dict(max_size=4097), "metadata_max_size"),
+            ("slots0", dict(slots=0), "metadata_slot_count"),
+            ("slots_huge", dict(slots=101), "metadata_slot_count"),
+            ("lbs0", dict(lbs=0), "logical_block_size"),
+            ("struct_bad", dict(struct_size=99), "geometry struct size"),
+        ):
+            p = variant(f"geom_{nm}.img", lambda b, kw=kw: patch_geom(b, **kw))
+            try:
+                q.open(p).super_partitions()
+                check(f"super geometry invalid {nm}", False)
+            except Exception as e:
+                check(f"super geometry invalid {nm}",
+                      "invalid geometry" in str(e) and needle in str(e), str(e)[:140])
+        # Primary metadata damaged -> backup slot 0 works.
+        p = variant("meta_primary_bad.img", lambda b: b.__setitem__(12288, b[12288] ^ 0xff))
+        check("super backup metadata fallback",
+              [x.name for x in q.open(p).super_partitions(slot=0)] == ["system_a", "vendor_a"])
+        # Both slot 0 metadata copies damaged -> default falls back to slot 1;
+        # explicit slot 0 fails.
+        def slot0_both_bad(b):
+            b[12288] ^= 0xff
+            b[20480] ^= 0xff
+        p = variant("slot0_both_bad.img", slot0_both_bad)
+        check("super default falls back to slot1",
+              [x.name for x in q.open(p).super_partitions()] == ["slotp_b"])
+        try:
+            q.open(p).super_partitions(slot=0)
+            check("super explicit bad slot0 rejected", False)
+        except Exception as e:
+            check("super explicit bad slot0 rejected",
+                  "invalid metadata" in str(e) and "slot 0" in str(e), str(e)[:120])
+        # Table checksum damage in both slot-0 copies.
+        def slot0_tables_bad(b):
+            b[12288 + 256] ^= 0x55
+            b[20480 + 256] ^= 0x55
+        p = variant("slot0_tables_bad.img", slot0_tables_bad)
+        try:
+            q.open(p).super_partitions(slot=0)
+            check("super table checksum rejected", False)
+        except Exception as e:
+            check("super table checksum rejected",
+                  "tables checksum mismatch" in str(e), str(e)[:120])
+        # Header version too new (primary and backup slot 0).
+        def slot0_ver_bad(b):
+            b[12288 + 4] = 11
+            b[20480 + 4] = 11
+        p = variant("slot0_ver_bad.img", slot0_ver_bad)
+        try:
+            q.open(p).super_partitions(slot=0)
+            check("super header version rejected", False)
+        except Exception as e:
+            check("super header version rejected",
+                  "unsupported metadata version 11.2" in str(e), str(e)[:140])
+
+        # Replace both metadata copies for a slot with a generated blob.
+        def with_meta(name, blob, slot=0):
+            b = bytearray(orig)
+            assert len(blob) <= 4096
+            primary = 12288 + slot * 4096
+            backup = 12288 + 2 * 4096 + slot * 4096
+            for off in (primary, backup):
+                b[off:off + 4096] = blob + b"\0" * (4096 - len(blob))
+            fp = os.path.join(td, name)
+            with open(fp, "wb") as f:
+                f.write(b)
+            return fp
+
+        bdev = (2048, 4096, 0, 2097152, "super", 0)
+        # v10.0 header (128 bytes) and linear mapping.
+        blob = ma.metadata_blob(
+            [("p0", 0, 0, 1, 0)], [(8, 0, 2048, 0)],
+            [("g0", 0, 0)], [bdev], minor=0)
+        p = with_meta("minor0.img", blob, 0)
+        ps = q.open(p).super_partitions(slot=0)
+        check("super v10.0 header accepted",
+              len(ps) == 1 and ps[0].name == "p0" and ps[0].size == 4096 and
+              ps[0].open().read(0, 16) == erofs[:16],
+              str([(x.name, x.size) for x in ps]))
+        # v10.1 DISABLED attribute is valid; partition is unavailable/readable error.
+        blob = ma.metadata_blob(
+            [("p1", 8, 0, 1, 0)], [(8, 0, 2048, 0)],
+            [("g1", 0, 0)], [bdev], minor=1)
+        p = with_meta("minor1_disabled.img", blob, 0)
+        ps = q.open(p).super_partitions(slot=0)
+        check("super v10.1 disabled attr",
+              len(ps) == 1 and ps[0].disabled and not ps[0].available and
+              not ps[0].readonly and ps[0].size == 4096 and
+              "disabled" in (ps[0].reason or ""), str(ps[0].info()))
+        try:
+            ps[0].open()
+            check("super disabled open rejected", False)
+        except Exception as e:
+            check("super disabled open rejected", "disabled" in str(e), str(e)[:100])
+        # DISABLED is not a valid v10.0 attribute.
+        blob = ma.metadata_blob(
+            [("p1", 8, 0, 1, 0)], [(8, 0, 2048, 0)],
+            [("g1", 0, 0)], [bdev], minor=0)
+        p = with_meta("minor0_badattr.img", blob, 0)
+        try:
+            q.open(p).super_partitions(slot=0)
+            check("super v10.0 unknown attr rejected", False)
+        except Exception as e:
+            check("super v10.0 unknown attr rejected",
+                  "invalid attributes" in str(e), str(e)[:120])
+        # Unknown attribute bit in v10.2.
+        blob = ma.metadata_blob(
+            [("p1", 0x100, 0, 1, 0)], [(8, 0, 2048, 0)],
+            [("g1", 0, 0)], [bdev], minor=2)
+        p = with_meta("bad_attr_bit.img", blob, 0)
+        try:
+            q.open(p).super_partitions(slot=0)
+            check("super unknown attr bit rejected", False)
+        except Exception as e:
+            check("super unknown attr bit rejected",
+                  "invalid attributes" in str(e), str(e)[:120])
+        # Structural metadata validation.
+        for nm, args, needle in (
+            ("extent_list", dict(
+                partitions=[("bad", 0, 0, 2, 0)], extents=[(8, 0, 2048, 0)],
+                groups=[("g", 0, 0)], bdevs=[bdev]), "extent list"),
+            ("group_idx", dict(
+                partitions=[("bad", 0, 0, 1, 3)], extents=[(8, 0, 2048, 0)],
+                groups=[("g", 0, 0)], bdevs=[bdev]), "group index"),
+            ("no_bdev", dict(
+                partitions=[("p", 0, 0, 1, 0)], extents=[(8, 0, 2048, 0)],
+                groups=[("g", 0, 0)], bdevs=[]), "does not specify a super block device"),
+            ("bad_source", dict(
+                partitions=[("p", 0, 0, 1, 0)], extents=[(8, 0, 2048, 1)],
+                groups=[("g", 0, 0)], bdevs=[bdev]), "references missing block device"),
+            ("overlap", dict(
+                partitions=[("p", 0, 0, 1, 0)], extents=[(8, 0, 2048, 0)],
+                groups=[("g", 0, 0)], bdevs=[(0, 4096, 0, 2097152, "super", 0)]),
+             "overlaps logical partition contents"),
+        ):
+            blob = ma.metadata_blob(args["partitions"], args["extents"],
+                                    args["groups"], args["bdevs"], minor=2)
+            p = with_meta(f"meta_{nm}.img", blob, 0)
+            try:
+                q.open(p).super_partitions(slot=0)
+                check(f"super structural {nm} rejected", False)
+            except Exception as e:
+                check(f"super structural {nm} rejected",
+                      needle in str(e), str(e)[:140])
+        # Bad target type / extent beyond image are per-partition unavailable,
+        # not parse failures.
+        blob = ma.metadata_blob(
+            [("u", 0, 0, 1, 0)], [(8, 2, 2048, 0)],
+            [("g", 0, 0)], [bdev], minor=2)
+        p = with_meta("unknown_target.img", blob, 0)
+        ps = q.open(p).super_partitions(slot=0)
+        check("super unknown target type unavailable",
+              len(ps) == 1 and not ps[0].available and
+              "unknown target type 2" in (ps[0].reason or ""), str(ps[0].info()))
+        blob = ma.metadata_blob(
+            [("o", 0, 0, 1, 0)], [(8192, 0, 4096, 0)],
+            [("g", 0, 0)], [bdev], minor=2)
+        p = with_meta("extent_oob.img", blob, 0)
+        ps = q.open(p).super_partitions(slot=0)
+        check("super extent beyond image unavailable",
+              len(ps) == 1 and not ps[0].available and
+              "exceeds image size" in (ps[0].reason or ""), str(ps[0].info()))
+        # Slot-suffixed name overflow.
+        blob = ma.metadata_blob(
+            [("x" * 35, 2, 0, 1, 0)], [(8, 0, 2048, 0)],
+            [("g", 0, 0)], [bdev], minor=2)
+        p = with_meta("long_suffix.img", blob, 0)
+        try:
+            q.open(p).super_partitions(slot=0)
+            check("super slot suffix name overflow rejected", False)
+        except Exception as e:
+            check("super slot suffix name overflow rejected",
+                  "too long for slot suffix" in str(e), str(e)[:140])
+
+        # Two real filesystems in super: auto fs and qfs_http must list choices.
+        blob = ma.metadata_blob(
+            [("system_a", 1, 0, 1, 0), ("system_b", 1, 1, 1, 0)],
+            [(128, 0, 2048, 0), (128, 0, 2048, 0)],
+            [("default", 0, 0)], [bdev], minor=2)
+        p_multi = with_meta("multi_fs.img", blob, 0)
+        mi = q.open(p_multi)
+        try:
+            mi.filesystem()
+            check("super multiple fs rejected", False)
+        except Exception as e:
+            msg = str(e)
+            check("super multiple fs rejected",
+                  "multiple filesystems found" in msg and "system_a: erofs" in msg and
+                  "system_b: erofs" in msg and "super_partition" in msg, msg[:160])
+        check("super explicit second fs", mi.filesystem(super_partition="system_b")
+              .read_file("/hello.txt") == b"hello erofs\n")
+
+        # CLI superls / --super-partition / --super-slot, including JSON.
+        rc = _run
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "superls", super_path], rc=True)
+        check("cli superls lists", c == 0 and "system_a" in out and "vendor_a" in out and
+              "fs=erofs" in out and "qti_dynamic_partitions_a" in out, out.strip()[:180])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "superls", "--json", super_path], rc=True)
+        try:
+            j = __import__("json").loads(out)
+            ok = (len(j) == 2 and j[0]["name"] == "system_a" and j[0]["filesystem"] == "erofs" and
+                  j[1]["name"] == "vendor_a" and j[1]["filesystem"] is None and
+                  j[0]["available"] is True)
+        except Exception:
+            ok = False
+        check("cli superls --json", c == 0 and ok, out.strip()[:180])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "superls", super_path,
+                     "--super-slot", "1"], rc=True)
+        check("cli superls slot 1", c == 0 and "slotp_b" in out and "slotgrp_b" in out,
+              out.strip()[:140])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "ls", super_path, "/",
+                     "--super-partition", "system_a"], rc=True)
+        check("cli --super-partition ls", c == 0 and "hello.txt" in out and "big.bin" in out,
+              out.strip()[:140])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "cat",
+                     super_path + ":/hello.txt", "--super-partition", "system_a"], rc=True)
+        check("cli --super-partition cat", c == 0 and out == "hello erofs\n", repr(out[:80]))
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "ls", sp_path, "/",
+                     "--super-partition", "system_a"], rc=True)
+        check("cli sparse super ls", c == 0 and "hello.txt" in out, out.strip()[:120])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "ls", super_path, "/",
+                     "--super-partition", "missing"], rc=True)
+        check("cli --super-partition missing", c != 0 and "not found" in out, out.strip()[:120])
+        c, out = rc([sys.executable, "-m", "qemu_fs_cli", "ls", super_path, "/",
+                     "--partition", "1", "--super-partition", "system_a"], rc=True)
+        check("cli super+partition conflict", c != 0 and "cannot be combined" in out,
+              out.strip()[:120])
+        # Rust CLI binary if built.
+        binp = os.path.join(os.path.dirname(HERE), "target", "release", "qemu-fs")
+        if os.path.exists(binp):
+            c, out = rc([binp, "superls", super_path], rc=True)
+            check("rust cli superls", c == 0 and "system_a" in out and "fs=erofs" in out,
+                  out.strip()[:160])
+            c, out = rc([binp, "cat", super_path + ":/hello.txt",
+                         "--super-partition", "system_a"], rc=True)
+            check("rust cli --super-partition cat", c == 0 and out == "hello erofs\n",
+                  repr(out[:80]))
+            c, out = rc([binp, "superls", sp_path, "--super-slot", "1"], rc=True)
+            check("rust cli superls slot1", c == 0 and "slotp_b" in out, out.strip()[:120])
+
+        # qfs_http: multi-fs super without flag exits and lists candidates.
+        http = os.path.join(os.path.dirname(HERE), "examples", "qfs_http.py")
+        c, out = rc([sys.executable, http, p_multi, "--bind", "127.0.0.1", "--port", "1"],
+                    rc=True)
+        check("qfs_http lists super candidates",
+              c == 2 and "--super-partition system_a" in out and
+              "--super-partition system_b" in out, out.strip()[:220])
+        # qfs_http: explicit --super-partition actually serves the file.
+        import socket, time
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        proc = subprocess.Popen(
+            [sys.executable, http, super_path, "--super-partition", "system_a",
+             "--bind", "127.0.0.1", "--port", str(port)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            ready = False
+            for _ in range(50):
+                if proc.poll() is not None:
+                    break
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            if ready:
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+                    conn.sendall(b"GET /hello.txt HTTP/1.0\r\nHost: x\r\n\r\n")
+                    resp = b""
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        resp += chunk
+                body = resp.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in resp else b""
+                check("qfs_http serves super file", body == b"hello erofs\n",
+                      repr(resp[:120]))
+            else:
+                check("qfs_http serves super file", False,
+                      f"server not ready rc={proc.poll()}")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def t_cli():
     """The shipped CLI must expose stat/rm/link/xattr/import-tree, accept both
     `image path` and `image:/path`, and keep its first-glance text consistent
@@ -5946,6 +6502,8 @@ def main():
     run(t_squashfs_xattr)
     run(t_exfat)
     run(t_lvm)
+    run(t_android_sparse)
+    run(t_android_super)
     run(t_ext4_rename_truncate)
     run(t_ext4_sparse_truncate_171)
     run(t_path_parent_validation_171)

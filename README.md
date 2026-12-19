@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**A disk image filesystem tool** — read and write ext4/FAT/NTFS, format ext4/FAT, and read exFAT/EROFS/SquashFS/APFS *inside* qcow2, raw, vmdk and vhdx images, with LVM2 logical-volume scanning, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
+**A disk image filesystem tool** — read and write ext4/FAT/NTFS, format ext4/FAT, and read exFAT/EROFS/SquashFS/APFS *inside* qcow2, raw, vmdk and vhdx images (plus Android sparse images and Android `super.img` logical partitions), with LVM2 logical-volume scanning, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
 
 ```python
 >>> from qemu_fs import open as qopen
@@ -30,6 +30,7 @@ The reference implementation is `qemu-src/` (a `git clone --depth 1` of QEMU mas
 - **Partition tables**: MBR (including extended partition chains), GPT (type names, partition names, GUIDs)
 - **Filesystem read**: FAT12/16/32, exFAT (multi-segment UTF-16 names, upcase table, FAT chains and NoFatChain, ValidDataLength; read-only), ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks, `user./trusted./security.` xattr tables; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks), APFS (unencrypted volumes: directories, symlinks, xattrs, sparse/fragmented extents, multi-volume containers, volume groups with 64-bit system-volume inodes, sealed volumes, decmpfs compression; read-only)
 - **Filesystem write**: FAT, ext4 and NTFS create file, mkdir, overwrite, delete and rename; ext4 adds sparse truncate/extend, chmod/set_meta and directory rename with `..`/parent link-count updates; NTFS adds sparse truncate/extend, hard links, Windows symlink reparse points, `$STANDARD_INFORMATION`/`$FILE_NAME` mtime updates, alternate data streams (read/write/truncate/delete) and extended attributes (`$EA_INFORMATION`/`$EA`, resident or non-resident); `import_tree` / `extract` move whole directory trees, preserving mode, mtime and symlinks on ext4 (mtime and symlinks on NTFS) — no root, no FUSE
+- **Android sparse & super**: read Android sparse images (RAW/FILL/DONT_CARE/CRC32 chunks, expanded lazily without allocating the whole image) and their raw payloads; parse Android `super.img` LP metadata (v10.0–10.2, primary/backup geometry and metadata slots, `_a`/`_b` slot suffixes, linear and zero extents, groups and block devices) and expose each logical partition as a read-only `BlockDevice` with its inner filesystem detected automatically — no `simg2img` / `lpunpack` needed (`Image.super_partitions()` / `SuperPartition`)
 - **LVM2 logical volumes**: scan raw PVs and MBR/GPT partitions for LVM2 labels/MDA metadata (including wrapped metadata), resolve VG/PV ids across disks, read linear and single-stripe segments, and report thin/striped/RAID volumes as unavailable with a reason. Logical volumes are read-only (`Image.logical_volumes()` / `LvmVolume`)
 - **Write protection**: writable opens use `flock` to keep out concurrent qemu-fs processes and `fcntl(F_GETLK)` to detect QEMU / qemu-img write locks; `backup=True` creates a sparse, atomic `.bak` on first write; journal replay on a read-only image happens on a temporary copy
 - **Native Python API**; **format ext4 / FAT12 / FAT16 / FAT32 from scratch**. The CLI is a separate distribution, [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
@@ -109,6 +110,17 @@ fs = img.filesystem(1)
 print(fs.stat("/var/log/syslog").mtime)
 ```
 
+Android `super.img` works directly, whether it is a raw image or wrapped in an Android sparse image:
+
+```python
+img = qemu_fs.open("super.img")
+print([(p.name, p.group, p.size, p.readonly, p.available) for p in img.super_partitions()])
+fs = img.filesystem(super_partition="system_a")
+print(fs.kind_name, fs.read_file("/hello.txt"))
+```
+
+`filesystem()` picks the logical partition automatically when exactly one has a supported filesystem; if there are several it raises an error listing them and asks for `super_partition="NAME"` (or `super_slot=0/1`).
+
 ## Writing
 
 Writes require an explicit `writable=True`; read-only is the default. Using `backup=True` before modifying an image is recommended.
@@ -180,12 +192,15 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 | | `.write(offset, data)` | Raw write at the image layer (qcow2 allocates clusters and does COW) |
 | | `.partitions()` `.slice(offset, length)` | Partition table / sub-view |
 | | `.logical_volumes()` `.lvm_volumes()` | Scan LVM2 PV metadata and return `LvmVolume` objects (read-only); unsupported segments report `available=False` and a `reason` |
-| | `.filesystem(partition=None, replay=False, force=False, replay_copy=True)` | Open a filesystem; errors when several candidates exist and needs an explicit `partition=N`; read-only replay uses a temp copy automatically |
+| | `.super_partitions(slot=None)` | Scan Android super LP metadata and return `SuperPartition` objects; when `slot` is omitted, the first readable slot wins |
+| | `.filesystem(partition=None, replay=False, force=False, replay_copy=True, *, super_partition=None, super_slot=None)` | Open a filesystem; errors when several candidates exist and needs an explicit `partition=N` or `super_partition="NAME"`; read-only replay uses a temp copy automatically (not supported inside Android sparse/super images, which are read-only) |
 | | `.format_fs(fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=False)` | Format in place over the whole image, returning a new `Filesystem`; must be writable, existing content needs `force=True` |
 | `Partition` | `.index` `.scheme` `.kind` `.label` `.start` `.length` `.bootable` `.uuid` | |
 | | `.open()` / `.filesystem()` | Open as a standalone device |
 | `LvmVolume` | `.vg` `.name` `.uuid` `.size` `.status` `.available` `.reason` | One logical volume discovered from LVM2 metadata; read-only |
 | | `.open()` / `.filesystem()` / `.info()` | Open as a raw `Image`, auto-detect a filesystem inside it, or return metadata |
+| `SuperPartition` | `.name` `.group` `.slot` `.attributes` `.size` `.readonly` `.disabled` `.available` `.reason` | One logical partition from Android super metadata (`_a`/`_b` suffix already applied); read-only; unavailable entries carry a reason |
+| | `.open()` / `.filesystem()` / `.info()` | Open as a read-only `android_super` `Image`, detect its inner filesystem, or return raw metadata |
 | `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_range(path, offset, length)` `.open(path)` `.stream(path, chunk_size)` `.read_text()` `.walk(path, max_depth=2)` | Reading; `read_range`/`open`/`stream` fetch only the needed blocks instead of reading big files whole; `walk` accepts depth 1..32 |
 | | `.streams()` `.read_stream()` `.write_stream(path, name, data)` `.truncate_stream(path, name, size)` `.delete_stream(path, name)` `.read_link()` | NTFS alternate data streams (read/write/truncate/delete; empty name means the default stream) / symlink target |
 | | `.writable()` `.capabilities()` `.supports(op)` | `writable()` says whether the current open mode is writable; `capabilities()` is per-format support (`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/truncate/xattr/link`) plus `open_writable`; `supports(op)` returns a single bool |
@@ -208,6 +223,11 @@ qemu-fs partitions disk.img
 qemu-fs lvs vg.img                    # list LVM2 logical volumes
 qemu-fs lvs vg.img --json
 qemu-fs --lv root ls vg.img /          # operate inside an LVM2 logical volume
+qemu-fs superls super.img              # list Android super logical partitions
+qemu-fs superls super.img --json --super-slot 1
+qemu-fs --super-partition system_a ls super.img /
+qemu-fs --super-partition system_a cat super.img /hello.txt
+qemu-fs --super-partition system_a fsinfo super_sparse.img
 qemu-fs ls disk.img /etc
 qemu-fs ls disk.img:/etc            # same thing, guestfish style
 qemu-fs cat disk.img /etc/hostname
@@ -238,7 +258,7 @@ qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs --json ls disk.img /
 ```
 
-Every command that takes a path accepts both forms: `image path` and `image:/path`; giving both is an error. `stat`/`xattr`/`getxattr`/`readlink`/`lvs` are read-only; `put`/`import-tree`/`mkdir`/`rm`/`link`/`rename`/`chmod`/`truncate`/`symlink`/`setxattr`/`rmxattr`/`setstream`/`putstream`/`truncstream`/`rmstream` open the image writable (a filesystem inside an LVM2 LV is still read-only). `lvs` lists LVM2 logical volumes (`--lv NAME`, which may also be placed after the subcommand, selects one by name or `vg/name`; it cannot be combined with `--partition`).
+Every command that takes a path accepts both forms: `image path` and `image:/path`; giving both is an error. `stat`/`xattr`/`getxattr`/`readlink`/`lvs` are read-only; `put`/`import-tree`/`mkdir`/`rm`/`link`/`rename`/`chmod`/`truncate`/`symlink`/`setxattr`/`rmxattr`/`setstream`/`putstream`/`truncstream`/`rmstream` open the image writable (a filesystem inside an LVM2 LV is still read-only). `lvs` lists LVM2 logical volumes (`--lv NAME`, which may also be placed after the subcommand, selects one by name or `vg/name`; it cannot be combined with `--partition`). `superls` lists Android super logical partitions and their inner filesystems (`--json` works); `--super-partition NAME` selects one and `--super-slot 0/1` chooses the metadata slot. `--super-partition` and `--super-slot` may also be placed after the subcommand, and cannot be combined with `--lv` or `--partition`.
 
 `put` **does not copy the host file's extended attributes by default**: if the source has xattrs it prints `not copied` on stderr; use `--preserve-xattr` to keep them (e.g. `security.selinux`), or `--xattr NAME=VALUE` to set one explicitly. Extended attributes on the image side are supported by ext2/3/4 and NTFS (read/write; NTFS uses `$EA_INFORMATION`/`$EA` with resident or non-resident `$EA`), and APFS/SquashFS (read-only); other formats report an error. NTFS alternate data streams are available through `streams`, `getstream`, `setstream`, `putstream`, `truncstream` and `rmstream` (`--json` works for `streams`).
 
@@ -252,7 +272,11 @@ Every command that takes a path accepts both forms: `image path` and `image:/pat
 python3 examples/qfs_http.py disk.qcow2                 # http://<this-machine>:8000/
 python3 examples/qfs_http.py disk.qcow2 -b 0.0.0.0 -p 8000
 python3 examples/qfs_http.py dual.img --partition 2
+python3 examples/qfs_http.py super.img --super-partition system_a
+python3 examples/qfs_http.py super_sparse.img --super-slot 0
 ```
+
+With a multi-filesystem `super.img`, omitting `--super-partition` prints the `--super-partition <name>   super:<group> <fs kind>` candidates instead of guessing.
 
 Open the printed URL from another machine on the LAN. It supports directory listings, file downloads (with `Range`), and resolves symlinks inside the image; GET/HEAD only, never writes. There is no authentication — anyone who can reach the port can read the image's files.
 
@@ -272,8 +296,9 @@ Open the printed URL from another machine on the LAN. It supports directory list
 | cloop | ✅ | ✅ | ✅ | zlib blocks | |
 | dmg (UDIF) | ✅ | ✅ plist/blkx | ✅ | raw / zlib / zero / ignored mish chunks; virtual size from koly SectorCount; GPT at LBA 1 accepted without a 0x55AA MBR | bzip2/ADC/lzfse chunks and segmented DMGs unsupported |
 | parallels | ✅ | ✅ | ✅ | v2/v3 header | differencing images unsupported |
+| android_sparse | ✅ | ✅ total/chunks | ✅ | RAW / FILL / DONT_CARE / CRC32 chunks, lazy virtual expansion | read-only wrapper; payload may be any supported image/filesystem |
 
-Partitions/filesystems: MBR, GPT, FAT12/16/32, exFAT (read-only), ext2/3/4, NTFS, EROFS, SquashFS, APFS (read-only), plus LVM2 PV scanning (raw disks and MBR/GPT partitions; Linux LVM type `e6d6d379-...`). LVM2 supports linear and single-stripe segments (`striped` with `stripe_count=1`); thin, striped/RAID with stripe_count > 1 and missing PVs are listed with `available=False` and a reason.
+Partitions/filesystems: MBR, GPT, FAT12/16/32, exFAT (read-only), ext2/3/4, NTFS, EROFS, SquashFS, APFS (read-only), plus LVM2 PV scanning (raw disks and MBR/GPT partitions; Linux LVM type `e6d6d379-...`) and Android super LP metadata (raw or Android sparse; logical partitions mapped through linear/zero extents, read-only). LVM2 supports linear and single-stripe segments (`striped` with `stripe_count=1`); thin, striped/RAID with stripe_count > 1 and missing PVs are listed with `available=False` and a reason.
 
 Filesystem read/write matrix:
 
@@ -293,9 +318,10 @@ Filesystem read/write matrix:
 qemu-fs-rs/
 ├── src/
 │   ├── io.rs            # BlockDevice, FileDevice, SubDevice, flock/F_GETLK, endian helpers
-│   ├── format/          # one file per format, ported against QEMU block/*.c
+│   ├── format/          # one file per format, ported against QEMU block/*.c; android_sparse.rs
 │   ├── partition.rs     # MBR / GPT
 │   ├── lvm.rs           # LVM2 PV/MDA/CRC + text metadata scan and LV mapping
+│   ├── android_super.rs # Android super LP geometry/metadata/extents + partition devices
 │   ├── fs/              # fat.rs, exfat.rs, ext.rs, ext_write.rs, erofs.rs, squashfs.rs, ntfs.rs, apfs.rs, mkfs.rs, mod.rs
 │   ├── py.rs            # PyO3 bindings
 │   ├── bin/qemu-fs.rs   # cargo CLI, same subcommands as the wheel CLI (driven directly by t_cli_bin)
@@ -303,7 +329,7 @@ qemu-fs-rs/
 ├── python/qemu_fs/      # Python package inside the qemu-fs wheel: __init__.py, __main__.py
 ├── cli/                 # separate qemu-fs-cli distribution: pyproject.toml, qemu_fs_cli/cli.py
 ├── tests/
-│   ├── make_images.py, make_qcow2.py, make_qcow2_variants.py
+│   ├── make_images.py, make_qcow2.py, make_qcow2_variants.py, make_android.py
 │   └── test_all.py
 ├── examples/            # demo.py, qfs_http.py (read-only HTTP file browser)
 └── docs/qemu-mapping.md
@@ -315,10 +341,11 @@ Every layer is a `BlockDevice`, so they stack arbitrarily: `qcow2 → partition 
 
 ```bash
 python3 tests/make_images.py     # ext4 via mkfs.ext4 + debugfs; NTFS needs mkntfs/ntfscp; exFAT needs mkfs.exfat (EXFAT_TOOLS); SquashFS xattr needs mksquashfs (SQUASHFS_TOOLS); LVM fixtures are pure Python (APFS images are generated on the fly by tests/make_apfs.py)
-python3 tests/test_all.py        # 1128 passed, 0 failed in the 1.8.0 verification environment with mkntfs/ntfsfix (fsck.fat, mkfs.exfat and mksquashfs checks are optional when those tools are present)
+python3 tests/make_android.py    # pure Python: Android sparse/super fixtures
+python3 tests/test_all.py        # 1239 passed, 0 failed in the 1.9.0 verification environment (6 optional 64 KiB NTFS checks skip without mkntfs/ntfsfix; fsck.fat, mkfs.exfat and mksquashfs checks are optional when present)
 ```
 
-Covers data reads for every format (compressed clusters, extended L2, backing chains), metadata, MBR/GPT, FAT/exFAT/ext4/NTFS/SquashFS/APFS reads (cross-extent, cross-runlist, 80-entry indexed directories, four SquashFS compressors with a 300-entry directory, SquashFS xattr values including binary/empty/long OOL values, generated APFS unsealed/sealed/multi-volume/volume-group/64-bit-inode/Unicode/encrypted/malformed images with xattrs, symlinks and decmpfs compression, UDIF raw/zlib/ignored chunks and GPT-without-MBR partitions), write round-trips for three filesystems, ext4 inline_data and htree, heavily fragmented files, dirty-volume journal replay, NTFS compressed streams and ADS, qcow2 snapshot COW / sparse L1 / multi-L1 / cross-refcount-block, what 1.7.0 added: SquashFS xattr table parsing, exFAT read-only support, LVM2 raw/MBR/GPT PV scan and LV mapping (including wrapped MDA metadata, unavailable thin/striped reasons, and ext4 inside an LV), NTFS delete/rename with index rebuilds and `ntfsfix -n`, ext4 rename/chmod/truncate (including inline images) verified with `e2fsck -fn`, and new CLI commands `lvs`/`--lv`/`rename`/`chmod`/`truncate`/`symlink`/`readlink` in both the wheel and cargo CLIs; plus the 1.7.1 regressions: sparse ext4 truncate with `debugfs punch` + `e2fsck -fn`, non-directory parents and `.`/`..` leaf rejection (image bytes unchanged), NTFS case-only renames, UTF-16/`$UpCase` collation and hard-link refusal, and optional 64 KiB-cluster / 4 KiB-index-block NTFS multi-leaf rebuilds verified with `ntfsfix -n`. The 1.7.2 regression (`t_ntfs_172`) uses an independent raw NTFS parser to assert that a new resident `$INDEX_ROOT` and the exact first spill to an INDX block are already ordered by the volume `$UpCase` table (`strasse` < `straße` < `😀emoji`). The 1.8.0 regression (`t_ntfs_180`) exercises the complete NTFS write path through the Python API, raw MFT/index/EA/reparse parsing, the Python CLI and ntfs-3g (`ntfsfix -n`, `ntfsls`, `ntfscat`, `ntfsinfo`): timestamps on files/directories/hard links, resident/non-resident/sparse truncate and zero-fill, ADS CRUD/truncate, resident and non-resident EAs (up to 60 KiB), hard-link semantics, symlink resolution through parent and leaf paths, compressed-stream refusal and rewrite-to-plain, resident index order and directory flags.
+Covers data reads for every format (compressed clusters, extended L2, backing chains), metadata, MBR/GPT, FAT/exFAT/ext4/NTFS/SquashFS/APFS reads (cross-extent, cross-runlist, 80-entry indexed directories, four SquashFS compressors with a 300-entry directory, SquashFS xattr values including binary/empty/long OOL values, generated APFS unsealed/sealed/multi-volume/volume-group/64-bit-inode/Unicode/encrypted/malformed images with xattrs, symlinks and decmpfs compression, UDIF raw/zlib/ignored chunks and GPT-without-MBR partitions), write round-trips for three filesystems, ext4 inline_data and htree, heavily fragmented files, dirty-volume journal replay, NTFS compressed streams and ADS, qcow2 snapshot COW / sparse L1 / multi-L1 / cross-refcount-block, what 1.7.0 added: SquashFS xattr table parsing, exFAT read-only support, LVM2 raw/MBR/GPT PV scan and LV mapping (including wrapped MDA metadata, unavailable thin/striped reasons, and ext4 inside an LV), NTFS delete/rename with index rebuilds and `ntfsfix -n`, ext4 rename/chmod/truncate (including inline images) verified with `e2fsck -fn`, and new CLI commands `lvs`/`--lv`/`rename`/`chmod`/`truncate`/`symlink`/`readlink` in both the wheel and cargo CLIs; plus the 1.7.1 regressions: sparse ext4 truncate with `debugfs punch` + `e2fsck -fn`, non-directory parents and `.`/`..` leaf rejection (image bytes unchanged), NTFS case-only renames, UTF-16/`$UpCase` collation and hard-link refusal, and optional 64 KiB-cluster / 4 KiB-index-block NTFS multi-leaf rebuilds verified with `ntfsfix -n`. The 1.7.2 regression (`t_ntfs_172`) uses an independent raw NTFS parser to assert that a new resident `$INDEX_ROOT` and the exact first spill to an INDX block are already ordered by the volume `$UpCase` table (`strasse` < `straße` < `😀emoji`). The 1.8.0 regression (`t_ntfs_180`) exercises the complete NTFS write path through the Python API, raw MFT/index/EA/reparse parsing, the Python CLI and ntfs-3g (`ntfsfix -n`, `ntfsls`, `ntfscat`, `ntfsinfo`): timestamps on files/directories/hard links, resident/non-resident/sparse truncate and zero-fill, ADS CRUD/truncate, resident and non-resident EAs (up to 60 KiB), hard-link semantics, symlink resolution through parent and leaf paths, compressed-stream refusal and rewrite-to-plain, resident index order and directory flags. The 1.9.0 additions (`t_android_sparse`, `t_android_super`) cover Android sparse RAW/FILL/DONT_CARE/CRC32 chunks, cross-chunk and end-of-image reads, malformed headers/chunks, sparse-wrapped EROFS and super images, LP geometry/metadata primary and backup fallback, version 10.0–10.2 headers, slot suffixes, linear/zero extents, unavailable-partition reasons, auto-detection and conflict errors, plus `superls`/`--super-partition`/`--super-slot` in both CLIs and `qfs_http.py` serving files from a logical partition. Sparse fixtures are byte-identical to AOSP `simg2img` output; `super.img` metadata and extracted logical partitions were cross-checked against AOSP `liblp` (`ReadMetadata`).
 
 Robustness: the repo ships three layers of fuzzing, all demanding that "a malformed image may only raise — never panic, read out of bounds, or allocate huge memory".
 
@@ -346,6 +373,7 @@ Write paths are cross-checked with external tools: `fsck.fat -n`, `e2fsck -fn`, 
 - **ext4 sparse files**: the logical size may exceed the volume size; `stat().size` agrees with `read_range()`, and blocks past the volume read as zero; `read_file()` errors on files over 1 GiB — use `read_range()`/`open()` instead.
 - **SquashFS boundaries**: directory streams are capped at 64 MiB; lzma/lzo compression is explicitly reported as unsupported at `open()`; `extract()` handles regular files, directories and symlinks only and errors on fifo/device nodes; xattrs are read-only (`listxattr`/`getxattr`, prefix names such as `user.`, `trusted.`, `security.`), with limits of 4096 attributes per inode and 16 MiB per attribute value; OOL xattr values are supported.
 - **exFAT boundaries**: read-only — writes raise `exfat: filesystem is read-only`. Directory enumeration, UTF-16 multi-segment names, upcase-table case-insensitive lookup, FAT chains and NoFatChain contiguous streams, valid-volume zero fill for `ValidDataLength < DataLength`, timestamps and read-only detection/attributes are supported. TexFAT/transactional exFAT, encryption and allocation bitmap consistency checks are not implemented; the sector-size/cluster-size combinations are validated but only 512-byte sectors are covered by fixtures.
+- **Android sparse / super boundaries**: both layers are read-only (`writable=True` is rejected on the wrapper, and logical partitions are always read-only). Sparse CRC32 chunks are skipped after bounds validation; only the standard 28-byte header is accepted. Super parsing supports LP metadata version 10.0–10.2, up to 64 slots, single block-device linear and zero extents, slot suffix `_a`/`_b`; non-linear targets (e.g. `ZERO` is mapped, unknown/custom targets are reported unavailable), multi-device super layouts, disabled partitions and out-of-range extents are listed with `available=False` and a reason; metadata checksums are verified with SHA-256. No journal replay or writes inside a super image; use the partition's `open()`/`filesystem()` for reads.
 - **LVM2 boundaries**: metadata scanning is read-only and supports entire-disk PVs and MBR/GPT partitions with the Linux LVM type GUID; multiple PVs in one VG are matched by normalized PV UUID, and the highest metadata `seqno` wins. Only linear and single-stripe (`stripe_count=1`) segments are mapped; thin/thin-pool, striped with `stripe_count>1`, RAID, mirror, snapshot, cache and missing PVs are reported in `logical_volumes()` with `available=False` and a `reason`. LVM metadata text is parsed but never written; device-mapper labels, duplicate PV resolution policies and non-4KiB extent sizes beyond metadata-encoded extent_size are not covered by tests. Logical volumes are exposed as read-only `BlockDevice` views (`LvmVolume.open()` returns an `Image`, `LvmVolume.filesystem()` detects their contents).
 - **APFS boundaries**: read-only — every mutation raises `apfs: filesystem is read-only`. Encrypted volumes are listed in the top-level directory but raise `apfs: volume '...' is encrypted; encrypted APFS volumes are not supported` when accessed (no decryption is attempted). Fusion containers and snapshots are not handled. Volume groups are supported by keeping the root inode at 2 and keeping full 64-bit file ids internally (the system volume inode space bit 59 is preserved; `Entry.inode` is the low-32-bit compatibility view, `Entry.inode64` has the full value). Hashed directory lookups compare names after Unicode full case folding (when case-insensitive) and canonical NFD decomposition; Apple's exact APFS Unicode table version may differ on rare code points. `read_file()` refuses files above 1 GiB (use `read_range()`); inline decmpfs payloads above 16 MiB and xattr data streams above 64 MiB are rejected instead of allocated. LZVN/LZFSE decompression uses `ferrosys-lzfse`, but the generated test fixtures only cover zlib, plain and LZBITMAP compression (no LZVN/LZFSE compressor exists in the test environment).
 - **Streaming reads**: `fs.read_range(path, offset, length)` fetches only the blocks covering that range; `with fs.open(path) as f:` yields a `File` supporting `read(n)` (default 1 MiB, sliced internally at 1 MiB), `seek`/`tell`, `chunks(n)`, iteration, and `stream(path, chunk_size)`. ext4 resolves by extent (including indirect blocks), FAT walks the cluster chain skipping unrelated clusters, NTFS walks the $DATA runlist, and EROFS uncompressed layouts are read block-by-block; EROFS compressed inodes and NTFS compressed streams still decode the whole file before slicing (compression units are not independently addressable).

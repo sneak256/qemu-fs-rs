@@ -2,13 +2,15 @@
 """Serve the contents of a disk image over HTTP (read-only).
 
 Like ``python -m http.server``, but the directory tree comes from inside a
-disk image opened with qemu-fs: raw, qcow2, vmdk, vhdx ... with ext4, FAT,
-NTFS, EROFS or SquashFS inside.
+disk image opened with qemu-fs: raw, qcow2, vmdk, vhdx, Android sparse ...
+with ext4, FAT, NTFS, EROFS or SquashFS inside. Android super images can
+be browsed by selecting a logical partition with --super-partition NAME.
 
 Usage:
     python3 examples/qfs_http.py disk.qcow2
     python3 examples/qfs_http.py disk.qcow2 --port 8000 --bind 0.0.0.0
     python3 examples/qfs_http.py dual.img --partition 2
+    python3 examples/qfs_http.py super.img --super-partition system_a
 
 Then open http://<this-machine>:8000/ from another machine on the LAN.
 
@@ -348,6 +350,10 @@ def main(argv=None) -> int:
     ap.add_argument("--partition", type=int, default=None, metavar="N",
                     help="1-based partition number to serve (needed when the "
                          "image has several filesystems)")
+    ap.add_argument("--super-partition", default=None, metavar="NAME",
+                    help="Android super logical partition to serve, e.g. system_a")
+    ap.add_argument("--super-slot", type=int, default=None, metavar="N",
+                    help="Android super metadata slot (0 or 1)")
     ap.add_argument("--allow-backing", action="store_true",
                     help="allow qcow2 backing chains")
     ap.add_argument("--title", default=None,
@@ -360,9 +366,17 @@ def main(argv=None) -> int:
         print(f"qfs_http: cannot open {args.image}: {ex}", file=sys.stderr)
         return 2
 
+    if args.partition is not None and args.super_partition is not None:
+        print("qfs_http: --partition and --super-partition cannot be combined", file=sys.stderr)
+        return 2
+
     try:
-        if args.partition is not None:
-            fs = img.filesystem(partition=args.partition)
+        if args.partition is not None or args.super_partition is not None or args.super_slot is not None:
+            fs = img.filesystem(
+                partition=args.partition,
+                super_partition=args.super_partition,
+                super_slot=args.super_slot,
+            )
         else:
             fs = img.filesystem()
     except Exception as ex:
@@ -376,6 +390,21 @@ def main(argv=None) -> int:
             try:
                 f2 = img.filesystem(partition=p.index)
                 candidates.append(f"  --partition {p.index}   {p.kind:<12} {f2.kind_name}")
+            except Exception:
+                pass
+        try:
+            sps = img.super_partitions(slot=args.super_slot)
+        except Exception:
+            sps = []
+        slot_note = "" if args.super_slot is None else f" --super-slot {args.super_slot}"
+        for sp in sps:
+            if not sp.available:
+                continue
+            try:
+                f2 = sp.filesystem()
+                candidates.append(
+                    f"  --super-partition {sp.name}{slot_note}   super:{sp.group:<12} {f2.kind_name}"
+                )
             except Exception:
                 pass
         if candidates:
