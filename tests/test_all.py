@@ -436,7 +436,10 @@ def t_write_ntfs():
         check("ntfs capability create", caps.get("create") is True, str(caps))
         check("ntfs capability remove", caps.get("remove") is True, str(caps))
         check("ntfs capability rename", caps.get("rename") is True, str(caps))
-        check("ntfs capability truncate off", caps.get("truncate") is False, str(caps))
+        check("ntfs capability truncate on", caps.get("truncate") is True, str(caps))
+        check("ntfs capability complete write set",
+              all(caps.get(k) is True for k in ("symlink", "mtime", "xattr", "link"))
+              and caps.get("chmod") is False, str(caps))
         check("ntfs supports remove", fs.supports("remove") is True)
         fs.mkdir("/wdir")
         for i in range(10):
@@ -2259,6 +2262,502 @@ def t_ext4_rename_truncate():
                 check("ext4 inline ops e2fsck clean", rc == 0, out[-200:])
     finally:
         _sh.rmtree(td, ignore_errors=True)
+
+
+
+def _ntfs_raw_ea_entries(raw, number):
+    """Parse $EA entries from the independent _NtfsRaw reader."""
+    rec = raw.record(number)
+    ea = next((a for a in rec["attrs"] if a["kind"] == 0xe0 and a["name"] == ""), None)
+    if ea is None:
+        return []
+    if ea["nonres"]:
+        data = raw._read_runs(ea["runs"], 0, ea["real_size"])
+    else:
+        data = ea["value"]
+    out = []
+    pos = 0
+    while pos + 8 <= len(data):
+        nxt = struct.unpack_from("<I", data, pos)[0]
+        nl, vl = data[pos + 5], struct.unpack_from("<H", data, pos + 6)[0]
+        if nxt <= 0 or pos + nxt > len(data):
+            break
+        name = data[pos + 8:pos + 8 + nl].decode("ascii", "replace")
+        val = data[pos + 8 + nl + 1:pos + 8 + nl + 1 + vl]
+        out.append((name, val))
+        pos += nxt
+    return out
+
+
+def t_ntfs_180():
+    """1.8.0: complete NTFS write support (truncate/sparse, hard links,
+    symlink reparse points, timestamps, ADS, EAs) verified through the Python
+    API, raw MFT/index parsing, CLI and ntfs-3g tools."""
+    print("ntfs complete read/write (1.8.0)")
+    src = os.path.join(IMG, "ntfs.img")
+    if not os.path.exists(src):
+        print("  SKIP ntfs 1.8.0 (no ntfs.img)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_180_ntfs_")
+    try:
+        work = os.path.join(td, "ntfs.img")
+        shutil.copyfile(src, work)
+        fs = q.open(work, writable=True).filesystem()
+        caps = fs.capabilities()
+        check("180 ntfs capabilities",
+              all(caps.get(k) is True for k in
+                  ("create", "mkdir", "remove", "rename", "truncate", "symlink", "mtime", "xattr", "link"))
+              and caps.get("chmod") is False, str(caps))
+        check("180 ntfs supports ops",
+              all(fs.supports(k) for k in ("truncate", "symlink", "mtime", "xattr", "link")))
+
+        # ---- timestamps on files, directories and through hard links ----
+        fs.create("/mt.txt", b"m", mtime=1700000000)
+        fs.mkdir("/mt_dir", mtime=1700000100)
+        check("180 ntfs create mtime",
+              fs.stat("/mt.txt").mtime == "2023-11-14 22:13:20 UTC", fs.stat("/mt.txt").mtime)
+        check("180 ntfs mkdir mtime",
+              fs.stat("/mt_dir").mtime == "2023-11-14 22:15:00 UTC", fs.stat("/mt_dir").mtime)
+        fs.create("/mt_dir/child", b"c")
+        fs.set_meta("/mt_dir", None, 1700000200)
+        dirent = [e for e in fs.ls("/") if e.name == "mt_dir"]
+        check("180 ntfs dir set_meta keeps dir entry",
+              fs.stat("/mt_dir").is_dir and fs.stat("/mt_dir").mtime == "2023-11-14 22:16:40 UTC"
+              and bool(dirent) and dirent[0].is_dir,
+              f"{fs.stat('/mt_dir').mtime} {[(e.name, e.is_dir) for e in dirent]}")
+        fs.set_meta("/mt_dir/child", None, 1700000300)
+        fs.rename("/mt_dir", "/mt_dir2")
+        check("180 ntfs renamed dir still dir",
+              fs.stat("/mt_dir2").is_dir and fs.read_file("/mt_dir2/child") == b"c")
+        fs.set_meta("/", None, 1700000400)
+        check("180 ntfs root mtime",
+              fs.stat("/").mtime == "2023-11-14 22:20:00 UTC" and fs.exists("/mt.txt"))
+
+        # ---- truncate / sparse / zero-fill ----
+        fs.create("/tr.txt", b"hello")
+        fs.truncate("/tr.txt", 2000)
+        d = fs.read_file("/tr.txt")
+        check("180 ntfs truncate resident grow sparse",
+              len(d) == 2000 and d[:5] == b"hello" and set(d[5:]) == {0}, len(d))
+        fs.truncate("/tr.txt", 900)
+        check("180 ntfs truncate shrink", fs.read_file("/tr.txt") == b"hello" + b"\0" * 895)
+        fs.truncate("/tr.txt", 5000)
+        d = fs.read_file("/tr.txt")
+        check("180 ntfs truncate grow again",
+              len(d) == 5000 and d[:900] == b"hello" + b"\0" * 895 and set(d[900:]) == {0})
+        fs.truncate("/tr.txt", 0)
+        check("180 ntfs truncate to zero",
+              fs.read_file("/tr.txt") == b"" and fs.stat("/tr.txt").size == 0)
+        fs.create("/dense.bin", b"ABCD" * 1250)  # 5000 bytes
+        fs.truncate("/dense.bin", 9000)
+        d = fs.read_file("/dense.bin")
+        check("180 ntfs dense grow crosses cluster zeroes slack",
+              len(d) == 9000 and d[:5000] == b"ABCD" * 1250 and set(d[5000:]) == {0})
+        fs.truncate("/dense.bin", 5000)
+        fs.truncate("/dense.bin", 12000)
+        d = fs.read_file("/dense.bin")
+        check("180 ntfs dense shrink/grow", d == b"ABCD" * 1250 + b"\0" * 7000)
+        fs.truncate("/dense.bin", 4097)
+        fs.truncate("/dense.bin", 8193)
+        d = fs.read_file("/dense.bin")
+        check("180 ntfs dense grow within/after cluster",
+              d[:4097] == b"ABCD" * 1024 + b"A" and set(d[4097:]) == {0}, len(d))
+        fs.create("/small_tr.txt", b"abcdef")
+        fs.truncate("/small_tr.txt", 3)
+        fs.truncate("/small_tr.txt", 10)
+        check("180 ntfs resident truncate zero pad",
+              fs.read_file("/small_tr.txt") == b"abc" + b"\0" * 7)
+
+        # ---- alternate data streams ----
+        fs.create("/ads.txt", b"base")
+        fs.write_stream("/ads.txt", "Zone.Identifier", b"[ZoneTransfer]\r\nZoneId=3\r\n")
+        fs.write_stream("/ads.txt", "big", b"B" * 9000)
+        sd = dict(fs.streams("/ads.txt"))
+        check("180 ntfs ads streams list",
+              sd.get("") == 4 and sd.get("Zone.Identifier") == 26 and sd.get("big") == 9000, str(sd))
+        check("180 ntfs ads read",
+              fs.read_stream("/ads.txt", "Zone.Identifier") == b"[ZoneTransfer]\r\nZoneId=3\r\n"
+              and fs.read_stream("/ads.txt", "big") == b"B" * 9000
+              and fs.read_stream("/ads.txt", "") == b"base")
+        fs.truncate_stream("/ads.txt", "big", 10000)
+        check("180 ntfs ads truncate grow",
+              fs.read_stream("/ads.txt", "big") == b"B" * 9000 + b"\0" * 1000)
+        fs.truncate_stream("/ads.txt", "big", 10)
+        check("180 ntfs ads truncate shrink", fs.read_stream("/ads.txt", "big") == b"B" * 10)
+        fs.write_stream("/ads.txt", "Zone.Identifier", b"Z" * 800)
+        check("180 ntfs ads nonresident write",
+              fs.read_stream("/ads.txt", "Zone.Identifier") == b"Z" * 800)
+        fs.delete_stream("/ads.txt", "Zone.Identifier")
+        check("180 ntfs ads delete", "Zone.Identifier" not in dict(fs.streams("/ads.txt")))
+        for name, fn in (
+            ("default", lambda: fs.delete_stream("/ads.txt", "")),
+            ("bad name", lambda: fs.write_stream("/ads.txt", "a/b", b"x")),
+            ("missing path", lambda: fs.write_stream("/no-such", "s", b"x")),
+            ("missing stream", lambda: fs.delete_stream("/ads.txt", "nope")),
+        ):
+            ok = False
+            try:
+                fn()
+            except RuntimeError as e:
+                ok = True
+            check(f"180 ntfs ads rejects {name}", ok)
+        check("180 ntfs ads errors preserve data",
+              fs.read_stream("/ads.txt", "") == b"base"
+              and fs.read_stream("/ads.txt", "big") == b"B" * 10)
+
+        # ---- extended attributes (resident and non-resident $EA) ----
+        fs.create("/xa.txt", b"x")
+        fs.setxattr("/xa.txt", "user.alpha", b"one")
+        fs.setxattr("/xa.txt", "USER.ALPHA", b"two")
+        fs.setxattr("/xa.txt", "user.empty", b"")
+        fs.setxattr("/xa.txt", "user.zone", b"Z" * 1000)
+        fs.setxattr("/xa.txt", "user.big", b"Q" * 60000)
+        check("180 ntfs xattr replace case-insensitive",
+              fs.getxattr("/xa.txt", "user.alpha") == b"two"
+              and fs.listxattr("/xa.txt") == ["USER.ALPHA", "user.big", "user.empty", "user.zone"],
+              str(fs.listxattr("/xa.txt")))
+        check("180 ntfs xattr values",
+              fs.getxattr("/xa.txt", "user.empty") == b""
+              and fs.getxattr("/xa.txt", "user.zone") == b"Z" * 1000
+              and fs.getxattr("/xa.txt", "user.big") == b"Q" * 60000)
+        for name, val in (("", b"x"), ("bad\x01", b"x"), ("é", b"x"), ("x" * 256, b"x"),
+                          ("huge", b"x" * 65536)):
+            ok = False
+            try:
+                fs.setxattr("/xa.txt", name, val)
+            except RuntimeError:
+                ok = True
+            check(f"180 ntfs xattr rejects {name[:10]!r}", ok)
+        try:
+            fs.removexattr("/xa.txt", "missing")
+            ok = False
+        except RuntimeError as e:
+            ok = "not found" in str(e)
+        check("180 ntfs xattr missing remove", ok)
+        fs.setxattr("/xa.txt", "user.big", b"small")
+        fs.removexattr("/xa.txt", "USER.BIG")
+        check("180 ntfs xattr shrink back to resident",
+              "user.big" not in fs.listxattr("/xa.txt")
+              and fs.getxattr("/xa.txt", "user.zone") == b"Z" * 1000)
+        fs.write_stream("/xa.txt", "keep", b"kept")
+        fs.create("/xa.txt", b"new default")
+        check("180 ntfs overwrite keeps xattr and ads",
+              fs.getxattr("/xa.txt", "user.zone") == b"Z" * 1000
+              and fs.read_stream("/xa.txt", "keep") == b"kept"
+              and fs.read_file("/xa.txt") == b"new default")
+
+        # ---- hard links ----
+        fs.create("/hl_a.txt", b"shared")
+        fs.link("/hl_a.txt", "/hl_b.txt")
+        check("180 ntfs link creates second name",
+              fs.stat("/hl_a.txt").nlink == 2 and fs.stat("/hl_a.txt").inode == fs.stat("/hl_b.txt").inode
+              and fs.read_file("/hl_b.txt") == b"shared")
+        fs.create("/hl_b.txt", b"changed")
+        check("180 ntfs overwrite through hard link",
+              fs.read_file("/hl_a.txt") == b"changed" and fs.read_file("/hl_b.txt") == b"changed"
+              and fs.stat("/hl_a.txt").nlink == 2)
+        fs.rename("/hl_a.txt", "/HL_A.TXT")
+        fs.rename("/HL_A.TXT", "/hl_b.txt")  # distinct links to same inode: no-op
+        hl_names = sorted(e.name for e in fs.ls("/") if e.name.lower() in ("hl_a.txt", "hl_b.txt"))
+        check("180 ntfs hardlink case rename and no-op rename",
+              hl_names == ["HL_A.TXT", "hl_b.txt"]
+              and fs.read_file("/HL_A.TXT") == b"changed" and fs.read_file("/hl_b.txt") == b"changed")
+        fs.mkdir("/hldir")
+        fs.link("/hl_b.txt", "/hldir/c.txt")
+        fs.rename("/HL_A.TXT", "/hldir/moved.txt")
+        check("180 ntfs hardlink cross-dir move keeps other links",
+              fs.exists("/hl_b.txt") and fs.read_file("/hldir/moved.txt") == b"changed"
+              and fs.read_file("/hldir/c.txt") == b"changed"
+              and fs.stat("/hl_b.txt").nlink == 3)
+        fs.remove("/hl_b.txt")
+        fs.remove("/hldir/c.txt")
+        check("180 ntfs unlink decrements nlink",
+              fs.stat("/hldir/moved.txt").nlink == 1
+              and fs.read_file("/hldir/moved.txt") == b"changed")
+        fs.remove("/hldir/moved.txt")
+        check("180 ntfs unlink last link removes file", not fs.exists("/hldir/moved.txt"))
+        for label, fn in (
+            ("directory", lambda: fs.link("/hldir", "/hldir_link")),
+            ("existing dst", lambda: fs.link("/mt.txt", "/mt_dir2")),
+            ("missing src", lambda: fs.link("/nope", "/x")),
+        ):
+            ok = False
+            try:
+                fn()
+            except RuntimeError:
+                ok = True
+            check(f"180 ntfs link rejects {label}", ok)
+
+        # ---- symlinks / reparse points ----
+        fs.mkdir("/sdir")
+        fs.create("/sdir/file.txt", b"abcdef")
+        fs.symlink("/sdir/rel_link", "file.txt")
+        fs.symlink("/sdir/up_link", "..\\mt.txt")
+        fs.symlink("/abs_link", "/sdir/file.txt")
+        st_l = fs.stat("/sdir/rel_link")
+        st_f = fs.stat("/sdir/rel_link", follow=True)
+        check("180 ntfs symlink stat no-follow/follow",
+              st_l.is_symlink and st_l.link_target == "file.txt" and not st_f.is_symlink
+              and st_f.size == 6 and st_l.mode == 0o120777)
+        check("180 ntfs symlink read/write target",
+              fs.read_file("/sdir/rel_link") == b"abcdef"
+              and fs.read_file("/sdir/up_link") == b"m"
+              and fs.read_file("/abs_link") == b"abcdef"
+              and fs.readlink("/sdir/rel_link") == "file.txt")
+        fs.mkdir("/dparent")
+        fs.create("/dparent/f", b"12345")
+        fs.symlink("/dlink", "dparent")
+        fs.create("/dlink/new.txt", b"via dir link")
+        fs.truncate("/dlink/f", 2)
+        fs.set_meta("/dlink/f", None, 1700000500)
+        fs.setxattr("/dlink/f", "user.link", b"v")
+        fs.write_stream("/dlink/f", "ads", b"through")
+        check("180 ntfs ops through symlinked parent",
+              fs.read_file("/dparent/new.txt") == b"via dir link"
+              and fs.read_file("/dparent/f") == b"12"
+              and fs.stat("/dparent/f").mtime == "2023-11-14 22:21:40 UTC"
+              and fs.getxattr("/dparent/f", "user.link") == b"v"
+              and fs.read_stream("/dparent/f", "ads") == b"through")
+        fs.symlink("/flink", "dparent/f")
+        fs.write_stream("/flink", "ads2", b"target-ads")
+        fs.truncate_stream("/flink", "ads2", 6)
+        fs.setxattr("/flink", "user.target", b"t")
+        fs.set_meta("/flink", None, 1700000600)
+        fs.link("/flink", "/flink_hard")
+        check("180 ntfs ops through symlink leaf",
+              fs.read_stream("/dparent/f", "ads2") == b"target"
+              and fs.getxattr("/dparent/f", "user.target") == b"t"
+              and fs.stat("/dparent/f").mtime == "2023-11-14 22:23:20 UTC"
+              and fs.stat("/flink_hard").nlink == 2
+              and fs.read_file("/flink_hard") == b"12")
+        fs.delete_stream("/flink", "ads2")
+        fs.write_file("/flink", b"plain")
+        check("180 ntfs overwrite converts symlink to file",
+              not fs.stat("/flink").is_symlink and fs.read_file("/flink") == b"plain"
+              and fs.read_file("/dparent/f") == b"12")
+        fs.symlink("/dangling", "missing-target")
+        ok = False
+        try:
+            fs.read_file("/dangling")
+        except RuntimeError:
+            ok = True
+        check("180 ntfs dangling symlink read error", ok and fs.stat("/dangling").is_symlink)
+        ok = False
+        try:
+            fs.symlink("/abs_link", "other")
+        except RuntimeError as e:
+            ok = "exists" in str(e)
+        check("180 ntfs symlink existing rejected", ok)
+
+        # ---- compressed stream refusal + rewrite-to-plain ----
+        comp_src = os.path.join(IMG, "ntfs_compressed.img")
+        comp_ok = False
+        if os.path.exists(comp_src):
+            cw = os.path.join(td, "comp.img")
+            shutil.copyfile(comp_src, cw)
+            cfs = q.open(cw, writable=True).filesystem()
+            try:
+                cfs.truncate("/comp.bin", 100)
+            except RuntimeError as e:
+                comp_ok = "compressed" in str(e)
+            check("180 ntfs compressed truncate rejected", comp_ok)
+            check("180 ntfs compressed read intact",
+                  cfs.read_file("/comp.bin").startswith(b"hello compressed world."))
+            cfs.write_file("/comp.bin", b"now plain")
+            check("180 ntfs compressed overwrite converts to plain",
+                  cfs.read_file("/comp.bin") == b"now plain")
+            cfs = None
+            gc.collect()
+            rawc = _NtfsRaw(cw)
+            cno = rawc.lookup(5, "comp.bin")
+            dat = next((a for a in rawc.record(cno)["attrs"] if a["kind"] == 0x80 and a["name"] == ""), None)
+            # Raw parser does not expose flags; use record offset lookup via bit test helper below.
+            check("180 ntfs compressed fixture reopens",
+                  q.open(cw).filesystem().read_file("/comp.bin") == b"now plain")
+
+        # ---- raw index order and directory flags ----
+        fs.mkdir("/rsmall")
+        for nm in ("straße", "strasse", "😀emoji"):
+            fs.create("/rsmall/" + nm, b"s")
+        fs.mkdir("/order")
+        for nm, val in (("straße", b"1"), ("strasse", b"2"), ("😀emoji", b"3"), ("zeta", b"4")):
+            fs.create("/order/" + nm, val)
+        fs.link("/order/strasse", "/order/aaa-hard")
+        fs.mkdir("/order/subdir")
+        fs.mkdir("/raw_ea")
+        fs.create("/raw_ea/f", b"r")
+        fs.setxattr("/raw_ea/f", "user.huge", b"E" * 60000)
+        fs.setxattr("/raw_ea/f", "user.small", b"small")
+        fs.create("/raw_ea/ads", b"default")
+        fs.write_stream("/raw_ea/ads", "Zone.Identifier", b"zone-bytes")
+        fs.write_stream("/raw_ea/ads", "big", b"M" * 5000)
+        fs = None
+        gc.collect()
+
+        raw = _NtfsRaw(work)
+        rsmall_no = raw.lookup(5, "rsmall")
+        rsmall_names = [n for n, _fr in raw.names(rsmall_no)]
+        rec_small = raw.record(rsmall_no)
+        check("180 ntfs raw resident index sorted",
+              rsmall_names == raw.sort_names(rsmall_names)
+              and rsmall_names == ["strasse", "straße", "😀emoji"]
+              and any(a["kind"] == 0x90 for a in rec_small["attrs"])
+              and not any(a["kind"] == 0xa0 and a["name"] == "$I30" for a in rec_small["attrs"]),
+              str(rsmall_names))
+        order_no = raw.lookup(5, "order")
+        names = [n for n, _fr in raw.names(order_no)]
+        check("180 ntfs raw order index sorted",
+              names == raw.sort_names(names) and set(names) ==
+              {"straße", "strasse", "😀emoji", "zeta", "aaa-hard", "subdir"}, str(names))
+        sub_key = next(k for fr, k in raw.pairs(order_no)
+                       if k[66:66 + k[64] * 2].decode("utf-16le") == "subdir")
+        sub_flags = struct.unpack_from("<I", sub_key, 56)[0]
+        file_key = next(k for fr, k in raw.pairs(order_no)
+                        if k[66:66 + k[64] * 2].decode("utf-16le") == "strasse")
+        file_flags = struct.unpack_from("<I", file_key, 56)[0]
+        check("180 ntfs raw index directory flags",
+              (sub_flags & 0x10000000) != 0 and (sub_flags & 0x10) != 0
+              and (file_flags & 0x10000000) == 0, f"{sub_flags:#x} {file_flags:#x}")
+
+        raw_ea_no = raw.lookup(5, "raw_ea")
+        fs_no = raw.lookup(raw_ea_no, "f")
+        rec_ea = raw.record(fs_no)
+        ea_info = next((a for a in rec_ea["attrs"] if a["kind"] == 0xd0), None)
+        ea_attr = next((a for a in rec_ea["attrs"] if a["kind"] == 0xe0), None)
+        ea_entries = dict(_ntfs_raw_ea_entries(raw, fs_no))
+        check("180 ntfs raw EA nonresident layout",
+              ea_info is not None and ea_info["nonres"] is False and len(ea_info["value"]) == 8
+              and ea_attr is not None and ea_attr["nonres"] is True
+              and ea_attr["real_size"] > 60000
+              and ea_entries.get("user.huge") == b"E" * 60000
+              and ea_entries.get("user.small") == b"small", str(ea_attr))
+        ads_no = raw.lookup(raw_ea_no, "ads")
+        attrs_ads = raw.record(ads_no)["attrs"]
+        data_names = sorted(a["name"] for a in attrs_ads if a["kind"] == 0x80)
+        check("180 ntfs raw ADS attributes", data_names == ["", "Zone.Identifier", "big"], str(data_names))
+
+        link_no = raw.lookup(5, "abs_link")
+        rp = next((a for a in raw.record(link_no)["attrs"] if a["kind"] == 0xc0), None)
+        rp_val = rp["value"] if rp else b""
+        rp_tag = struct.unpack_from("<I", rp_val, 0)[0] if len(rp_val) >= 20 else 0
+        rp_dlen = struct.unpack_from("<H", rp_val, 4)[0] if len(rp_val) >= 20 else 0
+        check("180 ntfs raw symlink reparse layout",
+              rp is not None and rp_tag == 0xA000000C and rp_dlen == 12 + 2 * 2 * len("/sdir/file.txt")
+              and struct.unpack_from("<I", rp_val, 16)[0] == 0, f"{rp_tag:#x} {rp_dlen}")
+
+        # ---- persistence after reopen ----
+        fs = q.open(work).filesystem()
+        check("180 ntfs reopen state",
+              fs.read_file("/raw_ea/f") == b"r"
+              and fs.getxattr("/raw_ea/f", "user.huge") == b"E" * 60000
+              and fs.read_stream("/raw_ea/ads", "Zone.Identifier") == b"zone-bytes"
+              and fs.read_stream("/raw_ea/ads", "big") == b"M" * 5000
+              and fs.read_file("/abs_link") == b"abcdef"
+              and fs.read_file("/order/strasse") == b"2"
+              and fs.stat("/mt_dir2").is_dir)
+        fs = None
+        gc.collect()
+        raw = None
+
+        # ---- independent ntfs-3g tools ----
+        nfix = _ntfs_tool("ntfsfix")
+        if nfix:
+            env = _ntfs_tool_env(nfix)
+            pp = subprocess.run([nfix, "-n", work], capture_output=True, text=True, env=env)
+            check("180 ntfs ntfsfix clean",
+                  pp.returncode == 0 and "processed successfully" in (pp.stdout + pp.stderr).lower(),
+                  (pp.stdout + pp.stderr)[-200:])
+        else:
+            print("  SKIP 180 ntfs ntfsfix (no ntfsfix)")
+        nls = _ntfs_tool("ntfsls")
+        if nls:
+            env = _ntfs_tool_env(nls)
+            pp = subprocess.run([nls, work], capture_output=True, text=True, env=env)
+            check("180 ntfs ntfsls lists entries",
+                  pp.returncode == 0 and "raw_ea" in pp.stdout and "ads.txt" in pp.stdout,
+                  (pp.stdout + pp.stderr)[-160:])
+        else:
+            print("  SKIP 180 ntfs ntfsls (no ntfsls)")
+        ncat = _ntfs_tool("ntfscat")
+        if ncat:
+            env = _ntfs_tool_env(ncat)
+            pp = subprocess.run([ncat, "-f", "-a", "0x80", "-n", "Zone.Identifier",
+                                 work, "/raw_ea/ads"], capture_output=True, env=env)
+            check("180 ntfs ntfscat reads ADS",
+                  pp.returncode == 0 and pp.stdout == b"zone-bytes",
+                  repr(pp.stdout[:40]) + repr(pp.stderr[-100:]))
+        else:
+            print("  SKIP 180 ntfs ntfscat (no ntfscat)")
+        ninfo = _ntfs_tool("ntfsinfo")
+        if ninfo:
+            env = _ntfs_tool_env(ninfo)
+            pp = subprocess.run([ninfo, "-f", "-F", "/abs_link", "-m", work],
+                                capture_output=True, text=True, env=env)
+            low = (pp.stdout + pp.stderr).lower()
+            check("180 ntfs ntfsinfo symlink",
+                  pp.returncode == 0 and "0xa000000c" in low and "symlink" in low,
+                  low[-160:])
+            pp = subprocess.run([ninfo, "-f", "-F", "/raw_ea/f", "-m", work],
+                                capture_output=True, text=True, env=env)
+            low = (pp.stdout + pp.stderr).lower()
+            check("180 ntfs ntfsinfo EA attributes",
+                  pp.returncode == 0 and "ea_information" in low and "attribute $ea" in low,
+                  low[-160:])
+        else:
+            print("  SKIP 180 ntfs ntfsinfo (no ntfsinfo)")
+
+        # ---- CLI ADS/xattr/symlink/truncate round trip ----
+        cli_dir = os.path.join(os.path.dirname(HERE), "cli")
+        env = os.environ.copy()
+        if os.path.isdir(cli_dir):
+            env["PYTHONPATH"] = cli_dir + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        cw2 = os.path.join(td, "cli.img")
+        shutil.copyfile(src, cw2)
+        def cli(*a, binary=False):
+            pp = subprocess.run([sys.executable, "-m", "qemu_fs_cli", *a],
+                                capture_output=True, env=env)
+            if binary:
+                return pp.returncode, pp.stdout, pp.stderr
+            return pp.returncode, (pp.stdout + pp.stderr).decode("utf-8", "replace")
+        rc, out = cli("setstream", f"{cw2}:/hello.txt", "Zone.Identifier", "zone-cli", "--nul")
+        check("180 ntfs cli setstream", rc == 0, out[-120:])
+        rc, out = cli("streams", f"{cw2}:/hello.txt")
+        check("180 ntfs cli streams", rc == 0 and "(default)" in out and "Zone.Identifier" in out, out)
+        rc, dat, err = cli("getstream", f"{cw2}:/hello.txt", "Zone.Identifier", binary=True)
+        check("180 ntfs cli getstream", rc == 0 and dat == b"zone-cli\x00", repr(dat) + repr(err[-80:]))
+        hf = os.path.join(td, "host.bin")
+        with open(hf, "wb") as f:
+            f.write(b"H" * 4000)
+        rc, out = cli("putstream", f"{cw2}:/hello.txt", "host.dat", hf)
+        check("180 ntfs cli putstream", rc == 0, out[-120:])
+        rc, out = cli("truncstream", f"{cw2}:/hello.txt", "host.dat", "1000")
+        check("180 ntfs cli truncstream", rc == 0, out[-120:])
+        rc, out = cli("rmstream", f"{cw2}:/hello.txt", "Zone.Identifier")
+        check("180 ntfs cli rmstream", rc == 0, out[-120:])
+        rc, out = cli("setxattr", f"{cw2}:/hello.txt", "user.cli", "xattr-cli")
+        check("180 ntfs cli setxattr", rc == 0, out[-120:])
+        rc, out = cli("xattr", f"{cw2}:/hello.txt")
+        check("180 ntfs cli xattr", rc == 0 and "user.cli" in out and "xattr-cli" in out, out)
+        rc, out = cli("rmxattr", f"{cw2}:/hello.txt", "user.cli")
+        check("180 ntfs cli rmxattr", rc == 0, out[-120:])
+        rc, out = cli("truncate", f"{cw2}:/hello.txt", "3")
+        check("180 ntfs cli truncate", rc == 0, out[-120:])
+        rc, out = cli("symlink", f"{cw2}:/cli_link", "hello.txt")
+        check("180 ntfs cli symlink", rc == 0, out[-120:])
+        rc, out = cli("readlink", f"{cw2}:/cli_link")
+        check("180 ntfs cli readlink", rc == 0 and out.strip() == "hello.txt", out)
+        cfs = q.open(cw2).filesystem()
+        check("180 ntfs cli result persisted",
+              cfs.read_file("/hello.txt") == b"Hel"
+              and "host.dat" in dict(cfs.streams("/hello.txt"))
+              and cfs.read_stream("/hello.txt", "host.dat") == b"H" * 1000
+              and "Zone.Identifier" not in dict(cfs.streams("/hello.txt"))
+              and "user.cli" not in cfs.listxattr("/hello.txt")
+              and cfs.readlink("/cli_link") == "hello.txt")
+        cfs = None
+        gc.collect()
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
 
 
 def t_ext4_sparse():
@@ -5077,27 +5576,38 @@ def t_ntfs_171():
         fs = None
         gc.collect()
 
-        # Hard-link safety if the optional fixture exists (created with
-        # ntfs-3g / a crafted record): deleting or renaming one link is refused.
+        # Hard links on the fixture are now fully writable: each operation
+        # targets one link and the shared data survives until the last link.
         hl_src = os.path.join(IMG, "ntfs_hardlink.img")
         if os.path.exists(hl_src):
             hw = os.path.join(td, "hl.img")
             shutil.copyfile(hl_src, hw)
             fs = q.open(hw, writable=True).filesystem()
-            for label, fn in (
-                ("remove", lambda: fs.remove("/link2.txt")),
-                ("rename", lambda: fs.rename("/link2.txt", "/link3.txt")),
-                ("overwrite", lambda: fs.create("/link2.txt", b"new")),
-            ):
-                ok = False
-                try:
-                    fn()
-                except RuntimeError as e:
-                    ok = "hard-link" in str(e) or "hard link" in str(e)
-                check(f"171 ntfs hardlink {label} rejected", ok)
-            check("171 ntfs hardlink still readable",
+            fs.remove("/link2.txt")
+            check("171 ntfs hardlink remove one link",
+                  not fs.exists("/link2.txt") and
                   fs.read_file("/link1.txt") == b"hardlink-data" and
-                  fs.read_file("/link2.txt") == b"hardlink-data")
+                  fs.stat("/link1.txt").nlink == 1)
+            fs.link("/link1.txt", "/link2.txt")
+            fs.rename("/link2.txt", "/link3.txt")
+            check("171 ntfs hardlink rename one link",
+                  fs.read_file("/link1.txt") == b"hardlink-data" and
+                  fs.read_file("/link3.txt") == b"hardlink-data" and
+                  fs.stat("/link1.txt").nlink == 2)
+            fs.create("/link3.txt", b"new shared")
+            check("171 ntfs hardlink overwrite shares data",
+                  fs.read_file("/link1.txt") == b"new shared" and
+                  fs.read_file("/link3.txt") == b"new shared")
+            fs.remove("/link3.txt")
+            check("171 ntfs hardlink last link survives",
+                  fs.read_file("/link1.txt") == b"new shared" and
+                  not fs.exists("/link3.txt"))
+            fs = None
+            gc.collect()
+            fs = q.open(hw).filesystem()
+            check("171 ntfs hardlink reopen",
+                  fs.read_file("/link1.txt") == b"new shared" and
+                  fs.stat("/link1.txt").nlink == 1)
             fs = None
             gc.collect()
         else:
@@ -5442,6 +5952,7 @@ def main():
     run(t_ntfs_171)
     run(t_ntfs_64k_171)
     run(t_ntfs_172)
+    run(t_ntfs_180)
     run(t_ext4_sparse)
     run(t_squashfs_bigdir)
     run(t_qcow2_zero_cluster)

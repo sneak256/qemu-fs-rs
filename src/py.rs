@@ -559,21 +559,38 @@ impl Filesystem {
         self.fs.read_stream(path, name).map_err(err)
     }
 
+    /// Write one data stream (empty name overwrites the default stream).
+    /// Named alternate data streams require NTFS.
+    fn write_stream(&self, path: &str, name: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let bytes = bytes_arg(data)?;
+        self.fs.write_stream(path, name, &bytes).map_err(err)
+    }
+
+    /// Delete one named alternate data stream (NTFS only).
+    fn delete_stream(&self, path: &str, name: &str) -> PyResult<()> {
+        self.fs.delete_stream(path, name).map_err(err)
+    }
+
+    /// Truncate or extend one stream (empty name = the default stream).
+    fn truncate_stream(&self, path: &str, name: &str, size: u64) -> PyResult<()> {
+        self.fs.truncate_stream(path, name, size).map_err(err)
+    }
+
     /// Target of a symlink / NTFS reparse point, or None.
     fn read_link(&self, path: &str) -> PyResult<Option<String>> {
         self.fs.read_link(path).map_err(err)
     }
 
-    /// True when the volume is opened read-write and supports create/overwrite.
-    /// It is not a promise that every mutation works: NTFS supports create and
-    /// mkdir but not remove. Use `.capabilities()` / `.supports(op)` before a
-    /// script depends on delete, symlink, chmod or mtime.
+    /// True when the volume is opened read-write. Use `.capabilities()` /
+    /// `.supports(op)` for per-operation support (for example NTFS accepts
+    /// `mtime` but has no POSIX chmod).
     fn writable(&self) -> bool {
         self.fs.writable()
     }
 
     /// Extended attribute names on `path` (`["security.selinux"]`).
-    /// ext2/3/4 and APFS (read-only); other formats raise RuntimeError.
+    /// ext2/3/4 and NTFS (read/write), SquashFS and APFS (read-only);
+    /// other formats raise RuntimeError.
     fn listxattr(&self, path: &str) -> PyResult<Vec<String>> {
         self.fs.list_xattr(path).map_err(err)
     }
@@ -586,8 +603,10 @@ impl Filesystem {
     }
 
     #[pyo3(signature = (path, name, value))]
-    /// Set (or replace) an extended attribute. Replaces an external xattr
-    /// block when the attributes no longer fit in the inode.
+    /// Set (or replace) an extended attribute. On ext4 this allocates or
+    /// replaces an external xattr block when the attributes no longer fit in
+    /// the inode; on NTFS it stores `$EA_INFORMATION`/`$EA` (non-resident
+    /// `$EA` when needed).
     fn setxattr(&self, path: &str, name: &str, value: &[u8]) -> PyResult<()> {
         self.fs.set_xattr(path, name, value).map_err(err)
     }
@@ -598,9 +617,9 @@ impl Filesystem {
         self.fs.remove_xattr(path, name).map_err(err)
     }
 
-    /// Create a symbolic link at `path` pointing at `target`.  Only ext
-    /// implements it; FAT/NTFS report "not supported" and the read-only
-    /// filesystems report read-only, matching `capabilities()["symlink"]`.
+    /// Create a symbolic link at `path` pointing at `target`.  ext creates a
+    /// fast/extent symlink; NTFS writes an IO_REPARSE_TAG_SYMLINK reparse
+    /// point. FAT and read-only filesystems reject it.
     #[pyo3(signature = (path, target, mode=None, mtime=None))]
     fn symlink(&self, path: &str, target: &str, mode: Option<u16>, mtime: Option<u32>) -> PyResult<()> {
         self.fs.symlink_with(path, target, mode, mtime).map_err(err)
@@ -657,19 +676,20 @@ impl Filesystem {
         self.fs.rename(src, dst).map_err(err)
     }
 
-    /// Truncate or extend a regular file (ext4 currently; sparse on grow).
+    /// Truncate or extend a regular file (ext4 and NTFS; sparse on grow).
     fn truncate(&self, path: &str, size: u64) -> PyResult<()> {
         self.fs.truncate(path, size).map_err(err)
     }
 
     /// Set permission bits and/or mtime.  `mode` accepts rwx bits such as
-    /// 0o755; only ext stores them. `mtime` is Unix seconds.
+    /// 0o755 (ext4 only); `mtime` in Unix seconds persists on ext4 and NTFS.
     #[pyo3(signature = (path, mode=None, mtime=None))]
     fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> PyResult<()> {
         self.fs.set_meta(path, mode, mtime).map_err(err)
     }
 
-    /// Change POSIX permission bits (ext only; a no-op on FAT/NTFS).
+    /// Change POSIX permission bits (ext only; a no-op on FAT/NTFS, which
+    /// have no POSIX mode bits).
     fn chmod(&self, path: &str, mode: u16) -> PyResult<()> {
         self.fs.chmod(path, mode).map_err(err)
     }

@@ -22,7 +22,7 @@ use std::sync::Arc;
 fn usage() -> ExitCode {
     eprintln!(
         "qemu-fs - read, write and format the filesystems inside disk images\n\
-         (ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS in qcow2, raw, vmdk, vhdx; exFAT/EROFS/SquashFS/APFS read-only; LVM2 scan; no root, no mount, no FUSE)\n\
+         (ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS in qcow2, raw, vmdk, vhdx; ext4/FAT/NTFS read-write; exFAT/EROFS/SquashFS/APFS read-only; mkfs formats ext4/FAT; LVM2 scan; no root, no mount, no FUSE)\n\
          \n\
          usage: qemu-fs <command> [args]\n\
          \n\
@@ -41,6 +41,8 @@ fn usage() -> ExitCode {
          \x20 extract <file> <dir>             extract the whole tree\n\
          \x20 xattr <file:/path>               list extended attributes\n\
          \x20 getxattr <file:/path> <name>     raw attribute value to stdout\n\
+         \x20 streams <file:/path>             list data streams (NTFS ADS)\n\
+         \x20 getstream <file:/path> <name>    raw alternate data stream to stdout\n\
          \n\
          write:\n\
          \x20 put <file:/dest> <hostfile>      write a host file\n\
@@ -55,6 +57,10 @@ fn usage() -> ExitCode {
          \x20 readlink <file:/path>            print a symbolic link target\n\
          \x20 setxattr <file:/path> <name> <value>   set an xattr (--nul, --hex)\n\
          \x20 rmxattr <file:/path> <name>      remove an xattr\n\
+         \x20 setstream <file:/path> <name> <value>  set an ADS (--nul, --hex)\n\
+         \x20 putstream <file:/path> <name> <hostfile>  write a host file to an ADS\n\
+         \x20 truncstream <file:/path> <name> <size>  truncate or extend an ADS\n\
+         \x20 rmstream <file:/path> <name>     remove a named ADS\n\
          \x20 mkfs <file> <ext4|fat|fat12|fat16|fat32>  format a raw image\n\
          \x20   --size N                          size for a new raw image (K/M/G)\n\
          \x20   --label TEXT                      volume label\n\
@@ -668,7 +674,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            "ls" | "stat" | "cat" | "walk" | "fsinfo" | "xattr" | "getxattr" | "readlink" => {
+            "ls" | "stat" | "cat" | "walk" | "fsinfo" | "xattr" | "getxattr" | "readlink" | "streams" | "getstream" => {
                 let (file, paths) = resolve(&target, &rest);
                 if cmd != "fsinfo" && paths.is_empty() {
                     return Err(format!("{cmd} needs a path inside the image"));
@@ -855,6 +861,33 @@ fn main() -> ExitCode {
                             let _ = out.write_all(b"\n");
                         }
                     }
+                    "streams" => {
+                        fsk.stat_follow(&path, true).map_err(|e| e.to_string())?;
+                        let st = fsk.streams(&path).map_err(|e| e.to_string())?;
+                        if json {
+                            let rows: Vec<String> = st
+                                .iter()
+                                .map(|(n, sz)| format!("{{\"name\":{},\"size\":{}}}", js(n), sz))
+                                .collect();
+                            println!("[{}]", rows.join(","));
+                        } else {
+                            for (n, sz) in st {
+                                println!("{:<24} {}", if n.is_empty() { "(default)" } else { &n }, sz);
+                            }
+                        }
+                    }
+                    "getstream" => {
+                        let name = paths
+                            .get(1)
+                            .ok_or("getstream needs a stream name".to_string())?;
+                        let v = fsk.read_stream(&path, name).map_err(|e| e.to_string())?;
+                        use std::io::Write;
+                        let mut out = std::io::stdout();
+                        out.write_all(&v).map_err(|e| e.to_string())?;
+                        if std::io::IsTerminal::is_terminal(&out) {
+                            let _ = out.write_all(b"\n");
+                        }
+                    }
                     "readlink" => {
                         println!("{}", fsk.readlink(&path).map_err(|e| e.to_string())?);
                     }
@@ -867,7 +900,8 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            "setxattr" | "rmxattr" | "rm" | "mkdir" | "put" | "link" | "rename" | "chmod" | "truncate" | "symlink" | "import-tree" => {
+            "setxattr" | "rmxattr" | "rm" | "mkdir" | "put" | "link" | "rename" | "chmod" | "truncate" | "symlink" | "import-tree"
+            | "setstream" | "putstream" | "truncstream" | "rmstream" => {
                 let (file, paths) = if cmd == "put" || cmd == "import-tree" {
                     let (f, a, b) = resolve_put(&target, &rest)?;
                     (f, vec![a, b])
@@ -943,6 +977,53 @@ fn main() -> ExitCode {
                         let name = paths.get(1).ok_or("rmxattr needs a name".to_string())?;
                         fsk.remove_xattr(&paths[0], name).map_err(|e| e.to_string())?;
                         println!("removed {name} from {}", paths[0]);
+                    }
+                    "setstream" => {
+                        if paths.len() < 3 {
+                            return Err("setstream needs <path> <name> <value>".to_string());
+                        }
+                        let (path, name, text) = (&paths[0], &paths[1], &paths[2]);
+                        let value = if hex {
+                            decode_hex(text)?
+                        } else {
+                            let mut v = text.clone().into_bytes();
+                            if nul {
+                                v.push(0);
+                            }
+                            v
+                        };
+                        fsk.write_stream(path, name, &value)
+                            .map_err(|e| e.to_string())?;
+                        println!("set stream {name} on {path} ({} bytes)", value.len());
+                    }
+                    "putstream" => {
+                        if paths.len() < 3 {
+                            return Err("putstream needs <path> <name> <hostfile>".to_string());
+                        }
+                        let (path, name, src) = (&paths[0], &paths[1], &paths[2]);
+                        let data = std::fs::read(src)
+                            .map_err(|e| format!("cannot read {src}: {e}"))?;
+                        fsk.write_stream(path, name, &data)
+                            .map_err(|e| e.to_string())?;
+                        println!("wrote {src} to stream {name} on {path} ({} bytes)", data.len());
+                    }
+                    "truncstream" => {
+                        if paths.len() < 3 {
+                            return Err("truncstream needs <path> <name> <size>".to_string());
+                        }
+                        let size = parse_size(&paths[2])
+                            .ok_or_else(|| format!("bad size {:?}", paths[2]))?;
+                        fsk.truncate_stream(&paths[0], &paths[1], size)
+                            .map_err(|e| e.to_string())?;
+                        println!("truncated stream {} on {} to {} bytes", paths[1], paths[0], size);
+                    }
+                    "rmstream" => {
+                        if paths.len() < 2 {
+                            return Err("rmstream needs <path> <name>".to_string());
+                        }
+                        fsk.delete_stream(&paths[0], &paths[1])
+                            .map_err(|e| e.to_string())?;
+                        println!("removed stream {} from {}", paths[1], paths[0]);
                     }
                     "put" => {
                         let (src, dest) = (&paths[0], &paths[1]);

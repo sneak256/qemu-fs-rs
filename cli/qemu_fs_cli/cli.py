@@ -21,7 +21,8 @@ import qemu_fs
 SUMMARY = (
     "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the "
     "ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS filesystems inside them "
-    "(exFAT/EROFS/SquashFS/APFS read-only), plus LVM2 logical volume lookup - "
+    "(ext4/FAT/NTFS read-write; exFAT/EROFS/SquashFS/APFS read-only; "
+    "mkfs formats ext4/FAT), plus LVM2 logical volume lookup - "
     "no root, no mount, no FUSE."
 )
 
@@ -582,6 +583,69 @@ def _size(text):
     return int(text) * mult
 
 
+def _cmd_streams(args):
+    _, paths = _target(args, args.rest, minimum=1, maximum=1)
+    fs = _fs(args)
+    p = _norm(paths[0])
+    fs.stat(p, follow=True)
+    st = fs.streams(p)
+    if args.json:
+        _print_json([{"name": n, "size": sz} for n, sz in st])
+        return
+    for n, sz in st:
+        print(f"{n or '(default)'} {sz}")
+
+
+def _cmd_getstream(args):
+    _, paths = _target(args, args.rest, minimum=2, maximum=2)
+    fs = _fs(args)
+    data = fs.read_stream(_norm(paths[0]), paths[1])
+    sys.stdout.buffer.write(data)
+    if sys.stdout.isatty():
+        sys.stdout.buffer.write(b"\n")
+    sys.stdout.flush()
+
+
+def _cmd_setstream(args):
+    _, paths = _target(args, args.rest, minimum=3, maximum=3)
+    p, name, text = paths
+    if args.hex:
+        value = bytes.fromhex(text)
+    else:
+        value = text.encode()
+        if args.nul:
+            value += b"\x00"
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.write_stream(_norm(p), name, value)
+    print(f"set stream {name} on {p} ({len(value)} bytes)")
+
+
+def _cmd_putstream(args):
+    _, paths = _target(args, args.rest, minimum=3, maximum=3)
+    p, name, source = paths
+    with open(source, "rb") as f:
+        data = f.read()
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.write_stream(_norm(p), name, data)
+    print(f"wrote {source} to stream {name} on {p} ({len(data)} bytes)")
+
+
+def _cmd_truncstream(args):
+    _, paths = _target(args, args.rest, minimum=3, maximum=3)
+    p, name, size_text = paths
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.truncate_stream(_norm(p), name, _size(size_text))
+    print(f"truncated stream {name} on {p} to {_size(size_text)} bytes")
+
+
+def _cmd_rmstream(args):
+    _, paths = _target(args, args.rest, minimum=2, maximum=2)
+    p, name = paths
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.delete_stream(_norm(p), name)
+    print(f"removed stream {name} from {p}")
+
+
 def _cmd_mkfs(args):
     image, _ = _split_target(args.image)
     img = qemu_fs.mkfs(
@@ -678,6 +742,30 @@ def main(argv=None):
     q.add_argument("--backup", action="store_true")
 
     q = cmd("rmxattr", "remove an extended attribute", _cmd_rmxattr)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("streams", "list data streams (NTFS alternate data streams)", _cmd_streams)
+    q.add_argument("--partition", type=int, default=None)
+
+    q = cmd("getstream", "print one alternate data stream to stdout", _cmd_getstream)
+    q.add_argument("--partition", type=int, default=None)
+
+    q = cmd("setstream", "write an alternate data stream from a text/hex value", _cmd_setstream)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--hex", action="store_true", help="value is hex")
+    q.add_argument("--nul", action="store_true", help="append a trailing NUL")
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("putstream", "write a host file into an alternate data stream", _cmd_putstream)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("truncstream", "truncate or sparsely extend an alternate data stream", _cmd_truncstream)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("rmstream", "remove an alternate data stream", _cmd_rmstream)
     q.add_argument("--partition", type=int, default=None)
     q.add_argument("--backup", action="store_true")
 

@@ -950,18 +950,26 @@ impl FsKind {
                 let base = if p == "/" { String::new() } else { p.trim_end_matches('/').to_string() };
                 let mut v = Vec::new();
                 for it in n.list(p)? {
+                    let m = n.meta_by_ref(it.mft_ref)?;
+                    let mode = if m.is_symlink {
+                        0o120777
+                    } else if m.is_dir {
+                        0o040755
+                    } else {
+                        0o100644
+                    };
                     v.push(UnifiedEntry {
                         path: format!("{base}/{}", it.name),
                         name: it.name,
                         is_dir: it.is_dir,
-                        is_symlink: false,
-                        size: it.size,
-                        mode: if it.is_dir { 0o040755 } else { 0o100644 },
-                        inode: it.mft_ref as u32,
-                        inode64: it.mft_ref,
-                        mtime: 0,
-                        link_target: None,
-                        nlink: None,
+                        is_symlink: m.is_symlink,
+                        size: m.size,
+                        mode,
+                        inode: m.mft_ref as u32,
+                        inode64: m.mft_ref,
+                        mtime: m.mtime as u64,
+                        link_target: m.link_target,
+                        nlink: Some(m.nlink),
                     });
                 }
                 Ok(v)
@@ -1030,7 +1038,14 @@ impl FsKind {
                 if hops > MAX_HOPS {
                     return Err(Error::new("too many symbolic links (ELOOP)"));
                 }
-                let target = st.link_target.unwrap_or_default();
+                let mut target = st.link_target.unwrap_or_default();
+                if matches!(self, FsKind::Ntfs(_)) {
+                    // Windows-created links store backslash-separated targets.
+                    target = target.replace('\\', "/");
+                    if let Some(rest) = target.strip_prefix("//??/") {
+                        target = format!("/{rest}");
+                    }
+                }
                 let mut next: Vec<String> =
                     target.split('/').filter(|c| !c.is_empty()).map(String::from).collect();
                 if target.starts_with('/') {
@@ -1122,6 +1137,55 @@ impl FsKind {
         }
     }
 
+    /// Write an alternate data stream (empty name = the default stream).
+    pub fn write_stream(&self, path: &str, name: &str, data: &[u8]) -> Result<()> {
+        if name.is_empty() {
+            return self.write_file(path, data);
+        }
+        match self {
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.write_stream(&real, name, data)
+            }
+            _ => Err(Error::new(format!(
+                "alternate data streams are an NTFS feature; {} has only the default stream",
+                self.kind()
+            ))),
+        }
+    }
+
+    /// Delete one named alternate data stream.  The default stream cannot be
+    /// removed; truncate it to zero instead.
+    pub fn delete_stream(&self, path: &str, name: &str) -> Result<()> {
+        match self {
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.delete_stream(&real, name)
+            }
+            _ => Err(Error::new(format!(
+                "alternate data streams are an NTFS feature; {} has only the default stream",
+                self.kind()
+            ))),
+        }
+    }
+
+    /// Truncate or sparsely extend one stream (empty name = the default stream).
+    pub fn truncate_stream(&self, path: &str, name: &str, size: u64) -> Result<()> {
+        if name.is_empty() {
+            return self.truncate(path, size);
+        }
+        match self {
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.truncate_stream(&real, name, size)
+            }
+            _ => Err(Error::new(format!(
+                "alternate data streams are an NTFS feature; {} has only the default stream",
+                self.kind()
+            ))),
+        }
+    }
+
     /// Target of a symlink / NTFS reparse point.
     pub fn read_link(&self, path: &str) -> Result<Option<String>> {
         match self {
@@ -1181,18 +1245,25 @@ impl FsKind {
             FsKind::Ntfs(n) => {
                 let m = n.meta(path, 0)?;
                 let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                let mode = if m.is_symlink {
+                    0o120777
+                } else if m.is_dir {
+                    0o040755
+                } else {
+                    0o100644
+                };
                 Ok(UnifiedEntry {
                     name,
                     path: path.to_string(),
                     is_dir: m.is_dir,
-                    is_symlink: false,
+                    is_symlink: m.is_symlink,
                     size: m.size,
-                    mode: if m.is_dir { 0o040755 } else { 0o100644 },
+                    mode,
                     inode: m.mft_ref as u32,
                     inode64: m.mft_ref,
                     mtime: m.mtime as u64,
-                    link_target: None,
-                    nlink: None,
+                    link_target: m.link_target,
+                    nlink: Some(m.nlink),
                 })
             }
             FsKind::Erofs(e) => {
@@ -1250,9 +1321,9 @@ impl FsKind {
             ],
             FsKind::Ntfs(_) => vec![
                 ("read", true), ("write", true), ("create", true), ("mkdir", true),
-                ("remove", true), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", true), ("truncate", false),
-                ("xattr", false), ("link", false),
+                ("remove", true), ("symlink", true), ("chmod", false),
+                ("mtime", true), ("rename", true), ("truncate", true),
+                ("xattr", true), ("link", true),
             ],
             FsKind::Erofs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
@@ -1336,7 +1407,7 @@ impl FsKind {
         match self {
             FsKind::Fat(f) => f.create_file(&real, data),
             FsKind::Ext(e) => e.create_file_with(&real, data, mode, mtime),
-            FsKind::Ntfs(n) => n.create_file(&real, data),
+            FsKind::Ntfs(n) => n.create_file_with(&real, data, mtime),
             FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
@@ -1355,7 +1426,7 @@ impl FsKind {
         match self {
             FsKind::Fat(f) => f.mkdir(&real),
             FsKind::Ext(e) => e.mkdir_with(&real, mode, mtime),
-            FsKind::Ntfs(n) => n.mkdir(&real),
+            FsKind::Ntfs(n) => n.mkdir_with(&real, mtime),
             FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
@@ -1363,15 +1434,21 @@ impl FsKind {
         }
     }
 
-    /// Set metadata on an existing path; only ext persists it.
+    /// Set metadata on an existing path. ext stores POSIX mode and mtime;
+    /// NTFS stores mtime in $STANDARD_INFORMATION/$FILE_NAME and ignores mode.
     pub fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.set_meta(path, mode, mtime),
-            FsKind::Fat(_) | FsKind::Ntfs(_) | FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Ok(()),
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.set_meta(&real, mtime)
+            }
+            FsKind::Fat(_) | FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Ok(()),
         }
     }
 
-    /// Create a symbolic link. FAT/NTFS/EROFS have no link support.
+    /// Create a symbolic link (ext4; NTFS stores a Windows symlink reparse
+    /// point). FAT is read/write for files but has no symlink support.
     pub fn symlink_with(
         &self,
         path: &str,
@@ -1384,7 +1461,7 @@ impl FsKind {
         match self {
             FsKind::Ext(e) => e.symlink_with(&real, target, mode, mtime),
             FsKind::Fat(_) => Err(Error::new("fat: symbolic links are not supported")),
-            FsKind::Ntfs(_) => Err(Error::new("ntfs: symbolic links are not supported")),
+            FsKind::Ntfs(n) => n.symlink_with(&real, target, mtime),
             FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
@@ -1440,12 +1517,15 @@ impl FsKind {
         }
     }
 
-    /// Truncate or extend a regular file (ext only).
+    /// Truncate or sparsely extend a regular file (ext4 and NTFS).
     pub fn truncate(&self, path: &str, size: u64) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.truncate(path, size),
             FsKind::Fat(_) => Err(Error::new("fat: truncate is not supported")),
-            FsKind::Ntfs(_) => Err(Error::new("ntfs: truncate is not supported")),
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.truncate(&real, size)
+            }
             FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
@@ -1453,19 +1533,25 @@ impl FsKind {
         }
     }
 
+    /// Create or overwrite a regular file with the given contents.
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
         self.create(path, data)
     }
 
-    /// Extended attributes exist only on ext2/3/4 here; FAT has none and NTFS
-    /// EAs are not implemented.
+    /// Extended attributes: ext2/3/4 xattr blocks, NTFS EAs (resident or
+    /// non-resident `$EA`), APFS/SquashFS xattrs. FAT/exFAT have none; other read-only formats
+    /// reject writes.
     pub fn list_xattr(&self, path: &str) -> Result<Vec<String>> {
         match self {
             FsKind::Ext(e) => e.list_xattr(&self.resolve_parent(path)?),
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.list_xattr(&real)
+            }
             FsKind::Apfs(a) => a.list_xattr(path),
             FsKind::Squashfs(e) => e.list_xattr(path),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4, APFS and SquashFS only)",
+                "xattr: {} has no extended attributes (ext2/3/4, NTFS, APFS and SquashFS only)",
                 self.kind()
             ))),
         }
@@ -1474,10 +1560,14 @@ impl FsKind {
     pub fn get_xattr(&self, path: &str, name: &str) -> Result<Vec<u8>> {
         match self {
             FsKind::Ext(e) => e.get_xattr(&self.resolve_parent(path)?, name),
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.get_xattr(&real, name)
+            }
             FsKind::Apfs(a) => a.get_xattr(path, name),
             FsKind::Squashfs(e) => e.get_xattr(path, name),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4, APFS and SquashFS only)",
+                "xattr: {} has no extended attributes (ext2/3/4, NTFS, APFS and SquashFS only)",
                 self.kind()
             ))),
         }
@@ -1486,12 +1576,19 @@ impl FsKind {
     pub fn set_xattr(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.set_xattr(&self.resolve_parent(path)?, name, value),
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.set_xattr(&real, name, value)
+            }
+            FsKind::Fat(_) => Err(Error::new(
+                "xattr: fat has no extended attributes (ext2/3/4, NTFS, APFS and SquashFS only)",
+            )),
             FsKind::Apfs(_) | FsKind::Squashfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4, APFS and SquashFS only)",
+                "xattr: {} has no extended attributes (ext2/3/4, NTFS, APFS and SquashFS only)",
                 self.kind()
             ))),
         }
@@ -1500,28 +1597,37 @@ impl FsKind {
     pub fn remove_xattr(&self, path: &str, name: &str) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.remove_xattr(&self.resolve_parent(path)?, name),
+            FsKind::Ntfs(n) => {
+                let real = self.resolve(path, true)?;
+                n.remove_xattr(&real, name)
+            }
+            FsKind::Fat(_) => Err(Error::new(
+                "xattr: fat has no extended attributes (ext2/3/4, NTFS, APFS and SquashFS only)",
+            )),
             FsKind::Apfs(_) | FsKind::Squashfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4, APFS and SquashFS only)",
+                "xattr: {} has no extended attributes (ext2/3/4, NTFS, APFS and SquashFS only)",
                 self.kind()
             ))),
         }
     }
 
-    /// Hard links are ext-only: FAT has no link count, NTFS would need an
-    /// extra FILE_NAME attribute.
+    /// Create a hard link (ext4 and NTFS; NTFS adds a FILE_NAME attribute and
+    /// bumps the record link count).
     pub fn link(&self, src: &str, dst: &str) -> Result<()> {
         if src.trim_end_matches('/').is_empty() || dst.trim_end_matches('/').is_empty() {
             return Err(Error::new("cannot link the root directory"));
         }
         self.check_name_len(Self::leaf_name(src))?;
         self.check_name_len(Self::leaf_name(dst))?;
+        let src_real = self.resolve_parent(src)?;
         let dst_real = self.resolve_parent(dst)?;
         match self {
-            FsKind::Ext(e) => e.link(&self.resolve_parent(src)?, &dst_real),
+            FsKind::Ext(e) => e.link(&src_real, &dst_real),
+            FsKind::Ntfs(n) => n.link(&src_real, &dst_real),
             FsKind::Apfs(_) => Err(Error::new("apfs: filesystem is read-only")),
             _ => Err(Error::new(format!(
                 "link: hard links are not supported on {}",
