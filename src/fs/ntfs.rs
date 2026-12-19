@@ -1498,7 +1498,14 @@ impl Ntfs {
             self.create_index_allocation(dir_rec, entries)?;
             return Ok(());
         }
-        // 3) append to an existing block that still has room
+        // 3) when $INDEX_ALLOCATION already exists, merge and rebuild the
+        // whole index so separators and leaf key ranges stay consistent.
+        if dir_rec.attrs.iter().any(|a| a.kind == ATTR_INDEX_ALLOCATION) {
+            let mut entries = self.flatten_dir_entries(dir_rec)?;
+            entries.push((child_ref, key.to_vec()));
+            return self.rebuild_dir_index(dir_rec.number, &entries);
+        }
+        // Fallback for an allocation without a resident root (should not occur).
         let alloc = dir_rec
             .attrs
             .iter()
@@ -1737,6 +1744,412 @@ impl Ntfs {
         Ok(None)
     }
 
+
+    fn index_name_of_key(key: &[u8]) -> Option<(String, u8)> {
+        if key.len() < 66 {
+            return None;
+        }
+        let nl = key[64] as usize;
+        let ns = key[65];
+        if 66 + nl * 2 > key.len() {
+            return None;
+        }
+        let mut s = String::new();
+        for c in key[66..66 + nl * 2].chunks_exact(2) {
+            s.push(char::from_u32(u16::from_le_bytes([c[0], c[1]]) as u32).unwrap_or('\u{fffd}'));
+        }
+        Some((s, ns))
+    }
+
+    fn flat_sort_key(key: &[u8]) -> (String, u8, Vec<u8>) {
+        let (name, ns) = Self::index_name_of_key(key).unwrap_or_default();
+        (name.to_uppercase(), ns, key.to_vec())
+    }
+
+    /// Collect every real index entry (file_ref, $FILE_NAME key) from a
+    /// directory's resident $INDEX_ROOT and all $INDEX_ALLOCATION INDX blocks.
+    fn flatten_dir_entries(&self, dir: &Record) -> Result<Vec<(u64, Vec<u8>)>> {
+        let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut seen: std::collections::HashSet<(u64, Vec<u8>)> = std::collections::HashSet::new();
+        let root = dir
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_INDEX_ROOT)
+            .ok_or_else(|| Error::new("ntfs: directory has no $INDEX_ROOT"))?;
+        let val = &root.value;
+        if val.len() >= 48 {
+            let eoff = rd_le32(val, 16) as usize;
+            let used = rd_le32(val, 20) as usize;
+            let start = 16usize.saturating_add(eoff);
+            let end = (16usize.saturating_add(used)).min(val.len());
+            let mut p = start;
+            while p + 16 <= end {
+                let elen = rd_le16(val, p + 8) as usize;
+                let klen = rd_le16(val, p + 10) as usize;
+                let flags = rd_le16(val, p + 12);
+                if elen < 16 || p + elen > val.len() {
+                    break;
+                }
+                if flags & 0x2 != 0 {
+                    break;
+                }
+                if klen >= 66 && 16 + klen <= elen {
+                    let file_ref = rd_le64(val, p);
+                    let key = val[p + 16..p + 16 + klen].to_vec();
+                    if seen.insert((file_ref, key.clone())) {
+                        out.push((file_ref, key));
+                    }
+                }
+                p += elen;
+            }
+        }
+        if let Some(alloc) = dir.attrs.iter().find(|a| a.kind == ATTR_INDEX_ALLOCATION) {
+            let data = self.attr_bytes(alloc)?;
+            let bs = self.index_block_size as usize;
+            let block = self.bytes_per_sector as usize;
+            let mut off = 0usize;
+            while bs >= 0x40 && off + bs <= data.len() {
+                let mut blk = data[off..off + bs].to_vec();
+                if &blk[0..4] == b"INDX" {
+                    let usa_off = rd_le16(&blk, 4) as usize;
+                    let usa_cnt = rd_le16(&blk, 6) as usize;
+                    if usa_cnt > 0 && usa_off + usa_cnt * 2 <= blk.len() {
+                        for i in 1..usa_cnt {
+                            let end = i * block;
+                            if end > blk.len() {
+                                break;
+                            }
+                            blk[end - 2] = blk[usa_off + i * 2];
+                            blk[end - 1] = blk[usa_off + i * 2 + 1];
+                        }
+                    }
+                    let eoff = rd_le32(&blk, 0x18) as usize;
+                    let used = rd_le32(&blk, 0x1c) as usize;
+                    let start = 0x18usize.saturating_add(eoff);
+                    let end = (0x18usize.saturating_add(used)).min(blk.len());
+                    let mut p = start;
+                    while p + 16 <= end {
+                        let elen = rd_le16(&blk, p + 8) as usize;
+                        let klen = rd_le16(&blk, p + 10) as usize;
+                        let flags = rd_le16(&blk, p + 12);
+                        if elen < 16 || p + elen > blk.len() {
+                            break;
+                        }
+                        if flags & 0x2 != 0 {
+                            break;
+                        }
+                        if klen >= 66 && 16 + klen <= elen {
+                            let file_ref = rd_le64(&blk, p);
+                            let key = blk[p + 16..p + 16 + klen].to_vec();
+                            if seen.insert((file_ref, key.clone())) {
+                                out.push((file_ref, key));
+                            }
+                        }
+                        p += elen;
+                    }
+                }
+                off += bs;
+            }
+        }
+        Ok(out)
+    }
+
+    fn entry_len(key_len: usize, with_subnode: bool) -> usize {
+        let total = 16 + key_len + if with_subnode { 8 } else { 0 };
+        (total + 7) & !7usize
+    }
+
+    /// Rebuild a directory's index from a flat, sorted list of entries.
+    /// Keeps the existing $INDEX_ALLOCATION cluster set when present and
+    /// writes a valid depth-1 tree: leaf blocks under root separator entries.
+    fn rebuild_dir_index(&self, dir_number: u64, entries: &[(u64, Vec<u8>)]) -> Result<()> {
+        let dir = self.record(dir_number)?;
+        let mut entries = entries.to_vec();
+        entries.sort_by_key(|(_, k)| Self::flat_sort_key(k));
+        let root_attr = dir
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_INDEX_ROOT)
+            .ok_or_else(|| Error::new("ntfs: directory has no $INDEX_ROOT"))?;
+        let old_root_val = root_attr.value.clone();
+        if old_root_val.len() < 32 {
+            return Err(Error::new("ntfs: malformed $INDEX_ROOT"));
+        }
+        let entry_off = rd_le32(&old_root_val, 16) as usize;
+        if entry_off < 8 {
+            return Err(Error::new("ntfs: malformed $INDEX_ROOT entry offset"));
+        }
+        let has_alloc = dir.attrs.iter().any(|a| a.kind == ATTR_INDEX_ALLOCATION);
+        if !has_alloc {
+            // everything must fit in the resident root (plus any free MFT space)
+            let mut body: Vec<u8> = Vec::new();
+            for (fr, key) in &entries {
+                body.extend_from_slice(&index_entry(*fr, key, false, None));
+            }
+            body.extend_from_slice(&index_entry(0, &[], true, None));
+            let raw_now = self.read_mft_bytes(dir_number)?;
+            let used_now = rd_le32(&raw_now, 24) as usize;
+            let rs = self.mft_record_size as usize;
+            const RESERVE: usize = 128;
+            let cap = old_root_val.len() + rs.saturating_sub(used_now + RESERVE);
+            let need = 16 + entry_off + body.len();
+            if need > cap {
+                return Err(Error::new(
+                    "ntfs: directory index is full and has no $INDEX_ALLOCATION",
+                ));
+            }
+            let mut val = old_root_val[..32].to_vec();
+            val.resize(16 + entry_off, 0);
+            let used = entry_off + body.len();
+            val[20..24].copy_from_slice(&(used as u32).to_le_bytes());
+            val[24..28].copy_from_slice(&(used as u32).to_le_bytes());
+            val[28..32].copy_from_slice(&0u32.to_le_bytes());
+            val.extend_from_slice(&body);
+            val.truncate(16 + used);
+            return self.rewrite_attribute(dir_number, ATTR_INDEX_ROOT, &val);
+        }
+        // Reuse the existing $INDEX_ALLOCATION space.
+        let alloc = dir
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_INDEX_ALLOCATION)
+            .cloned()
+            .ok_or_else(|| Error::new("ntfs: missing $INDEX_ALLOCATION"))?;
+        let mut data = self.attr_bytes(&alloc)?;
+        let cs = self.cluster_size as usize;
+        let mut bs = self.index_block_size as usize;
+        if bs < cs {
+            bs = cs;
+        }
+        bs = ((bs + cs - 1) / cs) * cs;
+        let max_blocks = data.len() / bs;
+        if max_blocks == 0 {
+            return Err(Error::new("ntfs: empty $INDEX_ALLOCATION"));
+        }
+        let bps = self.bytes_per_sector as usize;
+        let usa_off = 0x28usize;
+        let usa_cnt = bs / bps + 1;
+        let blk_eoff = ((usa_off + usa_cnt * 2 + 7) & !7usize) - 0x18;
+        let leaf_cap = bs.saturating_sub(0x18 + blk_eoff + 16);
+        let vcn_step = (bs / cs).max(1) as u64;
+        // Pack sorted entries greedily into leaf blocks; entries between two
+        // leaves become root separator entries whose subnode points at the
+        // preceding leaf.
+        let mut leaves: Vec<Vec<(u64, Vec<u8>)>> = Vec::new();
+        let mut root_entries: Vec<((u64, Vec<u8>), u64)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < entries.len() || leaves.is_empty() {
+            let mut leaf: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut used_bytes = 0usize;
+            while idx < entries.len() {
+                let (fr, key) = &entries[idx];
+                let elen = Self::entry_len(key.len(), false);
+                if used_bytes + elen > leaf_cap && !leaf.is_empty() {
+                    break;
+                }
+                if used_bytes + elen > leaf_cap {
+                    return Err(Error::new("ntfs: directory entry does not fit in an INDX block"));
+                }
+                leaf.push((*fr, key.clone()));
+                used_bytes += elen;
+                idx += 1;
+            }
+            let leaf_no = leaves.len();
+            leaves.push(leaf);
+            if idx >= entries.len() {
+                break;
+            }
+            // Put the next entry in the root as a separator; its subnode is
+            // the leaf we just completed.
+            if leaves.len() >= max_blocks {
+                return Err(Error::new(
+                    "ntfs: directory index needs more INDX blocks than allocated",
+                ));
+            }
+            root_entries.push((entries[idx].clone(), (leaf_no as u64) * vcn_step));
+            idx += 1;
+        }
+        if leaves.len() > max_blocks {
+            return Err(Error::new(
+                "ntfs: directory index needs more INDX blocks than allocated",
+            ));
+        }
+        // Build root body and check it fits the MFT record free space.
+        let mut root_body: Vec<u8> = Vec::new();
+        for ((fr, key), vcn) in &root_entries {
+            root_body.extend_from_slice(&index_entry(*fr, key, false, Some(*vcn)));
+        }
+        let last_vcn = ((leaves.len() - 1) as u64) * vcn_step;
+        root_body.extend_from_slice(&index_entry(0, &[], true, Some(last_vcn)));
+        let raw_now = self.read_mft_bytes(dir_number)?;
+        let used_now = rd_le32(&raw_now, 24) as usize;
+        let rs = self.mft_record_size as usize;
+        const RESERVE: usize = 128;
+        let cap = old_root_val.len() + rs.saturating_sub(used_now + RESERVE);
+        let need = 16 + entry_off + root_body.len();
+        if need > cap {
+            return Err(Error::new("ntfs: rebuilt $INDEX_ROOT does not fit in record"));
+        }
+        // Write INDX blocks (fixed-up on disk).
+        for (block_no, leaf) in leaves.iter().enumerate() {
+            let mut blk = vec![0u8; bs];
+            blk[0..4].copy_from_slice(b"INDX");
+            blk[4..6].copy_from_slice(&(usa_off as u16).to_le_bytes());
+            blk[6..8].copy_from_slice(&(usa_cnt as u16).to_le_bytes());
+            blk[0x10..0x18].copy_from_slice(&((block_no as u64 * vcn_step).to_le_bytes()));
+            let mut body: Vec<u8> = Vec::new();
+            for (fr, key) in leaf {
+                body.extend_from_slice(&index_entry(*fr, key, false, None));
+            }
+            body.extend_from_slice(&index_entry(0, &[], true, None));
+            let start = 0x18 + blk_eoff;
+            let used = blk_eoff + body.len();
+            blk[0x18..0x1c].copy_from_slice(&(blk_eoff as u32).to_le_bytes());
+            blk[0x1c..0x20].copy_from_slice(&(used as u32).to_le_bytes());
+            blk[0x20..0x24].copy_from_slice(&((bs - 0x18) as u32).to_le_bytes());
+            blk[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+            blk[start..start + body.len()].copy_from_slice(&body);
+            let usn = [0x01u8, 0x00];
+            blk[usa_off..usa_off + 2].copy_from_slice(&usn);
+            for i in 1..usa_cnt {
+                let end = i * bps;
+                if end > blk.len() {
+                    break;
+                }
+                blk[usa_off + i * 2] = blk[end - 2];
+                blk[usa_off + i * 2 + 1] = blk[end - 1];
+                blk[end - 2..end].copy_from_slice(&usn);
+            }
+            let off = block_no * bs;
+            data[off..off + bs].copy_from_slice(&blk);
+        }
+        // Zero unused blocks and update the named $BITMAP attribute.
+        for block_no in leaves.len()..max_blocks {
+            let off = block_no * bs;
+            for b in &mut data[off..off + bs] {
+                *b = 0;
+            }
+        }
+        self.attr_write(&alloc, 0, &data)?;
+        if let Some(bmp) = dir.attrs.iter().find(|a| a.kind == 0xb0) {
+            let mut bm = bmp.value.clone();
+            let need_b = (max_blocks + 7) / 8;
+            if bm.len() < need_b {
+                bm.resize(need_b, 0);
+            }
+            for b in bm.iter_mut() {
+                *b = 0;
+            }
+            for i in 0..leaves.len() {
+                if i / 8 < bm.len() {
+                    bm[i / 8] |= 1 << (i % 8);
+                }
+            }
+            self.rewrite_attribute(dir_number, 0xb0, &bm)?;
+        }
+        // Write the root with separator entries and END subnode pointer.
+        let mut val = old_root_val[..32].to_vec();
+        val.resize(16 + entry_off, 0);
+        let used = entry_off + root_body.len();
+        val[20..24].copy_from_slice(&(used as u32).to_le_bytes());
+        val[24..28].copy_from_slice(&(used as u32).to_le_bytes());
+        val[28..32].copy_from_slice(&1u32.to_le_bytes());
+        val.extend_from_slice(&root_body);
+        val.truncate(16 + used);
+        self.rewrite_attribute(dir_number, ATTR_INDEX_ROOT, &val)
+    }
+
+    fn dir_entries_without_child(&self, dir: &Record, child_no: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        let mut entries = self.flatten_dir_entries(dir)?;
+        entries.retain(|(fr, _)| (fr & 0x0000_ffff_ffff_ffff) != child_no);
+        Ok(entries)
+    }
+
+    fn free_record_runs(&self, rec: &Record) -> Result<()> {
+        let mut clusters: Vec<u64> = Vec::new();
+        for a in &rec.attrs {
+            if !a.non_resident {
+                continue;
+            }
+            if a.kind != ATTR_DATA && a.kind != ATTR_INDEX_ALLOCATION {
+                continue;
+            }
+            for (lcn, count) in &a.runs {
+                if *lcn == u64::MAX {
+                    continue;
+                }
+                for k in 0..*count {
+                    clusters.push(*lcn + k);
+                }
+            }
+        }
+        if !clusters.is_empty() {
+            self.free_clusters(&clusters)?;
+        }
+        Ok(())
+    }
+
+    fn clear_mft_record_inuse(&self, number: u64) -> Result<()> {
+        let mut raw = self.read_mft_bytes(number)?;
+        let flags = rd_le16(&raw, 22);
+        raw[22..24].copy_from_slice(&(flags & !1u16).to_le_bytes());
+        self.write_record(number, &raw)?;
+        let links = rd_le16(&raw, 18);
+        if links > 0 {
+            raw[18..20].copy_from_slice(&(links - 1).to_le_bytes());
+            self.write_record(number, &raw)?;
+        }
+        self.free_mft_record(number)
+    }
+
+    /// Remove an existing child entry from its parent, freeing its clusters
+    /// and MFT record and rebuilding the parent directory index.
+    fn remove_child_entry(&self, parent: &Record, name: &str, already_in_parent: bool) -> Result<()> {
+        let child = self
+            .find_child(parent, name)?
+            .ok_or_else(|| Error::new(format!("ntfs: {name}: no such file or directory")))?;
+        let rec = self.record(child)?;
+        if rec.is_dir {
+            let items = self.dir_items(&rec)?;
+            if items.iter().any(|it| it.name != ".") {
+                return Err(Error::new(format!("ntfs: {name}: directory not empty")));
+            }
+        }
+        if already_in_parent {
+            let entries = self.dir_entries_without_child(parent, child)?;
+            self.rebuild_dir_index(parent.number, &entries)?;
+        }
+        self.free_record_runs(&rec)?;
+        self.clear_mft_record_inuse(child)?;
+        Ok(())
+    }
+
+    fn rewrite_file_name_attr(&self, number: u64, parent: u64, name: &str) -> Result<()> {
+        let rec = self.record(number)?;
+        let fna = rec
+            .attrs
+            .iter()
+            .find(|a| a.kind == ATTR_FILE_NAME)
+            .ok_or_else(|| Error::new("ntfs: record has no $FILE_NAME"))?;
+        let key = &fna.value;
+        if key.len() < 66 {
+            return Err(Error::new("ntfs: malformed $FILE_NAME"));
+        }
+        let ns = key[65];
+        let mut nk = key[..66].to_vec();
+        nk[0..8].copy_from_slice(&parent.to_le_bytes());
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if units.len() > 255 {
+            return Err(Error::new("ntfs: file name is longer than 255 UTF-16 units"));
+        }
+        nk[64] = units.len() as u8;
+        nk[65] = ns;
+        for u in units {
+            nk.extend_from_slice(&u.to_le_bytes());
+        }
+        self.rewrite_attribute(number, ATTR_FILE_NAME, &nk)
+    }
+
     pub fn create_file(&self, path: &str, data: &[u8]) -> Result<()> {
         self.check_writable()?;
         let (parent, name) = Self::split(path);
@@ -1873,11 +2286,110 @@ impl Ntfs {
 
     pub fn remove(&self, path: &str) -> Result<()> {
         self.check_writable()?;
-        let (parent, _name) = Self::split(path);
-        let _ = parent;
-        Err(Error::new(
-            "ntfs: remove is not supported (deleting entries requires B+tree rebalancing; capabilities().remove == False)",
-        ))
+        let (parent, name) = Self::split(path);
+        if name.is_empty() || path.trim_end_matches('/') == "/" {
+            return Err(Error::new("ntfs: cannot remove the root directory"));
+        }
+        let prent = self.resolve_record(&parent)?;
+        if !prent.is_dir {
+            return Err(Error::new(format!("ntfs: {parent} is not a directory")));
+        }
+        self.remove_child_entry(&prent, &name, true)
+    }
+
+    pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        self.check_writable()?;
+        let (sparent, sname) = Self::split(src);
+        let (dparent, dname) = Self::split(dst);
+        if sname.is_empty() || dname.is_empty()
+            || src.trim_end_matches('/') == "/" || dst.trim_end_matches('/') == "/"
+        {
+            return Err(Error::new("ntfs: cannot rename the root directory"));
+        }
+        if sparent == dparent && sname.eq_ignore_ascii_case(&dname) {
+            return Ok(());
+        }
+        let sp = self.resolve_record(&sparent)?;
+        let dp = self.resolve_record(&dparent)?;
+        if !sp.is_dir || !dp.is_dir {
+            return Err(Error::new("ntfs: rename source or destination parent is not a directory"));
+        }
+        let src_child = self
+            .find_child(&sp, &sname)?
+            .ok_or_else(|| Error::new(format!("ntfs: {src}: no such file or directory")))?;
+        let src_rec = self.record(src_child)?;
+        if src_rec.is_dir {
+            // reject moving a directory into its own subtree
+            let mut cur = dp.number;
+            let mut guard = 0;
+            while cur != 5 && guard < 128 {
+                if cur == src_child {
+                    return Err(Error::new("ntfs: cannot move a directory into itself"));
+                }
+                let r = self.record(cur)?;
+                match self.parent_of(&r) {
+                    Some(p) if p != cur => cur = p,
+                    _ => break,
+                }
+                guard += 1;
+            }
+            if cur == src_child {
+                return Err(Error::new("ntfs: cannot move a directory into itself"));
+            }
+        }
+        // POSIX rename overwrite semantics.
+        if let Some(dst_child) = self.find_child(&dp, &dname)? {
+            if dst_child == src_child {
+                return Ok(());
+            }
+            let drec = self.record(dst_child)?;
+            if drec.is_dir != src_rec.is_dir {
+                return Err(Error::new(
+                    "ntfs: cannot overwrite a directory with a file or a file with a directory",
+                ));
+            }
+            if drec.is_dir {
+                let items = self.dir_items(&drec)?;
+                if items.iter().any(|it| it.name != ".") {
+                    return Err(Error::new("ntfs: destination directory is not empty"));
+                }
+            }
+            // remove destination entry from its parent and free its record
+            self.remove_child_entry(&dp, &dname, true)?;
+        }
+        // Reload parents after any overwrite removed an entry.
+        let sp = self.record(sp.number)?;
+        let dp = self.record(dp.number)?;
+        let (old_fr, old_key) = self
+            .flatten_dir_entries(&sp)?
+            .into_iter()
+            .find(|(fr, _)| (fr & 0x0000_ffff_ffff_ffff) == src_child)
+            .ok_or_else(|| Error::new("ntfs: source directory entry disappeared"))?;
+        let mut new_key = old_key[..66].to_vec();
+        new_key[0..8].copy_from_slice(&dp.number.to_le_bytes());
+        let units: Vec<u16> = dname.encode_utf16().collect();
+        if units.len() > 255 {
+            return Err(Error::new("ntfs: destination name is longer than 255 UTF-16 units"));
+        }
+        new_key[64] = units.len() as u8;
+        for u in units {
+            new_key.extend_from_slice(&u.to_le_bytes());
+        }
+        let file_ref = old_fr;
+        // Rename within the same directory uses one combined rebuild.
+        if sp.number == dp.number {
+            let mut entries = self.dir_entries_without_child(&sp, src_child)?;
+            entries.push((file_ref, new_key));
+            self.rebuild_dir_index(sp.number, &entries)?;
+        } else {
+            let entries = self.dir_entries_without_child(&sp, src_child)?;
+            self.rebuild_dir_index(sp.number, &entries)?;
+            let mut dentries = self.flatten_dir_entries(&dp)?;
+            dentries.push((file_ref, new_key));
+            self.rebuild_dir_index(dp.number, &dentries)?;
+        }
+        self.rewrite_file_name_attr(src_child, dp.number, &dname)?;
+        Ok(())
     }
 }
 

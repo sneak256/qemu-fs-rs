@@ -4,7 +4,7 @@
 
 **A disk image filesystem tool** — read, write and format ext4/FAT/NTFS/EROFS/SquashFS and read APFS *inside* qcow2, raw, vmdk and vhdx images, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
 
-**磁盘镜像文件系统工具**：直接读写和格式化镜像**内部**的文件系统——ext4、FAT、NTFS、EROFS、SquashFS——并可只读解析 APFS——支持 qcow2 / raw / vmdk / vhdx 等容器。**不需要 root，不需要 mount，不需要 FUSE，也不需要 qemu-img。**
+**磁盘镜像文件系统工具**：直接读写和格式化镜像**内部**的文件系统——ext4、FAT、NTFS——并可只读解析 exFAT、EROFS、SquashFS、APFS，同时支持 LVM2 逻辑卷扫描——支持 qcow2 / raw / vmdk / vhdx 等容器。**不需要 root，不需要 mount，不需要 FUSE，也不需要 qemu-img。**
 
 >>> from qemu_fs import open as qopen
 >>> fs = qopen("sdcard.img").filesystem()
@@ -28,8 +28,9 @@ b'ro.product.model=Pixel'
 
 - **12 种镜像格式**：raw、qcow2(v2/v3，压缩簇、扩展 L2、backing 链、快照元数据、簇分配 + 引用计数 + COW 写)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx
 - **分区表**：MBR（含扩展分区链）、GPT（类型名、分区名、GUID）
-- **文件系统读**：FAT12/16/32、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、SquashFS 4.0（gzip/xz/lz4/zstd、fragment、稀疏块、符号链接，只读）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）、APFS（未加密卷：目录、符号链接、xattr、稀疏/多段 extent、多卷容器、带 64 位系统卷 inode 的卷组、sealed 卷、decmpfs 透明压缩；只读）
-- **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除（NTFS 删除除外）；`import_tree` / `extract` 整目录搬运，ext4 透传权限、mtime 与符号链接，不需要 root、不需要 FUSE
+- **文件系统读**：FAT12/16/32、exFAT（多段 UTF-16 文件名、upcase 表、FAT 链与 NoFatChain、ValidDataLength，只读）、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、SquashFS 4.0（gzip/xz/lz4/zstd、fragment、稀疏块、符号链接、`user./trusted./security.` xattr 表，只读）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）、APFS（未加密卷：目录、符号链接、xattr、稀疏/多段 extent、多卷容器、带 64 位系统卷 inode 的卷组、sealed 卷、decmpfs 透明压缩；只读）
+- **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除与重命名（ext4 另支持稀疏截断/扩容、chmod/set_meta、目录跨父级重命名并更新 `..` 与父目录链接数）；`import_tree` / `extract` 整目录搬运，ext4 透传权限、mtime 与符号链接，不需要 root、不需要 FUSE
+- **LVM2 逻辑卷**：从裸 PV 及 MBR/GPT 分区扫描 LVM2 label/MDA 元数据（含环绕 metadata），按 PV UUID 跨盘解析 VG，读取 linear 与单条带（`stripe_count=1`）segment；thin、多条带/RAID 与缺失 PV 会列出但标记 `available=False` 并说明原因。逻辑卷只读（`Image.logical_volumes()` / `LvmVolume`）
 - **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 在首次写入时生成稀疏、原子的 `.bak`；只读镜像回放日志自动在临时副本上做
 - **Python 原生 API**；**可从零格式化 ext4 / FAT12 / FAT16 / FAT32**。命令行工具是独立分发包 [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
 - 纯 Rust 核心，无运行时依赖
@@ -178,15 +179,19 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 | | `.read_sector(n, count=1)` `.read_all()` | 按 512 字节扇区 / 整体读取（≤1 GiB）；`read_sector` 同样严格越界 |
 | | `.write(offset, data)` | 镜像层原始写（qcow2 会做簇分配与 COW） |
 | | `.partitions()` `.slice(offset, length)` | 分区表 / 子视图 |
+| | `.logical_volumes()` `.lvm_volumes()` | 扫描 LVM2 PV 元数据并返回只读 `LvmVolume` 列表；不支持的 segment 会标记 `available=False` 并附 `reason` |
 | | `.filesystem(partition=None, replay=False, force=False, replay_copy=True)` | 打开文件系统；多分区候选时报错，需显式 `partition=N`；只读镜像回放自动用临时副本 |
 | | `.format_fs(fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=False)` | 在整个镜像上原地格式化，返回新的 `Filesystem`；必须可写，已有内容需 `force=True` |
 | `Partition` | `.index` `.scheme` `.kind` `.label` `.start` `.length` `.bootable` `.uuid` | |
 | | `.open()` / `.filesystem()` | 作为独立设备打开 |
+| `LvmVolume` | `.vg` `.name` `.uuid` `.size` `.status` `.available` `.reason` | 从 LVM2 元数据扫描到的逻辑卷，只读 |
+| | `.open()` / `.filesystem()` / `.info()` | 作为原始 `Image` 打开、自动探测其中的文件系统，或返回元数据 |
 | `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_range(path, offset, length)` `.open(path)` `.stream(path, chunk_size)` `.read_text()` `.walk(path, max_depth=2)` | 读取；`read_range`/`open`/`stream` 只取需要的块，大文件不再整读；`walk` 深度只接受 1..32 |
 | | `.streams()` `.read_stream()` `.read_link()` | NTFS ADS / 符号链接目标 |
-| | `.writable()` `.capabilities()` `.supports(op)` | `writable()` 表示当前打开方式可写；`capabilities()` 是格式级逐项支持（`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/xattr/link`）外加 `open_writable`，`supports(op)` 返回单项布尔值 |
+| | `.writable()` `.capabilities()` `.supports(op)` | `writable()` 表示当前打开方式可写；`capabilities()` 是格式级逐项支持（`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/truncate/xattr/link`）外加 `open_writable`，`supports(op)` 返回单项布尔值 |
 | | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | 创建/覆盖；mode/mtime 仅 ext4 持久化，FAT/NTFS 忽略 |
-| | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4；NTFS 报不支持） |
+| | `.remove(path)` / `.unlink(path)` | 删除（FAT/ext4/NTFS；NTFS 会重建目录索引） |
+| | `.rename(src, dst)` `.truncate(path, size)` `.chmod(path, mode)` `.set_meta(path, mode=None, mtime=None)` | 重命名/移动（ext4 带 POSIX 覆盖与子树检查；NTFS 支持文件与目录）、稀疏截断/扩容及权限/mtime 修改（ext4）；NTFS 的 chmod 是空操作，FAT 拒绝 rename/truncate |
 | | `.symlink(path, target, mode=None, mtime=None)` `.import_tree(src_dir, dest=None)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | 目录树 ↔ 镜像；ext4 透传/还原文件、目录、根目录的 mode/mtime，并保留符号链接（FAT/NTFS 无符号链接）。返回值是文件与符号链接数，目录会创建但不计数 |
 | `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.inode64` `.nlink` `.mtime` `.link_target` `.to_dict()` | `mode` 是含类型位的整数；`mtime` 是 UTC 字符串；`inode` 是低 32 位兼容视图，`inode64` 是完整 64 位 inode 号；`nlink` 是硬链接数，ext 与 APFS 提供，FAT/NTFS/EROFS/SquashFS 返回 `None` |
 
@@ -200,6 +205,9 @@ qemu-fs probe disk.qcow2
 qemu-fs info disk.qcow2
 qemu-fs --allow-backing info overlay.qcow2
 qemu-fs partitions disk.img
+qemu-fs lvs vg.img                    # 列出 LVM2 逻辑卷
+qemu-fs lvs vg.img --json
+qemu-fs --lv root ls vg.img /          # 在 LVM2 逻辑卷内操作
 qemu-fs ls disk.img /etc
 qemu-fs ls disk.img:/etc            # same thing, guestfish style
 qemu-fs cat disk.img /etc/hostname
@@ -211,6 +219,11 @@ qemu-fs extract disk.img ./rootfs-chroot --allow-symlinks --allow-absolute-symli
 qemu-fs put disk.img ./host.conf /etc/host.conf --mode 600 --backup
 qemu-fs mkdir disk.img /etc/qemu-fs-demo --mode 755
 qemu-fs link disk.img:/bin/sh /bin/sh.orig
+qemu-fs rename disk.img:/bin/sh.orig /bin/sh.backup
+qemu-fs chmod disk.img:/bin/sh.backup 600
+qemu-fs truncate disk.img:/var/tmp/blob 0
+qemu-fs symlink disk.img:/etc/mtab ../proc/mounts
+qemu-fs readlink disk.img:/etc/mtab
 qemu-fs rm disk.img:/etc/qemu-fs-demo
 qemu-fs setxattr disk.img:/init security.selinux "u:object_r:init_exec:s0" --nul
 qemu-fs getxattr disk.img:/init security.selinux | xxd
@@ -219,9 +232,9 @@ qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs --json ls disk.img /
 ```
 
-每个带路径的命令都接受两种写法：`image path` 与 `image:/path`，两种同时给会直接报错。`stat`/`xattr`/`getxattr` 只读；`put`/`import-tree`/`mkdir`/`rm`/`link`/`setxattr`/`rmxattr` 以可写方式打开镜像。
+每个带路径的命令都接受两种写法：`image path` 与 `image:/path`，两种同时给会直接报错。`stat`/`xattr`/`getxattr`/`readlink`/`lvs` 只读；`put`/`import-tree`/`mkdir`/`rm`/`link`/`rename`/`chmod`/`truncate`/`symlink`/`setxattr`/`rmxattr` 以可写方式打开镜像（LVM2 逻辑卷内的文件系统仍只读）。`lvs` 列出 LVM2 逻辑卷；`--lv NAME`（也可写在子命令之后）按 name 或 `vg/name` 选择逻辑卷，不能与 `--partition` 同时使用。
 
-`put` **默认不复制宿主文件的扩展属性**：源文件带 xattr 时会在 stderr 提示 `not copied`，需要保留（例如 `security.selinux`）就加 `--preserve-xattr`，或用 `--xattr NAME=VALUE` 显式指定。镜像侧的 xattr 由 ext2/3/4（读写）与 APFS（只读）支持，其他格式会报错。
+`put` **默认不复制宿主文件的扩展属性**：源文件带 xattr 时会在 stderr 提示 `not copied`，需要保留（例如 `security.selinux`）就加 `--preserve-xattr`，或用 `--xattr NAME=VALUE` 显式指定。镜像侧的 xattr 由 ext2/3/4（读写）、APFS（只读）与 SquashFS（只读）支持，其他格式会报错。
 
 `mkdir` 不是幂等的：目标已存在会报 `ext already exists`；示例路径请换成镜像里不存在的目录。全局选项 `--json`、`--allow-backing`、`-f/--format` 放在子命令前；`put` / `mkdir` 会以可写方式打开镜像，`extract` 只读。`--backup` 是“一次生成”的语义：`.bak` 已存在时会拒绝再次写入，第二次操作请换一个副本或先移走 `.bak`。`put` 支持 `--mode`（如 `755`）与 `--mtime`（Unix 秒）。
 
@@ -254,18 +267,19 @@ python3 examples/qfs_http.py dual.img --partition 2
 | dmg (UDIF) | ✅ | ✅ plist/blkx | ✅ | raw / zlib / zero / ignored mish 块；虚拟大小取 koly SectorCount；LBA1 的 GPT 不要求扇区 0 有 0x55AA MBR | bzip2/ADC/lzfse 块与分段 DMG 不支持 |
 | parallels | ✅ | ✅ | ✅ | v2/v3 头 | 差异盘不支持 |
 
-分区/文件系统：MBR、GPT、FAT12/16/32、ext2/3/4、NTFS、EROFS、SquashFS、APFS（只读；LVM、exFAT 不在范围内）。
+分区/文件系统：MBR、GPT、FAT12/16/32、exFAT（只读）、ext2/3/4、NTFS、EROFS、SquashFS、APFS（只读），并支持 LVM2 PV 扫描（裸盘与 MBR/GPT 分区；Linux LVM 类型 GUID `e6d6d379-...`）。LVM2 只映射 linear 与单条带（`stripe_count=1`）segment；thin、`stripe_count>1` 的 striped/RAID 与缺失 PV 会列出并标记 `available=False` 及原因。
 
 文件系统读写对照：
 
-| 文件系统 | 读 | 建文件/目录 | 覆盖写 | 删除 | 备注 |
-|---|---|---|---|---|---|
-| FAT12/16/32 | ✅ | ✅ | ✅ | ✅ | 8.3 + LFN、FAT32 FSInfo 维护；无 POSIX mode |
-| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | 需 metadata_csum；extent 树 depth 5；htree 目录写入重建为线性；脏卷先做 jbd2 回放；mode/mtime 透传；xattr 可 list/get/set/remove（含外置块）；硬链接可建可读可删 |
-| NTFS | ✅ | ✅ | ✅ | ❌ | 索引满时新建 INDX 块；删除需 B+ 树再平衡，未实现；创建忽略 mode/mtime |
-| EROFS | ✅ | ❌ | ❌ | ❌ | flat/inline/chunk、compact/extended inode、LZ4 压缩；只读 |
-| SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd、fragment、稀疏块、符号链接；只读，不解析 xattr |
-| APFS | ✅ | ❌ | ❌ | ❌ | 未加密卷；多卷挂在 `/` 下、sealed 卷（无节点头 hashed 目录 + file-extent 树 + integrity metadata）、符号链接、xattr（内嵌 + 数据流）、稀疏/多段 extent、decmpfs 压缩（zlib、plain、LZVN/LZFSE、LZBITMAP）；只读；加密卷会列出但不可用；不支持 Fusion 与快照 |
+| 文件系统 | 读 | 建文件/目录 | 覆盖写 | 删除 | 重命名 | 备注 |
+|---|---|---|---|---|---|---|
+| FAT12/16/32 | ✅ | ✅ | ✅ | ✅ | ❌ | 8.3 + LFN，维护 FAT32 FSInfo；无 POSIX mode；不支持 rename/truncate |
+| exFAT | ✅ | ❌ | ❌ | ❌ | ❌ | 只读；FAT 链与 NoFatChain、upcase 表大小写查找、UTF-16 长文件名、时间戳、ValidDataLength；不支持写入 |
+| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | ✅ | 需 metadata_csum；extent 树 depth 5；htree 目录写入重建为线性；脏卷先做 jbd2 回放；mode/mtime 透传；xattr 可 list/get/set/remove（含外置块）；硬链接；稀疏 truncate/扩容、chmod/set_meta、POSIX 文件/目录 rename |
+| NTFS | ✅ | ✅ | ✅ | ✅ | ✅ | 索引满时新建 INDX 块；删除/重命名会重建目录 B+ 树索引（`$INDEX_ALLOCATION` + `$INDEX_ROOT` + bitmap）；rename 支持文件与目录（空目录覆盖、非空/自嵌套/类型检查）；创建忽略 mode/mtime；不支持 truncate/符号链接 |
+| EROFS | ✅ | ❌ | ❌ | ❌ | ❌ | flat/inline/chunk、compact/extended inode、LZ4 压缩；只读 |
+| SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd、fragment、稀疏块、符号链接；只读；完整解析 xattr 表与 xattr-id 表（basic/extended inode、OOL 值），支持 `listxattr`/`getxattr` |
+| APFS | ✅ | ❌ | ❌ | ❌ | ❌ | 未加密卷；多卷挂在 `/` 下、sealed 卷（无节点头 hashed 目录 + file-extent 树 + integrity metadata）、符号链接、xattr（内嵌 + 数据流）、稀疏/多段 extent、decmpfs 压缩（zlib、plain、LZVN/LZFSE、LZBITMAP）；只读；加密卷会列出但不可用；不支持 Fusion 与快照 |
 
 ## 架构
 
@@ -275,7 +289,8 @@ qemu-fs-rs/
 │   ├── io.rs            # BlockDevice、FileDevice、SubDevice、flock/F_GETLK、字节序工具
 │   ├── format/          # 每个格式一个文件，对照 QEMU block/*.c
 │   ├── partition.rs     # MBR / GPT
-│   ├── fs/              # fat.rs、ext.rs、ext_write.rs、erofs.rs、squashfs.rs、ntfs.rs、apfs.rs、mkfs.rs、mod.rs
+│   ├── lvm.rs           # LVM2 PV/MDA/CRC + 文本 metadata 扫描与 LV 映射
+│   ├── fs/              # fat.rs、exfat.rs、ext.rs、ext_write.rs、erofs.rs、squashfs.rs、ntfs.rs、apfs.rs、mkfs.rs、mod.rs
 │   ├── py.rs            # PyO3 绑定
 │   ├── bin/qemu-fs.rs   # cargo 版 CLI，与 wheel 版同一套子命令（t_cli_bin 直接测它）
 │   └── lib.rs
@@ -293,11 +308,11 @@ qemu-fs-rs/
 ## 测试
 
 ```bash
-python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp
-python3 tests/test_all.py        # 877 passed, 0 failed；PATH 含 fsck.fat 时 890/0
+python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp；exFAT 需 mkfs.exfat（EXFAT_TOOLS）；SquashFS xattr 需 mksquashfs（SQUASHFS_TOOLS）；LVM 夹具为纯 Python 生成
+python3 tests/test_all.py        # 1000 passed, 0 failed with fsck.fat, mkfs.exfat, mksquashfs and ntfsfix available (exFAT and fsck.fat checks skip when absent)
 ```
 
-覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/ext4/NTFS/SquashFS/APFS 读取（跨 extent、跨 runlist、80 项索引目录、SquashFS 四压缩器与 300 项目录、测试生成的 APFS 未封存/封存/多卷/卷组/64 位 inode/Unicode/加密/损坏镜像，含 xattr、符号链接与 decmpfs 压缩、UDIF raw/zlib/ignored 块与无 MBR 的 GPT 分区）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 ext4 单组/多组格式化（1 MiB…4 GiB、1/8/32 块组）、FAT12/16/32 格式化与 2 MiB…256 MiB 自动选型、ext4↔FAT32/EROFS→FAT32 跨格式重写（返回类型、读写、重开、`e2fsck`/`fsck.fat`）、qcow2 原地格式化、`format_fs` 的 force 保护与 `backup` 触发、ext4 xattr 在覆盖写与 inline 转换后的保留、xattr API 的内联/外置块/收缩回内联与旧镜像特性位升级、`link()` 的共享 inode 与拒绝分支、硬链接同 inode 与双名读取、qcow2 backup、`/dev/shm` 空间预检、`overwrite=True` 保留旧目标、ext/EROFS capability，以及既有的 extract 全树预检、宿主链接替换策略、GBK 解码、`create(str)` 友好报错、mode/mtime、严格越界读、双分区、flock、replay 副本与 `.bak` 用例。
+覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/exFAT/ext4/NTFS/SquashFS/APFS 读取（跨 extent、跨 runlist、80 项索引目录、SquashFS 四压缩器与 300 项目录、SquashFS xattr 含二进制/空值/长 OOL 值、测试生成的 APFS 未封存/封存/多卷/卷组/64 位 inode/Unicode/加密/损坏镜像，含 xattr、符号链接与 decmpfs 压缩、UDIF raw/zlib/ignored 块与无 MBR 的 GPT 分区）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，以及本版新增的 SquashFS xattr 表解析、exFAT 只读支持、LVM2 裸盘/MBR/GPT PV 扫描与 LV 映射（含环绕 MDA、thin/striped 不可用原因、LV 内 ext4）、NTFS 删除/重命名与索引重建及 `ntfsfix -n` 校验、ext4 rename/chmod/truncate（含 inline 镜像）与 `e2fsck -fn` 校验，以及 wheel 与 cargo 两套 CLI 的 `lvs`/`--lv`/`rename`/`chmod`/`truncate`/`symlink`/`readlink` 用例。
 
 健壮性：仓库自带三层模糊测试，全部要求“损坏镜像只能报错，不能 panic/越界/超大分配”。
 
@@ -323,7 +338,9 @@ python fuzz/atheris_qemu_fs.py fuzz/corpus
 - **qcow2 的 refcount 表不扩展**：表容量创建时固定，host 簇超出覆盖范围会报 `refcount table is too small`；refcount 块按需分配。快照删除/回滚不支持。
 - **不支持用 QEMU 同时写同一镜像**：本库在打开时用 `flock` + `F_GETLK` 检测已有占用并拒绝，但不会与 QEMU 协同写入；QEMU 在本库打开之后启动仍可能抢到锁，请先关闭 QEMU。
 - **ext4 稀疏文件**：逻辑大小可以大于卷大小，`stat().size` 与 `read_range()` 一致，超出卷的块按零返回；`read_file()` 对超过 1 GiB 的文件会报错，请改用 `read_range()`/`open()`。
-- **SquashFS 边界**：目录流上限 64 MiB；lzma/lzo 压缩在 `open()` 时明确报不支持；`extract()` 只处理普通文件/目录/符号链接，遇到 fifo/设备节点会报错；xattr 表不解析。
+- **SquashFS 边界**：目录流上限 64 MiB；lzma/lzo 压缩在 `open()` 时明确报不支持；`extract()` 只处理普通文件/目录/符号链接，遇到 fifo/设备节点会报错；xattr 只读（`listxattr`/`getxattr`，支持 `user.`/`trusted.`/`security.` 等前缀），每 inode 最多 4096 个属性、单值上限 16 MiB，支持 OOL（out-of-line）值。
+- **exFAT 边界**：只读——写入报 `exfat: filesystem is read-only`。支持目录枚举、UTF-16 多段长文件名、upcase 表大小写不敏感查找、FAT 链与 NoFatChain 连续流、`ValidDataLength < DataLength` 尾部补零、时间戳与只读属性识别；不实现 TexFAT/事务 exFAT、加密与分配位图一致性校验；夹具覆盖 512 字节扇区。
+- **LVM2 边界**：元数据扫描只读，支持整盘 PV 与带 Linux LVM 类型 GUID 的 MBR/GPT 分区；同一 VG 的多个 PV 按规范化 PV UUID 匹配，取元数据 `seqno` 最大的一份。仅映射 linear 与单条带（`stripe_count=1`）segment；thin/thin-pool、`stripe_count>1` 的 striped、RAID/mirror/snapshot/cache 及缺失 PV 在 `logical_volumes()` 中列出并给出 `available=False` 与 `reason`。解析 LVM 文本元数据但不写回；不实现设备映射标签、重复 PV 消歧策略与测试未覆盖的非常规 extent_size。逻辑卷为只读 `BlockDevice` 视图（`LvmVolume.open()` 返回 `Image`，`LvmVolume.filesystem()` 探测其内文件系统）。
 - **APFS 边界**：只读——所有写操作报 `apfs: filesystem is read-only`。加密卷会出现在顶层目录但访问时明确报 `apfs: volume '...' is encrypted; encrypted APFS volumes are not supported`（不尝试解密）。不支持 Fusion 容器与快照。卷组通过“根 inode 恒为 2、内部全程保留完整 64 位 file id”支持（保留系统卷 inode 空间 bit 59；`Entry.inode` 是低 32 位兼容视图，完整值看 `Entry.inode64`）。hashed 目录查找对名字做 Unicode 完整大小写折叠（大小写不敏感卷）与规范 NFD 分解；极少数码点上 Apple 特定版本的 Unicode 表可能不同。`read_file()` 拒绝大于 1 GiB 的文件（改用 `read_range()`）；内联 decmpfs 超过 16 MiB、xattr 数据流超过 64 MiB 会直接报错而不分配。LZVN/LZFSE 解压依赖 `ferrosys-lzfse`，但当前测试生成器只覆盖 zlib、plain 与 LZBITMAP（测试环境没有 LZVN/LZFSE 压缩器）。
 - **流式读取**：`fs.read_range(path, offset, length)` 只取覆盖该范围的块；`with fs.open(path) as f:` 得到 `File`，支持 `read(n)`（默认 1 MiB，内部按 1 MiB 切片）、`seek`/`tell`、`chunks(n)`、迭代与 `stream(path, chunk_size)`。ext4 按 extent（含间接块）定位，FAT 走簇链跳过不相关簇，NTFS 走 $DATA runlist，EROFS 未压缩布局按块直读；EROFS 压缩 inode 与 NTFS 压缩流仍要整文件解码后切片（压缩单元不可独立寻址）。
 - **`read_file()` 仍会物化整文件**，读 3.9 GB `vmlinux` 会占 3.9 GB 内存；`extract()` 目前也是逐文件整读。大文件请用 `open()`/`stream()` 自己写盘。
@@ -340,12 +357,12 @@ python fuzz/atheris_qemu_fs.py fuzz/corpus
 - **`read_text()` 解码是严格的**：`encoding=` 接受任意 Python 编解码器（如 `gbk`），默认 UTF-8；非法字节抛 `UnicodeDecodeError`，不再静默替换成 `�`。
 - **没有上下文管理器**：`with qemu_fs.open(...)` 目前不可用；文件句柄和写锁靠对象释放（CPython 引用计数/GC）。需要确定性释放时显式 `del img` 并 `gc.collect()`。
 - **`create()` / `write_file()` 只接受 bytes-like**：传 `str` 会得到明确 error，请先 `encode()` 或用 `write_text()`。
-- **NTFS 能力不完整**：格式级 `capabilities().remove == False`、`supports("remove")` 返回 False，`remove()` 会明确报“not supported”；但 `capabilities().create/mkdir/write` 为 True，`open_writable` 取决于是否以 `writable=True` 打开。脚本在依赖删除/链接/chmod 前先查 `capabilities()`。
+- **NTFS 写能力**：支持建文件/建目录/覆盖写/删除/重命名（`capabilities().remove/rename == True`）；不支持 `truncate`，`chmod` 是空操作（NTFS 没有 POSIX mode），不支持创建符号链接/硬链接，不写压缩/EFS/reparse 属性。删除/重命名会把目录 B+ 树重建为 depth-1（复用已有 `$INDEX_ALLOCATION` 块；索引超出已分配 INDX 块容量时报错而不是新分配块）。`$FILE_NAME` 的父目录/名称更新作用于主文件名。
 - **replay 副本不含 backing 链**：只读镜像带外部 backing 时，自动副本可能找不到 backing 文件并报错；请先准备完整副本。
 - **加密/差异盘**：qcow2 AES/LUKS 只识别报错；vdi/vpc/vhdx/qed 的 child 盘明确报错；qcow2 backing 最多 8 层且默认关闭。
 - **vmdk** 只支持单文件（monolithicSparse、streamOptimized、flat）；`twoGbMaxExtent*` 不支持。
-- **NTFS 不支持删除**（需要 B+ 树再平衡），也不写压缩/EFS/reparse 属性；EFS 加密流明确报错。
-- **ext4** 要求 `metadata_csum`；加密/casefold 目录不支持；`meta_bg` 卷拒写。
+- **NTFS 删除/重命名限制**：删除/重命名会扁平化并重建目录索引；多硬链接文件只更新主 `$FILE_NAME`，压缩/EFS/reparse 属性仍只读，EFS 加密流明确报错。不支持 `truncate`，替换内容请用 `write_file`。
+- **ext4** 要求 `metadata_csum`；加密/casefold 目录不支持；`meta_bg` 卷拒写。`truncate` 对 extent 文件按尾部释放数据块（合并物理 run 并清零最后部分块）、扩容只更新 `i_size` 形成稀疏区；inline 或非 extent 文件退回整文件重写（inline 文件上限 64 MiB）。`rename` 支持跨父目录的文件和目录（更新 `..` 与父目录 `nlink`，htree 目录降级为线性），带 POSIX 覆盖检查，拒绝把目录移入自身子树。`chmod`/`set_meta` 仅在 ext4 持久化 POSIX mode/mtime；FAT/NTFS 的 chmod 为空操作，不支持的格式会拒绝 truncate 或 rename。
 - **ext4 扩展属性（xattr）**：`listxattr` / `getxattr` / `setxattr` / `removexattr` 支持 `user.` / `trusted.` / `security.` / `system.` 命名空间，值按 4 字节对齐打包，放得下就写 inode body（`128 + i_extra_isize`），放不下自动分配/复用外置 xattr 块并按 `i_blocks` 记账，收缩回去时释放块。`system.data` 是 inline_data 的载体，只保留不暴露；`system.posix_acl_*` 与 `system.data` 共处一 inode 时不做特殊处理（原样读写）。写属性会顺带把 superblock 的 `ext_attr`（compat `0x8`）与 `extra_isize`（ro `0x40`）置位——这两个位缺失时 e2fsprogs 完全不看 inode body 里的属性，早期 `qemu_fs mkfs` 造的镜像就属于这种情况，写入时会自动补齐，主 superblock 与各块组备份一起刷新（备份 GDT 的计数仍是快照语义，`e2fsck -b` 报计数差属预期）。`i_extra_isize=0` 的旧 inode 没有 body 空间，属性一律落到外置块，哪怕只有一个字节也要占一个块。`i_blocks` 由 `recompute_i_blocks()` 统一重算（数据块 + extent 索引块 + 外置 xattr 块）：覆盖写、截断、属性收缩、删除都走同一条路径，不再用 ±8 累加。外置块的 `e_hash` 按 e2fsprogs 的 rotate-left 算法计算（名字 5 位、值按 32 位小端 16 位），`h_hash` 保持 0（块不共享，与 `debugfs` 一致）。
 - **ext4 硬链接**：`link(src, dst)` 可新建，`i_links_count` 同步递增；多个目录项指向同一 inode 时 `stat().inode` 相同，`remove()` 只递减计数，最后一个链接消失才释放数据块。拒绝已存在的目标、目录（`hard links to directories are not supported`）与不存在的源。`Entry.nlink` 直接给出硬链接数（ext 读 `i_links_count`；FAT/NTFS/EROFS/SquashFS 返回 `None`）。FAT 上这两项能力都没有：`xattr: <kind> has no extended attributes (ext2/3/4 only)`、`link: hard links are not supported on <kind>`。
 - **异常、字符串元数据与旧命名**：异常统一为 `RuntimeError`；`info()` 数值字段与 `Entry.mtime` 是字符串；`Entry.mode` 含类型位；`ls`/`list`、`remove`/`unlink`、`readlink`/`read_link` 三对名字并存；`Entry.inode` 只是低 32 位兼容视图，完整 inode 号看 `Entry.inode64`（CLI JSON 同名字段）。

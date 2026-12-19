@@ -8,6 +8,7 @@ fn qemu_fs_ext_opts(replay: bool, force: bool) -> ExtOpenOptions {
     ExtOpenOptions { replay_journal: replay, force }
 }
 use crate::io::{self, BackupDevice, BlockDevice, SubDevice};
+use crate::lvm;
 use crate::partition;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -208,6 +209,65 @@ impl Partition {
         ));
         let k = fs::detect(dev).map_err(err)?;
         Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) })
+    }
+}
+
+
+/// A logical volume discovered by LVM2 metadata scanning.  The volume is
+/// read-only; use `.open()` to get an `Image` view or `.filesystem()` to
+/// auto-detect the filesystem on top of it.
+#[pyclass(module = "qemu_fs")]
+pub struct LvmVolume {
+    #[pyo3(get)]
+    pub vg: String,
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub uuid: String,
+    #[pyo3(get)]
+    pub size: u64,
+    #[pyo3(get)]
+    pub status: Vec<String>,
+    #[pyo3(get)]
+    pub available: bool,
+    #[pyo3(get)]
+    pub reason: Option<String>,
+    inner: lvm::LvmVolume,
+}
+
+#[pymethods]
+impl LvmVolume {
+    fn __repr__(&self) -> String {
+        format!(
+            "<LvmVolume {}/{} size={} available={}>",
+            self.vg, self.name, self.size, self.available
+        )
+    }
+
+    /// Open this logical volume as an independent read-only Image.
+    fn open(&self) -> PyResult<Image> {
+        let dev = self.inner.device().map_err(err)?;
+        Ok(Image {
+            dev,
+            path: format!("lvm://{}/{}", self.vg, self.name),
+            format: "lvm".into(),
+        })
+    }
+
+    /// Auto-detect and open the filesystem inside this logical volume.
+    fn filesystem(&self) -> PyResult<Filesystem> {
+        let dev = self.inner.device().map_err(err)?;
+        let k = fs::detect(dev).map_err(err)?;
+        Ok(Filesystem { kind_name: k.kind().to_string(), fs: std::sync::Arc::new(k) })
+    }
+
+    /// Format-specific metadata as a dict.
+    fn info(&self, py: Python) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        for (k, v) in self.inner.describe() {
+            d.set_item(k, v)?;
+        }
+        Ok(d.unbind())
     }
 }
 
@@ -591,6 +651,29 @@ impl Filesystem {
         self.fs.mkdir_with(path, mode, mtime).map_err(err)
     }
 
+    /// Rename or move a file/directory. Supports overwrite semantics where
+    /// the filesystem provides them (ext4, NTFS).
+    fn rename(&self, src: &str, dst: &str) -> PyResult<()> {
+        self.fs.rename(src, dst).map_err(err)
+    }
+
+    /// Truncate or extend a regular file (ext4 currently; sparse on grow).
+    fn truncate(&self, path: &str, size: u64) -> PyResult<()> {
+        self.fs.truncate(path, size).map_err(err)
+    }
+
+    /// Set permission bits and/or mtime.  `mode` accepts rwx bits such as
+    /// 0o755; only ext stores them. `mtime` is Unix seconds.
+    #[pyo3(signature = (path, mode=None, mtime=None))]
+    fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> PyResult<()> {
+        self.fs.set_meta(path, mode, mtime).map_err(err)
+    }
+
+    /// Change POSIX permission bits (ext only; a no-op on FAT/NTFS).
+    fn chmod(&self, path: &str, mode: u16) -> PyResult<()> {
+        self.fs.chmod(path, mode).map_err(err)
+    }
+
     /// Remove a file or an empty directory.
     fn remove(&self, path: &str) -> PyResult<()> {
         self.fs.remove(path).map_err(err)
@@ -792,6 +875,30 @@ impl Image {
                 parent: self.dev.clone(),
             })
             .collect()
+    }
+
+    /// Scan for LVM2 physical volumes (on the whole image or on MBR/GPT
+    /// partitions) and return their logical volumes.
+    fn logical_volumes(&self) -> PyResult<Vec<LvmVolume>> {
+        let vols = lvm::scan(&self.dev).map_err(err)?;
+        Ok(vols
+            .into_iter()
+            .map(|inner| LvmVolume {
+                vg: inner.vg.clone(),
+                name: inner.name.clone(),
+                uuid: inner.uuid.clone(),
+                size: inner.size,
+                status: inner.status.clone(),
+                available: inner.available(),
+                reason: inner.reason().map(|s| s.to_string()),
+                inner,
+            })
+            .collect())
+    }
+
+    /// Alias for `logical_volumes()`.
+    fn lvm_volumes(&self) -> PyResult<Vec<LvmVolume>> {
+        self.logical_volumes()
     }
 
     /// Open a filesystem. With no argument, the whole image is used when it
@@ -1097,6 +1204,7 @@ fn open_memory(data: &Bound<'_, PyAny>) -> PyResult<Image> {
 fn qemu_fs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Image>()?;
     m.add_class::<Partition>()?;
+    m.add_class::<LvmVolume>()?;
     m.add_class::<Filesystem>()?;
     m.add_class::<Entry>()?;
     m.add_class::<File>()?;

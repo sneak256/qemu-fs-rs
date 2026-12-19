@@ -1697,6 +1697,330 @@ impl Ext {
         Ok(())
     }
 
+
+    fn extent_runs(&self, inode: &[u8]) -> Result<Vec<(u64, u64, u64)>> {
+        let mut out: Vec<(u64, u64, u64)> = Vec::new();
+        if rd_le32(inode, 32) & EXT4_EXTENTS_FL != 0 {
+            self.walk_extent_node(&inode[40..100], &mut out, 0)?;
+        } else {
+            let size = self.inode_size(inode);
+            let bs = self.block_size as u64;
+            let nblocks = (size + bs - 1) / bs;
+            if nblocks > 65536 {
+                return Err(Error::new(
+                    "ext: truncate of a large non-extent file is not supported",
+                ));
+            }
+            for l in 0..nblocks {
+                if let Some(p) = self.block_map(inode, l)? {
+                    match out.last_mut() {
+                        Some((ll, pp, cnt)) if *ll + *cnt == l && *pp + *cnt == p => *cnt += 1,
+                        _ => out.push((l, p, 1)),
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        Ok(out)
+    }
+
+    fn walk_extent_node(&self, node: &[u8], out: &mut Vec<(u64, u64, u64)>, depth: usize) -> Result<()> {
+        if depth > 8 || node.len() < 12 {
+            return Err(Error::new("ext: extent tree too deep"));
+        }
+        if rd_le16(node, 0) != 0xf30a {
+            return Err(Error::new("ext: bad extent header"));
+        }
+        let entries = rd_le16(node, 2) as usize;
+        let level = rd_le16(node, 6);
+        for i in 0..entries {
+            let o = 12 + i * 12;
+            if o + 12 > node.len() {
+                break;
+            }
+            if level == 0 {
+                let logical = rd_le32(node, o) as u64;
+                let len = (rd_le16(node, o + 4) & 0x7fff) as u64;
+                let phys = ((rd_le16(node, o + 6) as u64) << 32) | rd_le32(node, o + 8) as u64;
+                if len > 0 {
+                    out.push((logical, phys, len));
+                }
+            } else {
+                let child = ((rd_le16(node, o + 8) as u64) << 32) | rd_le32(node, o + 4) as u64;
+                let blk = self.read_block(child)?;
+                self.walk_extent_node(&blk, out, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Truncate or extend a regular file without reading its whole content.
+    /// Shrinking rewrites the extent tree and frees only the blocks past the
+    /// new end; growing updates i_size and leaves the new range sparse.
+    pub fn truncate(&self, path: &str, new_size: u64) -> Result<()> {
+        self.check_writable()?;
+        let ino = self.resolve_ino(path)?;
+        let mut raw = self.inode_raw(ino)?;
+        let mode = rd_le16(&raw, 0) & S_IFMT;
+        if mode != S_IFREG {
+            return Err(Error::new("ext: truncate only supports regular files"));
+        }
+        let old_size = self.inode_size(&raw);
+        if new_size == old_size {
+            return Ok(());
+        }
+        let bs = self.block_size as u64;
+        let inline = rd_le32(&raw, 32) & 0x1000_0000 != 0;
+        if inline {
+            if new_size > 64 << 20 {
+                return Err(Error::new("ext: inline file cannot grow past 64 MiB"));
+            }
+            let mut data = self.inode_data(&raw)?;
+            data.resize(new_size as usize, 0);
+            self.write_data(ino, &mut raw, &data)?;
+            return Ok(());
+        }
+        if rd_le32(&raw, 32) & EXT4_EXTENTS_FL == 0 {
+            if new_size > 64 << 20 || old_size > 64 << 20 {
+                return Err(Error::new(
+                    "ext: truncate of a large non-extent file is not supported",
+                ));
+            }
+            let mut data = self.inode_data(&raw)?;
+            data.resize(new_size as usize, 0);
+            self.write_data(ino, &mut raw, &data)?;
+            return Ok(());
+        }
+        if new_size < old_size {
+            let runs = self.extent_runs(&raw)?;
+            let old_meta = self.extent_meta_blocks(&raw)?;
+            let new_blocks = (new_size + bs - 1) / bs;
+            let mut kept: Vec<(u64, u64)> = Vec::new(); // (physical start, count)
+            let mut kept_count = 0u64;
+            for (logical, phys, len) in &runs {
+                if *logical >= new_blocks {
+                    continue;
+                }
+                let take = (new_blocks - *logical).min(*len);
+                if take == 0 {
+                    continue;
+                }
+                match kept.last_mut() {
+                    Some((p, c)) if *p + *c == *phys => *c += take,
+                    _ => kept.push((*phys, take)),
+                }
+                kept_count += take;
+            }
+            // Zero bytes after new_size inside the final kept block.
+            let tail_off = (new_size % bs) as usize;
+            if tail_off != 0 && new_blocks > 0 {
+                let last_l = new_blocks - 1;
+                for (logical, phys, len) in &runs {
+                    if last_l >= *logical && last_l < *logical + *len {
+                        let pb = phys + (last_l - *logical);
+                        let mut blk = self.read_block(pb)?;
+                        for b in &mut blk[tail_off..] {
+                            *b = 0;
+                        }
+                        self.write_block(pb, &blk)?;
+                        break;
+                    }
+                }
+            }
+            let sectors = kept_count * bs / 512;
+            self.set_extents(ino, &mut raw, &kept, new_size, sectors)?;
+            let t = now();
+            raw[8..12].copy_from_slice(&t.to_le_bytes());
+            raw[12..16].copy_from_slice(&t.to_le_bytes());
+            raw[16..20].copy_from_slice(&t.to_le_bytes());
+            self.write_inode(ino, &mut raw)?;
+            let mut kept_set = std::collections::HashSet::new();
+            for (p, c) in &kept {
+                for k in 0..*c {
+                    kept_set.insert(*p + k);
+                }
+            }
+            let mut to_free: Vec<u64> = Vec::new();
+            for (_, phys, len) in &runs {
+                for k in 0..*len {
+                    let b = phys + k;
+                    if !kept_set.contains(&b) {
+                        to_free.push(b);
+                    }
+                }
+            }
+            self.free_blocks(&to_free)?;
+            if !old_meta.is_empty() {
+                self.free_blocks(&old_meta)?;
+            }
+            return Ok(());
+        }
+        // Grow: extend i_size only; beyond the old EOF reads as holes/zeros.
+        let tail_off = (old_size % bs) as usize;
+        if tail_off != 0 {
+            let last_l = old_size / bs;
+            if let Some(pb) = self.block_map(&raw, last_l)? {
+                let mut blk = self.read_block(pb)?;
+                for b in &mut blk[tail_off..] {
+                    *b = 0;
+                }
+                self.write_block(pb, &blk)?;
+            }
+        }
+        raw[4..8].copy_from_slice(&(new_size as u32).to_le_bytes());
+        raw[108..112].copy_from_slice(&((new_size >> 32) as u32).to_le_bytes());
+        let t = now();
+        raw[8..12].copy_from_slice(&t.to_le_bytes());
+        raw[12..16].copy_from_slice(&t.to_le_bytes());
+        raw[16..20].copy_from_slice(&t.to_le_bytes());
+        self.write_inode(ino, &mut raw)
+    }
+
+    fn dir_set_dotdot(&self, dir_ino: u32, new_parent: u32) -> Result<()> {
+        let (mut raw, data) = self.read_dir(dir_ino)?;
+        let bs = self.block_size as usize;
+        if rd_le32(&raw, 32) & 0x1000 != 0 {
+            let list = self.dir_list(&data);
+            let mut ents: Vec<(String, u32, u8)> = list
+                .into_iter()
+                .filter(|(n, _, _)| n != "." && n != "..")
+                .collect();
+            let mut all: Vec<(String, u32, u8)> = vec![
+                (".".to_string(), dir_ino, 2),
+                ("..".to_string(), new_parent, 2),
+            ];
+            all.append(&mut ents);
+            let mut packed = self.pack_dir(dir_ino, &all)?;
+            let nblocks = packed.len() / bs;
+            for b in 0..nblocks {
+                let mut blk = packed[b * bs..(b + 1) * bs].to_vec();
+                self.dir_tail_fix(dir_ino, &mut blk)?;
+                packed[b * bs..(b + 1) * bs].copy_from_slice(&blk);
+            }
+            let flags = rd_le32(&raw, 32) & !0x1000;
+            raw[32..36].copy_from_slice(&flags.to_le_bytes());
+            return self.write_data(dir_ino, &mut raw, &packed);
+        }
+        let mut data = data;
+        let mut found = false;
+        let nblocks = data.len() / bs;
+        for b in 0..nblocks {
+            let base = b * bs;
+            let mut pos = base;
+            while pos + 8 <= base + bs {
+                let rec = rd_le16(&data, pos + 4) as usize;
+                if rec < 8 || pos + rec > base + bs {
+                    break;
+                }
+                let nlen = data[pos + 6] as usize;
+                if pos + 8 + nlen <= data.len() && &data[pos + 8..pos + 8 + nlen] == b".." {
+                    data[pos..pos + 4].copy_from_slice(&new_parent.to_le_bytes());
+                    found = true;
+                    break;
+                }
+                pos += rec;
+            }
+            if found {
+                break;
+            }
+        }
+        if !found {
+            return Err(Error::new("ext: directory has no '..' entry"));
+        }
+        for b in 0..nblocks {
+            let mut blk = data[b * bs..(b + 1) * bs].to_vec();
+            self.dir_tail_fix(dir_ino, &mut blk)?;
+            data[b * bs..(b + 1) * bs].copy_from_slice(&blk);
+        }
+        self.write_data(dir_ino, &mut raw, &data)
+    }
+
+    pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        self.check_writable()?;
+        let (sparent, sname) = Self::split(src);
+        let (dparent, dname) = Self::split(dst);
+        Self::check_name(&sname)?;
+        Self::check_name(&dname)?;
+        if sname.is_empty() || dname.is_empty() {
+            return Err(Error::new("ext: cannot rename the root directory"));
+        }
+        let spino = self.resolve_ino(&sparent)?;
+        let dpino = self.resolve_ino(&dparent)?;
+        let sino = self
+            .lookup(spino, &sname)?
+            .ok_or_else(|| Error::new(format!("ext: not found: {src}")))?;
+        if spino == dpino && sname == dname {
+            return Ok(());
+        }
+        let mut sraw = self.inode_raw(sino)?;
+        let smode = rd_le16(&sraw, 0);
+        let is_dir = smode & S_IFDIR != 0;
+        if let Some(dino) = self.lookup(dpino, &dname)? {
+            if dino == sino {
+                return Ok(());
+            }
+            let draw = self.inode_raw(dino)?;
+            let d_is_dir = rd_le16(&draw, 0) & S_IFDIR != 0;
+            if d_is_dir != is_dir {
+                return Err(Error::new(
+                    "ext: cannot overwrite a directory with a file or a file with a directory",
+                ));
+            }
+            self.remove(dst)?;
+        }
+        if is_dir {
+            // Reject moving a directory into its own subtree.
+            let mut cur = dpino;
+            let mut guard = 0;
+            while cur != 2 && guard < 100000 {
+                if cur == sino {
+                    return Err(Error::new("ext: cannot move a directory into itself"));
+                }
+                match self.lookup(cur, "..")? {
+                    Some(p) if p != cur => cur = p,
+                    _ => break,
+                }
+                guard += 1;
+            }
+            if cur == sino || dpino == sino {
+                return Err(Error::new("ext: cannot move a directory into itself"));
+            }
+        }
+        let ftype: u8 = match smode & S_IFMT {
+            0x4000 => 2,
+            0x8000 => 1,
+            0xa000 => 7,
+            0x2000 => 3,
+            0x6000 => 4,
+            0x1000 => 5,
+            0xc000 => 6,
+            _ => 0,
+        };
+        // Insert the destination first so a failure leaves the source intact.
+        self.dir_insert(dpino, &dname, sino, ftype)?;
+        let rem = self.dir_remove(spino, &sname);
+        if let Err(e) = rem {
+            let _ = self.dir_remove(dpino, &dname);
+            return Err(e);
+        }
+        if is_dir && spino != dpino {
+            self.dir_set_dotdot(sino, dpino)?;
+            let mut oraw = self.inode_raw(spino)?;
+            let old_links = rd_le16(&oraw, 26).saturating_sub(1);
+            oraw[26..28].copy_from_slice(&old_links.to_le_bytes());
+            self.write_inode(spino, &mut oraw)?;
+            let mut nraw = self.inode_raw(dpino)?;
+            let new_links = rd_le16(&nraw, 26).saturating_add(1);
+            nraw[26..28].copy_from_slice(&new_links.to_le_bytes());
+            self.write_inode(dpino, &mut nraw)?;
+        }
+        sraw = self.inode_raw(sino)?;
+        let t = now();
+        sraw[12..16].copy_from_slice(&t.to_le_bytes());
+        self.write_inode(sino, &mut sraw)?;
+        Ok(())
+    }
+
     // ---- extended attributes (ext4) -------------------------------------
     //
     // Layout is the ext4 one: a 4-byte 0xEA020000 header at

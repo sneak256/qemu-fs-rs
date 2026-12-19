@@ -14,7 +14,11 @@ use std::sync::{Arc, Mutex};
 const MAGIC: u32 = 0x7371_7368; // "hsqs"
 const META_MAX: usize = 8192;
 const INVALID_FRAG: u32 = 0xffff_ffff;
+const INVALID_XATTR: u32 = 0xffff_ffff;
 const NO_TABLE: u64 = u64::MAX;
+const XATTR_VALUE_OOL: u16 = 0x0100;
+const MAX_XATTR_COUNT: u32 = 4096;
+const MAX_XATTR_VALUE: usize = 16 << 20;
 const BLOCK_UNCOMPRESSED: u32 = 0x0100_0000;
 const BLOCK_SIZE_MASK: u32 = 0x00ff_ffff;
 
@@ -28,6 +32,9 @@ pub struct Squashfs {
     #[allow(dead_code)]
     ids: Vec<u32>,
     frags: Vec<(u64, u32)>,
+    xattr_table: u64,
+    xattr_id_table: u64,
+    xattr_count: u32,
     meta: Mutex<HashMap<u64, Arc<Vec<u8>>>>,
 }
 
@@ -47,6 +54,7 @@ struct Inode {
     dir_off: u16,
     dir_size: u32,
     target: Option<Vec<u8>>,
+    xattr: u32,
 }
 
 struct DirEnt {
@@ -72,6 +80,7 @@ impl Squashfs {
         let bytes_used = rd_le64(&sb, 40);
         let id_table = rd_le64(&sb, 48);
         let inode_table = rd_le64(&sb, 64);
+        let xattr_id_table = rd_le64(&sb, 56);
         let dir_table = rd_le64(&sb, 72);
         let frag_table = rd_le64(&sb, 80);
 
@@ -119,6 +128,9 @@ impl Squashfs {
             root_ref,
             ids: Vec::new(),
             frags: Vec::new(),
+            xattr_table: 0,
+            xattr_id_table: 0,
+            xattr_count: 0,
             meta: Mutex::new(HashMap::new()),
         };
         let ids = s.read_ids(id_table, no_ids)?;
@@ -127,7 +139,33 @@ impl Squashfs {
         } else {
             s.read_frags(frag_table, frag_count)?
         };
-        Ok(Squashfs { ids, frags, ..s })
+        let (xattr_table, xattr_count) = if xattr_id_table == NO_TABLE {
+            (0, 0)
+        } else {
+            if xattr_id_table >= s.dev.size() {
+                return Err(Error::new("squashfs: xattr id table points outside the image"));
+            }
+            let hdr = read_vec(&*s.dev, xattr_id_table, 16)?;
+            let table = rd_le64(&hdr, 0);
+            let count = rd_le32(&hdr, 8);
+            if count > 1 << 20 {
+                return Err(Error::new(format!(
+                    "squashfs: implausible xattr id count {count}"
+                )));
+            }
+            if count > 0 && (table == NO_TABLE || table >= s.dev.size()) {
+                return Err(Error::new("squashfs: xattr table points outside the image"));
+            }
+            (table, count)
+        };
+        Ok(Squashfs {
+            ids,
+            frags,
+            xattr_table,
+            xattr_id_table,
+            xattr_count,
+            ..s
+        })
     }
 
     pub fn kind(&self) -> &'static str {
@@ -149,6 +187,7 @@ impl Squashfs {
             ("compression".into(), format!("{comp} ({})", self.compression)),
             ("fragments".into(), self.frags.len().to_string()),
             ("ids".into(), self.ids.len().to_string()),
+            ("xattrs".into(), self.xattr_count.to_string()),
         ]
     }
 
@@ -242,6 +281,7 @@ impl Squashfs {
             dir_off: 0,
             dir_size: 0,
             target: None,
+            xattr: INVALID_XATTR,
         };
         match itype {
             1 => {
@@ -252,6 +292,7 @@ impl Squashfs {
             8 => {
                 let b = self.meta_read(self.inode_table, block, off + 16, 24)?;
                 i.dir_start = rd_le32(&b, 8);
+                i.xattr = rd_le32(&b, 20);
                 i.sys_dir_size(rd_le32(&b, 4), rd_le16(&b, 18));
             }
             2 => {
@@ -268,6 +309,7 @@ impl Squashfs {
                 i.size = rd_le64(&b, 8);
                 i.frag = rd_le32(&b, 28);
                 i.frag_off = rd_le32(&b, 32);
+                i.xattr = rd_le32(&b, 36);
                 self.read_block_list(&mut i, block, off + 56)?;
             }
             3 | 10 => {
@@ -279,8 +321,20 @@ impl Squashfs {
                 let t = self.meta_read(self.inode_table, block, off + 24, tsize)?;
                 i.size = tsize as u64;
                 i.target = Some(t);
+                if itype == 10 {
+                    let x = self.meta_read(self.inode_table, block, off + 24 + tsize, 4)?;
+                    i.xattr = rd_le32(&x, 0);
+                }
             }
-            4 | 5 | 6 | 7 | 11 | 12 | 13 | 14 => {}
+            4 | 5 | 6 | 7 => {}
+            11 | 12 => {
+                let b = self.meta_read(self.inode_table, block, off + 16, 12)?;
+                i.xattr = rd_le32(&b, 8);
+            }
+            13 | 14 => {
+                let b = self.meta_read(self.inode_table, block, off + 16, 8)?;
+                i.xattr = rd_le32(&b, 4);
+            }
             other => {
                 return Err(Error::new(format!(
                     "squashfs: unsupported inode type {other}"
@@ -499,6 +553,110 @@ impl Squashfs {
         Ok(data[off..].to_vec())
     }
 
+    fn xattr_id(&self, index: u32) -> Result<(u64, u32, u32)> {
+        if self.xattr_table == 0 || index >= self.xattr_count {
+            return Err(Error::new(format!(
+                "squashfs: xattr index {index} out of range (have {})",
+                self.xattr_count
+            )));
+        }
+        let entries_per_block = META_MAX / 16;
+        let block_idx = index as usize / entries_per_block;
+        let in_block = (index as usize % entries_per_block) * 16;
+        let ptr_off = self.xattr_id_table + 16 + (block_idx as u64) * 8;
+        let ptr = read_vec(&*self.dev, ptr_off, 8)?;
+        let block_abs = rd_le64(&ptr, 0);
+        let (blk, _) = self.raw_meta(block_abs)?;
+        if in_block + 16 > blk.len() {
+            return Err(Error::new("squashfs: truncated xattr id entry"));
+        }
+        let e = &blk[in_block..in_block + 16];
+        let count = rd_le32(e, 8);
+        let size = rd_le32(e, 12);
+        if count as usize > MAX_XATTR_COUNT as usize || size as usize > MAX_XATTR_VALUE * 4 {
+            return Err(Error::new("squashfs: implausible xattr list size"));
+        }
+        Ok((rd_le64(e, 0), count, size))
+    }
+
+    fn parse_xattr_entries(&self, r: u64, count: u32) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut cur = MetaCursor::new(self, self.xattr_table, r >> 16, (r & 0xffff) as usize)?;
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let h = cur.read(4)?;
+            let typ = rd_le16(&h, 0);
+            let nlen = rd_le16(&h, 2) as usize;
+            if nlen == 0 || nlen > 1024 {
+                return Err(Error::new("squashfs: bad xattr name length"));
+            }
+            let name = cur.read(nlen)?;
+            let val = if typ & XATTR_VALUE_OOL != 0 {
+                let hdr = cur.read(4)?;
+                let vsize = rd_le32(&hdr, 0) as usize;
+                if vsize != 8 {
+                    return Err(Error::new("squashfs: bad out-of-line xattr reference"));
+                }
+                let refb = cur.read(8)?;
+                let or = rd_le64(&refb, 0);
+                let hdr = self.meta_read(self.xattr_table, or >> 16, (or & 0xffff) as usize, 4)?;
+                let vsize = rd_le32(&hdr, 0) as usize;
+                if vsize > MAX_XATTR_VALUE {
+                    return Err(Error::new("squashfs: xattr value too large"));
+                }
+                self.meta_read(self.xattr_table, or >> 16, (or & 0xffff) as usize + 4, vsize)?
+            } else {
+                let hdr = cur.read(4)?;
+                let vsize = rd_le32(&hdr, 0) as usize;
+                if vsize > MAX_XATTR_VALUE {
+                    return Err(Error::new("squashfs: xattr value too large"));
+                }
+                cur.read(vsize)?
+            };
+            let prefix = match typ & 0xff {
+                0 => "user.",
+                1 => "trusted.",
+                2 => "security.",
+                _ => continue,
+            };
+            let mut full = String::from(prefix);
+            full.push_str(&String::from_utf8_lossy(&name));
+            out.push((full, val));
+        }
+        Ok(out)
+    }
+
+    fn xattrs_for_inode(&self, inode: &Inode) -> Result<Vec<(String, Vec<u8>)>> {
+        if inode.xattr == INVALID_XATTR || self.xattr_table == 0 {
+            return Ok(Vec::new());
+        }
+        let (r, count, _size) = self.xattr_id(inode.xattr)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.parse_xattr_entries(r, count)
+    }
+
+    pub fn list_xattr(&self, path: &str) -> Result<Vec<String>> {
+        let (_, inode) = self.walk(path)?;
+        Ok(self
+            .xattrs_for_inode(&inode)?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect())
+    }
+
+    pub fn get_xattr(&self, path: &str, name: &str) -> Result<Vec<u8>> {
+        let (_, inode) = self.walk(path)?;
+        for (n, v) in self.xattrs_for_inode(&inode)? {
+            if n == name {
+                return Ok(v);
+            }
+        }
+        Err(Error::new(format!(
+            "squashfs: xattr {name:?} not found on {path}"
+        )))
+    }
+
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         let (_, inode) = self.walk(path)?;
         let size = inode.size as usize;
@@ -613,6 +771,53 @@ fn unified(i: &Inode) -> UnifiedEntry {
             .as_ref()
             .map(|t| String::from_utf8_lossy(t).into_owned()),
         nlink: None,
+    }
+}
+
+struct MetaCursor<'a> {
+    s: &'a Squashfs,
+    abs: u64,
+    off: usize,
+}
+
+impl<'a> MetaCursor<'a> {
+    fn new(s: &'a Squashfs, base: u64, block: u64, off: usize) -> Result<Self> {
+        let abs = base
+            .checked_add(block)
+            .ok_or_else(|| Error::new("squashfs: bad metadata offset"))?;
+        if abs >= s.dev.size() {
+            return Err(Error::new("squashfs: metadata cursor outside the image"));
+        }
+        Ok(MetaCursor { s, abs, off })
+    }
+
+    fn read(&mut self, mut len: usize) -> Result<Vec<u8>> {
+        if len > MAX_XATTR_VALUE {
+            return Err(Error::new("squashfs: metadata read too large"));
+        }
+        let mut out = Vec::with_capacity(len.min(1 << 16));
+        while len > 0 {
+            let blk = self.s.meta_block(self.abs)?;
+            if self.off >= blk.len() {
+                if blk.len() < META_MAX {
+                    return Err(Error::new("squashfs: truncated metadata stream"));
+                }
+                self.off -= blk.len();
+                self.abs = self.s.next_meta(self.abs)?;
+                continue;
+            }
+            let take = (blk.len() - self.off).min(len);
+            out.extend_from_slice(&blk[self.off..self.off + take]);
+            self.off += take;
+            len -= take;
+            if self.off >= blk.len() {
+                if len > 0 {
+                    self.abs = self.s.next_meta(self.abs)?;
+                    self.off = 0;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

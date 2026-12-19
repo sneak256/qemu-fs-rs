@@ -12,6 +12,7 @@ pub mod format;
 pub mod fuzz;
 pub mod fs;
 pub mod io;
+pub mod lvm;
 pub mod partition;
 
 #[cfg(feature = "pyo3")]

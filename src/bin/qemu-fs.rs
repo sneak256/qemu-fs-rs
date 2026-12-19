@@ -13,6 +13,7 @@
 
 use qemu_fs::format;
 use qemu_fs::fs;
+use qemu_fs::lvm;
 use qemu_fs::io::SubDevice;
 use qemu_fs::partition;
 use std::process::ExitCode;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 fn usage() -> ExitCode {
     eprintln!(
         "qemu-fs - read, write and format the filesystems inside disk images\n\
-         (ext4/FAT/NTFS/EROFS/SquashFS/APFS in qcow2, raw, vmdk, vhdx; APFS read-only; no root, no mount, no FUSE)\n\
+         (ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS in qcow2, raw, vmdk, vhdx; exFAT/EROFS/SquashFS/APFS read-only; LVM2 scan; no root, no mount, no FUSE)\n\
          \n\
          usage: qemu-fs <command> [args]\n\
          \n\
@@ -31,6 +32,7 @@ fn usage() -> ExitCode {
          \x20 probe <file>                     list candidate formats\n\
          \x20 info <file>                      format metadata\n\
          \x20 partitions <file>                MBR/GPT partition table\n\
+         \x20 lvs <file>                       list LVM2 logical volumes\n\
          \x20 fsinfo <file[:path]>             filesystem superblock metadata\n\
          \x20 ls <file[:path]>                 list a directory\n\
          \x20 stat <file:/path>                inode, nlink, mode, xattrs\n\
@@ -46,6 +48,11 @@ fn usage() -> ExitCode {
          \x20 mkdir <file:/path> [--mode 755]  create a directory\n\
          \x20 rm <file:/path>                  remove a file or empty directory\n\
          \x20 link <file:/src> <dst>           create a hard link\n\
+         \x20 rename <file:/src> <dst>         rename or move a file/directory\n\
+         \x20 chmod <file:/path> <mode>        change permission bits (octal)\n\
+         \x20 truncate <file:/path> <size>     truncate or sparsely extend a file\n\
+         \x20 symlink <file:/link> <target>    create a symbolic link\n\
+         \x20 readlink <file:/path>            print a symbolic link target\n\
          \x20 setxattr <file:/path> <name> <value>   set an xattr (--nul, --hex)\n\
          \x20 rmxattr <file:/path> <name>      remove an xattr\n\
          \x20 mkfs <file> <ext4|fat|fat12|fat16|fat32>  format a raw image\n\
@@ -60,6 +67,7 @@ fn usage() -> ExitCode {
          \x20 --version        print the version\n\
          \x20 --format F       force image format\n\
          \x20 --partition N    operate inside partition N\n\
+         \x20 --lv NAME        operate inside LVM2 logical volume NAME (or vg/name)\n\
          \x20 --no-follow      stat the symlink itself\n\
          \x20 --xattr NAME=VALUE  set an xattr on put (repeatable)\n\
          \x20 --preserve-xattr copy the source file's host xattrs on put\n\
@@ -146,6 +154,7 @@ fn open_fs(
     file: &str,
     fmt: Option<&str>,
     part: Option<usize>,
+    lv: Option<&str>,
     replay: bool,
     force: bool,
     write: bool,
@@ -153,6 +162,39 @@ fn open_fs(
 ) -> std::result::Result<fs::FsKind, String> {
     let dev = format::open_ext_opts(file, fmt, write || replay || force, allow_backing)
         .map_err(|e| e.to_string())?;
+    let opts = qemu_fs::fs::ext::OpenOptions {
+        replay_journal: replay,
+        force,
+    };
+    if let Some(name) = lv {
+        if part.is_some() {
+            return Err("--partition cannot be combined with --lv".to_string());
+        }
+        let vols = lvm::scan(&dev).map_err(|e| e.to_string())?;
+        let mut matches: Vec<_> = vols
+            .into_iter()
+            .filter(|v| v.name == name || format!("{}/{}", v.vg, v.name) == name)
+            .collect();
+        if matches.is_empty() {
+            return Err(format!("logical volume {name:?} not found"));
+        }
+        if matches.len() > 1 {
+            return Err(format!("logical volume name {name:?} is ambiguous; use vg/name"));
+        }
+        let vol = matches.remove(0);
+        if !vol.available() {
+            return Err(format!(
+                "logical volume {}/{} is not readable: {}",
+                vol.vg,
+                vol.name,
+                vol.reason().unwrap_or("unavailable extent mapping")
+            ));
+        }
+        let root = vol.device().map_err(|e| e.to_string())?;
+        return fs::detect_with(root, opts).map_err(|e| {
+            format!("logical volume {}/{}: {e}", vol.vg, vol.name)
+        });
+    }
     let root: Arc<dyn qemu_fs::BlockDevice> = match part {
         Some(n) => {
             let parts = partition::parse(&dev);
@@ -162,10 +204,6 @@ fn open_fs(
             }
         }
         None => dev.clone(),
-    };
-    let opts = qemu_fs::fs::ext::OpenOptions {
-        replay_journal: replay,
-        force,
     };
     if let Ok(f) = fs::detect_with(root, opts) {
         return Ok(f);
@@ -399,6 +437,7 @@ fn main() -> ExitCode {
     let cmd = args[0].as_str();
     let mut fmt: Option<String> = None;
     let mut part: Option<usize> = None;
+    let mut lv_arg: Option<String> = None;
     let mut depth = 2usize;
     let mut replay = false;
     let mut force = false;
@@ -438,6 +477,10 @@ fn main() -> ExitCode {
             }
             "--partition" if i + 1 < args.len() => {
                 part = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--lv" if i + 1 < args.len() => {
+                lv_arg = Some(args[i + 1].clone());
                 i += 2;
             }
             "--replay-journal" => {
@@ -581,13 +624,57 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            "ls" | "stat" | "cat" | "walk" | "fsinfo" | "xattr" | "getxattr" => {
+            "lvs" => {
+                let (file, _) = split_target(&target);
+                let dev = format::open_ext_opts(&file, fmt.as_deref(), false, allow_backing)
+                    .map_err(|e| e.to_string())?;
+                let vols = lvm::scan(&dev).map_err(|e| e.to_string())?;
+                if json {
+                    let rows: Vec<String> = vols
+                        .iter()
+                        .map(|v| {
+                            format!(
+                                "{{\"vg\":{},\"name\":{},\"uuid\":{},\"size\":{},\"status\":{},\"available\":{},\"reason\":{}}}",
+                                js(&v.vg),
+                                js(&v.name),
+                                js(&v.uuid),
+                                v.size,
+                                format!(
+                                    "[{}]",
+                                    v.status.iter().map(|s| js(s)).collect::<Vec<_>>().join(",")
+                                ),
+                                v.available(),
+                                match v.reason() {
+                                    Some(r) => js(r),
+                                    None => "null".to_string(),
+                                }
+                            )
+                        })
+                        .collect();
+                    println!("[{}]", rows.join(","));
+                } else {
+                    for v in &vols {
+                        print!(
+                            "{}/{} size={} status={}",
+                            v.vg,
+                            v.name,
+                            v.size,
+                            v.status.join(",")
+                        );
+                        match v.reason() {
+                            Some(r) => println!(" unavailable ({r})"),
+                            None => println!(" ok"),
+                        }
+                    }
+                }
+            }
+            "ls" | "stat" | "cat" | "walk" | "fsinfo" | "xattr" | "getxattr" | "readlink" => {
                 let (file, paths) = resolve(&target, &rest);
                 if cmd != "fsinfo" && paths.is_empty() {
                     return Err(format!("{cmd} needs a path inside the image"));
                 }
                 let path = paths.first().cloned().unwrap_or_else(|| "/".to_string());
-                let fsk = open_fs(&file, fmt.as_deref(), part, replay, force, false, allow_backing)?;
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), replay, force, false, allow_backing)?;
                 match cmd {
                     "fsinfo" => {
                         if json {
@@ -768,6 +855,9 @@ fn main() -> ExitCode {
                             let _ = out.write_all(b"\n");
                         }
                     }
+                    "readlink" => {
+                        println!("{}", fsk.readlink(&path).map_err(|e| e.to_string())?);
+                    }
                     _ => {
                         let data = fsk.read_file(&path).map_err(|e| e.to_string())?;
                         use std::io::Write;
@@ -777,11 +867,11 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            "setxattr" | "rmxattr" | "rm" | "mkdir" | "put" | "link" | "import-tree" => {
+            "setxattr" | "rmxattr" | "rm" | "mkdir" | "put" | "link" | "rename" | "chmod" | "truncate" | "symlink" | "import-tree" => {
                 let (file, paths) = if cmd == "put" || cmd == "import-tree" {
                     let (f, a, b) = resolve_put(&target, &rest)?;
                     (f, vec![a, b])
-                } else if cmd == "link" {
+                } else if matches!(cmd, "link" | "rename" | "chmod" | "truncate" | "symlink") {
                     let (f, a, b) = resolve_link(&target, &rest)?;
                     (f, vec![a, b])
                 } else {
@@ -790,7 +880,7 @@ fn main() -> ExitCode {
                 if paths.is_empty() && cmd != "import-tree" {
                     return Err(format!("{cmd} needs a path inside the image"));
                 }
-                let fsk = open_fs(&file, fmt.as_deref(), part, replay, force, true, allow_backing)?;
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), replay, force, true, allow_backing)?;
                 match cmd {
                     "mkdir" => {
                         fsk.mkdir(&paths[0]).map_err(|e| e.to_string())?;
@@ -810,6 +900,27 @@ fn main() -> ExitCode {
                     "link" => {
                         fsk.link(&paths[0], &paths[1]).map_err(|e| e.to_string())?;
                         println!("linked {} -> {}", paths[0], paths[1]);
+                    }
+                    "rename" => {
+                        fsk.rename(&paths[0], &paths[1]).map_err(|e| e.to_string())?;
+                        println!("renamed {} -> {}", paths[0], paths[1]);
+                    }
+                    "chmod" => {
+                        let mode = u16::from_str_radix(paths[1].trim_start_matches("0o"), 8)
+                            .map_err(|_| format!("bad octal mode {:?}", paths[1]))?;
+                        fsk.chmod(&paths[0], mode).map_err(|e| e.to_string())?;
+                        println!("chmod {:04o} {}", mode, paths[0]);
+                    }
+                    "truncate" => {
+                        let size = parse_size(&paths[1])
+                            .ok_or_else(|| format!("bad size {:?}", paths[1]))?;
+                        fsk.truncate(&paths[0], size).map_err(|e| e.to_string())?;
+                        println!("truncated {} to {} bytes", paths[0], size);
+                    }
+                    "symlink" => {
+                        fsk.symlink_with(&paths[0], &paths[1], mode_arg, None)
+                            .map_err(|e| e.to_string())?;
+                        println!("symlink {} -> {}", paths[0], paths[1]);
                     }
                     "setxattr" => {
                         if paths.len() < 3 {
@@ -873,7 +984,7 @@ fn main() -> ExitCode {
             "extract" => {
                 let (file, paths) = resolve(&target, &rest);
                 let dest = paths.get(1).ok_or("extract needs a host directory".to_string())?;
-                let fsk = open_fs(&file, fmt.as_deref(), part, replay, force, false, allow_backing)?;
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), replay, force, false, allow_backing)?;
                 let n = fsk
                     .extract(std::path::Path::new(dest))
                     .map_err(|e| e.to_string())?;

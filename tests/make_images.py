@@ -685,6 +685,61 @@ def make_squashfs():
     shutil.rmtree(big, ignore_errors=True)
 
 
+def _sq_tool():
+    mk = shutil.which("mksquashfs")
+    if mk:
+        return mk
+    d = os.environ.get("SQUASHFS_TOOLS")
+    if d:
+        for sub in ("", "squashfs-tools", "sbin", "bin"):
+            cand = os.path.join(d, sub, "mksquashfs")
+            if os.path.exists(cand):
+                return cand
+    return None
+
+
+def make_squashfs_xattr():
+    """SquashFS image carrying user.* xattrs on files and a directory,
+    including binary, empty, shared and long (out-of-line) values."""
+    mk = _sq_tool()
+    if not mk:
+        print("skip squashfs xattr: mksquashfs not found")
+        return
+    root = tempfile.mkdtemp(prefix="qemu-fs-sqxattr-")
+    try:
+        os.makedirs(os.path.join(root, "dir"))
+        with open(os.path.join(root, "x.txt"), "w") as f:
+            f.write("xattr fixture\n")
+        with open(os.path.join(root, "same.txt"), "w") as f:
+            f.write("shared value\n")
+        os.symlink("x.txt", os.path.join(root, "link"))
+        os.setxattr(os.path.join(root, "x.txt"), "user.color", b"blue")
+        os.setxattr(os.path.join(root, "x.txt"), "user.bin", b"\x00\x01\xff\x80")
+        os.setxattr(os.path.join(root, "x.txt"), "user.empty", b"")
+        os.setxattr(os.path.join(root, "same.txt"), "user.color", b"blue")
+        os.setxattr(os.path.join(root, "same.txt"), "user.long", b"L" * 4000)
+        os.setxattr(os.path.join(root, "dir"), "user.dir", b"yes")
+        out = p("sq_xattr.img")
+        subprocess.run([mk, root, out, "-comp", "gzip", "-noappend", "-quiet",
+                        "-xattrs"], check=True, stdout=subprocess.DEVNULL)
+        print(f"  sq_xattr.img{'':12s} {os.path.getsize(out):9d} bytes (mksquashfs)")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def make_exfat_image():
+    try:
+        from make_exfat import build as build_exfat
+        from make_exfat import tool as exfat_tool
+    except Exception as e:
+        print(f"skip exfat: {e}")
+        return
+    if not exfat_tool("mkfs.exfat"):
+        print("skip exfat: mkfs.exfat not found")
+        return
+    build_exfat(p("exfat.img"))
+
+
 def main():
     print("building test images:")
     make_qcow2("disk.qcow2", 3)
@@ -721,7 +776,11 @@ def main():
     make_ext4_inline()
     make_ntfs_extras()
     make_squashfs()
+    make_squashfs_xattr()
+    make_exfat_image()
     make_ext4_sparse()
+    from make_lvm import make_lvm_images
+    make_lvm_images(OUT)
     print("done ->", OUT)
 
 def make_ext4_inline():

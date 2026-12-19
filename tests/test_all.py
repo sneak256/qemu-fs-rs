@@ -434,14 +434,10 @@ def t_write_ntfs():
         check("ntfs writable", fs.writable())
         caps = fs.capabilities()
         check("ntfs capability create", caps.get("create") is True, str(caps))
-        check("ntfs capability remove", caps.get("remove") is False, str(caps))
-        check("ntfs supports remove", fs.supports("remove") is False)
-        try:
-            fs.remove("/hello.txt")
-            check("ntfs remove reports capability", False, "remove succeeded")
-        except RuntimeError as exc:
-            check("ntfs remove reports capability",
-                  "capabilities" in str(exc) and "not supported" in str(exc), str(exc)[:100])
+        check("ntfs capability remove", caps.get("remove") is True, str(caps))
+        check("ntfs capability rename", caps.get("rename") is True, str(caps))
+        check("ntfs capability truncate off", caps.get("truncate") is False, str(caps))
+        check("ntfs supports remove", fs.supports("remove") is True)
         fs.mkdir("/wdir")
         for i in range(10):
             fs.create(f"/wdir/f{i}.txt", f"ntfs file {i}\n".encode())
@@ -456,6 +452,101 @@ def t_write_ntfs():
         check("ntfs streams default", len(streams) == 1 and streams[0][0] == "", str(streams))
         fs.create("/hello.txt", b"overwritten via rust\n")
         check("ntfs overwrite", fs.read_text("/hello.txt").strip() == "overwritten via rust")
+
+        # remove file and nested entries
+        fs.remove("/wdir/f9.txt")
+        check("ntfs remove file", not fs.exists("/wdir/f9.txt") and len(fs.ls("/wdir")) == 11)
+        fs.remove("/wdir/sub/deep.txt")
+        fs.remove("/wdir/sub")
+        check("ntfs remove dir", not fs.exists("/wdir/sub"))
+        try:
+            fs.remove("/")
+        except Exception as e:
+            check("ntfs remove root rejected", "root" in str(e).lower(), str(e)[:80])
+        else:
+            check("ntfs remove root rejected", False, "removed /")
+
+        # same-directory and cross-directory rename, overwrite semantics
+        fs.rename("/wdir/f0.txt", "/wdir/renamed0.txt")
+        check("ntfs rename same dir",
+              not fs.exists("/wdir/f0.txt") and
+              fs.read_text("/wdir/renamed0.txt").strip() == "ntfs file 0")
+        fs.mkdir("/wdest")
+        fs.create("/wdest/old.txt", b"old\n")
+        fs.rename("/wdir/f1.txt", "/wdest/old.txt")
+        check("ntfs rename overwrite file",
+              not fs.exists("/wdir/f1.txt") and
+              fs.read_text("/wdest/old.txt").strip() == "ntfs file 1")
+        fs.rename("/wdir/f2.txt", "/wdest/moved2.txt")
+        check("ntfs rename cross dir",
+              not fs.exists("/wdir/f2.txt") and
+              fs.read_text("/wdest/moved2.txt").strip() == "ntfs file 2")
+        fs.mkdir("/tree")
+        fs.mkdir("/tree/inner")
+        fs.create("/tree/inner/x.txt", b"x")
+        fs.rename("/tree", "/wdest/tree2")
+        check("ntfs rename directory",
+              not fs.exists("/tree") and
+              fs.read_text("/wdest/tree2/inner/x.txt").strip() == "x")
+        try:
+            fs.rename("/wdest/tree2", "/wdest/tree2/inner/x")
+        except Exception as e:
+            check("ntfs rename into itself rejected", "itself" in str(e), str(e)[:80])
+        else:
+            check("ntfs rename into itself rejected", False, "succeeded")
+        fs.mkdir("/empty")
+        fs.mkdir("/empty2")
+        fs.rename("/empty", "/empty2")
+        check("ntfs rename overwrite empty dir",
+              not fs.exists("/empty") and fs.exists("/empty2"))
+        fs.mkdir("/nonempty")
+        fs.create("/nonempty/y", b"y")
+        try:
+            fs.rename("/empty2", "/nonempty")
+        except Exception as e:
+            check("ntfs rename nonempty dir rejected", "not empty" in str(e), str(e)[:80])
+        else:
+            check("ntfs rename nonempty dir rejected", False, "succeeded")
+        try:
+            fs.rename("/empty2", "/wdest/moved2.txt")
+        except Exception as e:
+            check("ntfs rename type mismatch rejected",
+                  "directory with a file" in str(e), str(e)[:90])
+        else:
+            check("ntfs rename type mismatch rejected", False, "succeeded")
+
+        # Root directory uses $INDEX_ALLOCATION; its index is rebuilt on
+        # remove/rename and must stay usable for lookups and ntfs tools.
+        fs.rename("/hello.txt", "/hello2.txt")
+        check("ntfs root rename", not fs.exists("/hello.txt") and
+              fs.read_text("/hello2.txt").strip() == "overwritten via rust")
+        fs.remove("/hello2.txt")
+        check("ntfs root remove", not fs.exists("/hello2.txt") and fs.exists("/wdest"))
+        # Creating into an already indexed directory must keep separators sorted.
+        fs.create("/zzz-after.txt", b"zzz")
+        fs.create("/aaa-after.txt", b"aaa")
+        check("ntfs indexed dir create",
+              fs.read_text("/zzz-after.txt").strip() == "zzz" and
+              fs.read_text("/aaa-after.txt").strip() == "aaa")
+
+        # Optional independent check with ntfs-3g's ntfsfix if available.
+        env = os.environ.copy()
+        nft = _which("ntfsfix")
+        if not nft and os.environ.get("NTFS_TOOLS"):
+            cand = os.path.join(os.environ["NTFS_TOOLS"], "ntfsfix")
+            if os.path.exists(cand):
+                nft = cand
+        if nft:
+            # Release the writable handle so ntfsfix can take its own lock.
+            del fs
+            gc.collect()
+            tools_dir = os.path.dirname(os.path.dirname(nft))
+            libd = os.path.join(tools_dir, "libntfs-3g", ".libs")
+            if os.path.isdir(libd):
+                env["LD_LIBRARY_PATH"] = libd + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+            pp = subprocess.run([nft, "-n", work], capture_output=True, text=True, env=env)
+            check("ntfs ntfsfix clean", pp.returncode == 0 and "successfully" in (pp.stdout + pp.stderr).lower(),
+                  (pp.stdout + pp.stderr)[-160:])
     finally:
         os.remove(work)
 
@@ -1884,6 +1975,291 @@ def t_squashfs():
             pass
         else:
             check(name + " write rejected", False)
+
+def t_squashfs_xattr():
+    print("squashfs xattr")
+    fs = q.open(os.path.join(IMG, "sq_xattr.img")).filesystem()
+    caps = fs.capabilities()
+    check("sq xattr capability", caps.get("xattr") is True, str(caps))
+    check("sq xattr info count", fs.info().get("xattrs") == "3", str(fs.info()))
+    check("sq xattr file names",
+          sorted(fs.listxattr("/x.txt")) == ["user.bin", "user.color", "user.empty"],
+          str(fs.listxattr("/x.txt")))
+    check("sq xattr color", fs.getxattr("/x.txt", "user.color") == b"blue")
+    check("sq xattr binary", fs.getxattr("/x.txt", "user.bin") == b"\x00\x01\xff\x80")
+    check("sq xattr empty", fs.getxattr("/x.txt", "user.empty") == b"")
+    check("sq xattr shared", fs.getxattr("/same.txt", "user.color") == b"blue")
+    check("sq xattr long", fs.getxattr("/same.txt", "user.long") == b"L" * 4000)
+    check("sq xattr dir", fs.getxattr("/dir", "user.dir") == b"yes")
+    check("sq xattr symlink none", fs.listxattr("/link") == [])
+    try:
+        fs.getxattr("/x.txt", "user.missing")
+    except RuntimeError as e:
+        check("sq xattr missing name errors", "missing" in str(e).lower() or "no such" in str(e).lower(), str(e)[:90])
+    else:
+        check("sq xattr missing name errors", False, "no error")
+    try:
+        fs.setxattr("/x.txt", "user.new", b"v")
+    except RuntimeError as e:
+        check("sq xattr read-only set rejected", "read-only" in str(e), str(e)[:80])
+    else:
+        check("sq xattr read-only set rejected", False, "no error")
+
+
+def t_exfat():
+    print("exfat")
+    path = os.path.join(IMG, "exfat.img")
+    if not os.path.exists(path):
+        print("  SKIP exfat (no exfat.img)")
+        return
+    fs = q.open(path).filesystem()
+    check("exfat kind", fs.kind_name == "exfat", fs.kind_name)
+    info = fs.info()
+    check("exfat label", info.get("volume_label") == "TESTVOL", str(info))
+    check("exfat cluster", info.get("cluster_size") == "4096", str(info))
+    caps = fs.capabilities()
+    check("exfat read-only caps",
+          caps.get("write") is False and caps.get("remove") is False and
+          caps.get("rename") is False and caps.get("xattr") is False, str(caps))
+    names = {e.name for e in fs.ls("/")}
+    check("exfat root entries", {"hello.txt", "contig.bin", "big.bin", "uninit.bin",
+                                 "empty.txt", "CaseFile.TXT", "readonly.txt", "subdir"}.issubset(names),
+          str(sorted(names)))
+    hello = b"Hello from exFAT!\n"
+    check("exfat hello", fs.read_file("/hello.txt") == hello,
+          str(fs.read_file("/hello.txt")[:30]))
+    contig = (b"CONTIGUOUS-EXFAT-" * 400)[:7000]
+    check("exfat NoFatChain contiguous", fs.read_file("/contig.bin") == contig)
+    big = bytes((i * 37 + 11) & 0xFF for i in range(10000))
+    check("exfat fragmented chain", fs.read_file("/big.bin") == big)
+    uninit = fs.read_file("/uninit.bin")
+    check("exfat ValidDataLength", len(uninit) == 8192 and uninit[:4096] == b"V" * 4096 and uninit[4096:] == b"\0" * 4096)
+    check("exfat empty", fs.read_file("/empty.txt") == b"")
+    case_f = b"Case insensitive lookup works\n"
+    check("exfat case-insensitive", fs.read_file("/casefile.txt") == case_f and
+          fs.read_file("/CASEFILE.TXT") == case_f)
+    check("exfat readonly content", fs.read_file("/readonly.txt").strip() == b"read only file")
+    uni = "你好 exFAT 世界\n".encode("utf-8")
+    check("exfat unicode name", fs.read_file("/中文 文件.txt") == uni)
+    long_name = "/Long Unicode 文件名_测试_0123456789.txt"
+    check("exfat long unicode name", fs.read_file(long_name) == b"long unicode filename\n")
+    check("exfat nested", fs.read_file("/subdir/nested.txt") == b"nested file content\n" and
+          fs.read_file("/subdir/deeper/deep.txt") == b"deep file content\n")
+    check("exfat stat", fs.stat("/hello.txt").size == len(hello) and not fs.stat("/hello.txt").is_dir)
+    check("exfat range", fs.read_range("/big.bin", 5000, 16) == big[5000:5016])
+    try:
+        fs.write_file("/x.txt", b"x")
+    except RuntimeError as e:
+        check("exfat write rejected", "read-only" in str(e), str(e)[:70])
+    else:
+        check("exfat write rejected", False, "no error")
+
+
+def _build_lvm_fs(path):
+    """Build a raw LVM2 PV whose root LV holds a fresh 2 MiB ext4 image."""
+    import make_lvm as ml
+    td = tempfile.mkdtemp(prefix="qfs_lvmfs_")
+    try:
+        ext = os.path.join(td, "ext4.img")
+        q.mkfs(ext, "ext4", size=2 << 20, label="LVFS")
+        with open(ext, "rb") as f:
+            data = f.read()
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    count = len(data) // ml.EXTENT_BYTES
+    pv_id = "1234567890abcdef1234567890abcdef"
+    pv_size = 4 << 20
+    pe_fill = {i: data[i * ml.EXTENT_BYTES:(i + 1) * ml.EXTENT_BYTES] for i in range(count)}
+    text = ml.metadata_text(
+        "vgfs", [("pv0", pv_id, pv_size, ml.PE_START_SECTORS, 768)],
+        [("root", "fedcba0987654321fedcba0987654321", ["READ", "WRITE", "VISIBLE"],
+          [(0, count, "striped", 1, [("pv0", 0)])])])
+    with open(path, "wb") as f:
+        f.write(ml.build_pv(pv_size, pv_id, text, pe_fill=pe_fill))
+    return path
+
+
+def t_lvm():
+    print("lvm2 scan")
+    import make_lvm as ml
+    td = None
+    src = IMG
+    if not os.path.exists(os.path.join(src, "lvm.img")):
+        td = tempfile.mkdtemp(prefix="qfs_lvm_")
+        ml.make_lvm_images(td)
+        src = td
+    try:
+        img = q.open(os.path.join(src, "lvm.img"))
+        vols = img.logical_volumes()
+        check("lvm alias", [v.name for v in img.lvm_volumes()] == [v.name for v in vols])
+        by = {v.name: v for v in vols}
+        check("lvm lv names", sorted(by) == ["linear", "root", "simple", "striped2", "thinlv"], str(sorted(by)))
+        root = by["root"]
+        check("lvm root meta",
+              root.vg == "vgtest" and root.size == 20480 and root.available and
+              root.uuid == "111111-1111-1111-1111-1111-1111-111111" and
+              root.status == ["READ", "WRITE", "VISIBLE"], root.info())
+        check("lvm root info", root.info()["available"] == "true" and root.info()["lv"] == "root", str(root.info()))
+        ro = root.open()
+        check("lvm root segments",
+              ro.size == 20480 and ro.read(0, 8) == b"PE0000-P" and
+              ro.read(3 * 4096, 8) == b"PE0010-P" and ro.read(4 * 4096, 8) == b"PE0011-P")
+        simple = by["simple"].open()
+        check("lvm simple", simple.size == 8192 and simple.read(0, 7) == b"PE0020-" and
+              simple.read(4096, 7) == b"PE0021-")
+        linear = by["linear"].open()
+        check("lvm linear", linear.size == 4096 and linear.read(0, 7) == b"PE0024-")
+        check("lvm thin unsupported", not by["thinlv"].available and
+              "thin" in (by["thinlv"].reason or ""), str(by["thinlv"].reason))
+        check("lvm striped2 unsupported", not by["striped2"].available and
+              "stripe_count 2" in (by["striped2"].reason or ""), str(by["striped2"].reason))
+        try:
+            by["thinlv"].open()
+        except RuntimeError as e:
+            check("lvm unavailable open errors", "not readable" in str(e), str(e)[:80])
+        else:
+            check("lvm unavailable open errors", False, "opened")
+        # wrapped MDA text
+        wrap = q.open(os.path.join(src, "lvm_wrap.img")).logical_volumes()
+        wr = {v.name: v for v in wrap}["root"].open()
+        check("lvm wrapped metadata", wr.read(0, 7) == b"PE0000-" and wr.read(3 * 4096, 7) == b"PE0010-")
+        # MBR with two PVs in one VG
+        mbr = q.open(os.path.join(src, "lvm_mbr.img"))
+        mparts = mbr.partitions()
+        check("lvm mbr partition kinds", len(mparts) == 2 and all(p.kind == "Linux LVM" for p in mparts),
+              str([(p.kind, p.start) for p in mparts]))
+        mvols = mbr.logical_volumes()
+        check("lvm mbr span name", [v.name for v in mvols] == ["span"], str([v.name for v in mvols]))
+        span = mvols[0]
+        check("lvm mbr span meta", span.available and span.size == 12288, span.info())
+        so = span.open()
+        check("lvm mbr span data", so.read(0, 7) == b"PE0000-" and
+              so.read(2 * 4096, 7) == b"PE0101-")
+        # GPT partition with Linux LVM type GUID
+        gpt = q.open(os.path.join(src, "lvm_gpt.img"))
+        gparts = gpt.partitions()
+        check("lvm gpt partition kind",
+              len(gparts) == 1 and gparts[0].kind == "Linux LVM" and gparts[0].label == "LVM PV",
+              str([(p.kind, p.label) for p in gparts]))
+        groots = [v for v in gpt.logical_volumes() if v.name == "root"]
+        check("lvm gpt root", len(groots) == 1 and groots[0].available, str(groots))
+        go = groots[0].open()
+        check("lvm gpt segment fill", go.read(0, 7) == b"PE0000-" and
+              go.read(3 * 4096, 7) == b"PE0010-" and go.read(4 * 4096, 7) == b"PE0011-")
+        # A filesystem stored inside an LV is readable through LvmVolume.filesystem()
+        work = os.path.join(tempfile.mkdtemp(prefix="qfs_lvm2_"), "vgfs.img")
+        try:
+            _build_lvm_fs(work)
+            lvf = q.open(work)
+            lv = lvf.logical_volumes()[0]
+            check("lvm lv ext4 metadata",
+                  lv.vg == "vgfs" and lv.name == "root" and lv.available and lv.size == 2 << 20, lv.info())
+            fs = lv.filesystem()
+            check("lvm lv ext4 filesystem", fs.kind_name == "ext4" and fs.ls("/") == [])
+            fs2 = lv.open().filesystem()
+            check("lvm lv open filesystem", fs2.kind_name == "ext4")
+        finally:
+            shutil.rmtree(os.path.dirname(work), ignore_errors=True)
+    finally:
+        if td:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+def t_ext4_rename_truncate():
+    print("ext4 rename/chmod/truncate")
+    import shutil as _sh
+    td = tempfile.mkdtemp(prefix="qfs_ext4ops_")
+    try:
+        work = os.path.join(td, "ext4.img")
+        _sh.copyfile(os.path.join(IMG, "ext4.img"), work)
+        fs = q.open(work, writable=True).filesystem()
+        caps = fs.capabilities()
+        check("ext4 op capabilities",
+              caps.get("rename") is True and caps.get("truncate") is True and
+              caps.get("chmod") is True, str(caps))
+        orig = fs.read_file("/big.bin")
+        fs.truncate("/big.bin", 10000)
+        check("ext4 truncate down", fs.read_file("/big.bin") == orig[:10000])
+        fs.truncate("/big.bin", 70000)
+        up = fs.read_file("/big.bin")
+        check("ext4 truncate sparse grow",
+              len(up) == 70000 and up[:10000] == orig[:10000] and up[10000:] == b"\0" * 60000)
+        fs.truncate("/big.bin", 0)
+        check("ext4 truncate to zero", fs.read_file("/big.bin") == b"")
+        payload = bytes(range(256)) * 300
+        fs.write_file("/new.bin", payload)
+        fs.truncate("/new.bin", 5000)
+        check("ext4 truncate new file", fs.read_file("/new.bin") == payload[:5000])
+        fs.truncate("/new.bin", 9000)
+        grown = fs.read_file("/new.bin")
+        check("ext4 grow new file", grown[:5000] == payload[:5000] and grown[5000:] == b"\0" * 4000)
+        # rename same/cross directory and directory moves
+        fs.rename("/hello.txt", "/hi.txt")
+        check("ext4 rename same dir", not fs.exists("/hello.txt") and fs.exists("/hi.txt"))
+        fs.rename("/hi.txt", "/etc/hi2.txt")
+        check("ext4 rename cross dir", fs.exists("/etc/hi2.txt") and fs.read_file("/etc/hi2.txt").startswith(b"Hello"))
+        fs.mkdir("/a"); fs.mkdir("/b"); fs.mkdir("/a/sub")
+        fs.write_file("/a/f.txt", b"abc" * 1000); fs.write_file("/a/sub/g.txt", b"gg")
+        fs.rename("/a", "/b/moved")
+        check("ext4 rename directory", not fs.exists("/a") and
+              fs.read_file("/b/moved/f.txt") == b"abc" * 1000 and
+              fs.read_file("/b/moved/sub/g.txt") == b"gg")
+        try:
+            fs.rename("/b", "/b/moved/x")
+        except RuntimeError as e:
+            check("ext4 rename into itself rejected", "itself" in str(e), str(e)[:80])
+        else:
+            check("ext4 rename into itself rejected", False, "succeeded")
+        fs.write_file("/f1", b"111"); fs.write_file("/f2", b"2222")
+        fs.rename("/f1", "/f2")
+        check("ext4 rename overwrite file", not fs.exists("/f1") and fs.read_file("/f2") == b"111")
+        fs.mkdir("/d1"); fs.mkdir("/d2"); fs.write_file("/d1/x", b"x")
+        fs.rename("/d1", "/d2")
+        check("ext4 rename overwrite empty dir", not fs.exists("/d1") and fs.read_file("/d2/x") == b"x")
+        fs.mkdir("/d3"); fs.mkdir("/d2/sub"); fs.write_file("/d2/sub/y", b"y")
+        try:
+            fs.rename("/d3", "/d2")
+        except RuntimeError as e:
+            check("ext4 rename nonempty dir rejected", "not empty" in str(e), str(e)[:80])
+        else:
+            check("ext4 rename nonempty dir rejected", False, "succeeded")
+        try:
+            fs.rename("/f2", "/d2")
+        except RuntimeError as e:
+            check("ext4 rename type mismatch rejected", "directory with a file" in str(e), str(e)[:90])
+        else:
+            check("ext4 rename type mismatch rejected", False, "succeeded")
+        # metadata
+        fs.chmod("/f2", 0o600)
+        fs.set_meta("/f2", mtime=1700000000)
+        st = fs.stat("/f2")
+        check("ext4 chmod/set_meta", st.mode & 0o7777 == 0o600 and str(st.mtime).startswith("2023-11-14"),
+              (oct(st.mode), st.mtime))
+        fs.chmod("/d2", 0o700)
+        check("ext4 chmod dir", fs.stat("/d2").mode & 0o7777 == 0o700)
+        # inline_data image small file operations
+        iwork = os.path.join(td, "inline.img")
+        _sh.copyfile(os.path.join(IMG, "ext4_inline.img"), iwork)
+        ifs = q.open(iwork, writable=True).filesystem()
+        if ifs.writable():
+            ifs.truncate("/small.txt", 7)
+            check("ext4 inline truncate", ifs.read_file("/small.txt") == b"inline ")
+            ifs.truncate("/small.txt", 50)
+            got = ifs.read_file("/small.txt")
+            check("ext4 inline grow", len(got) == 50 and got[:7] == b"inline " and got[7:] == b"\0" * 43)
+            ifs.rename("/small.txt", "/renamed.txt")
+            check("ext4 inline rename", not ifs.exists("/small.txt") and ifs.read_file("/renamed.txt")[:7] == b"inline ")
+        # external e2fsck check
+        e2 = _which("e2fsck") or ("/usr/sbin/e2fsck" if os.path.exists("/usr/sbin/e2fsck") else None)
+        if e2:
+            rc, out = _run([e2, "-fn", work], rc=True)
+            check("ext4 ops e2fsck clean", rc == 0, out[-200:])
+            if ifs.writable():
+                rc, out = _run([e2, "-fn", iwork], rc=True)
+                check("ext4 inline ops e2fsck clean", rc == 0, out[-200:])
+    finally:
+        _sh.rmtree(td, ignore_errors=True)
+
 
 def t_ext4_sparse():
     """A legal sparse inode may be larger than the volume: stat and range reads
@@ -3710,7 +4086,9 @@ def t_cli():
     check("cli help mentions vhdx", "vhdx" in flat, flat[:80])
     check("cli help mentions no FUSE", "no FUSE" in flat, flat[:120])
     check("cli help lists new commands",
-          all(x in out for x in ("stat", "rm", "link", "setxattr", "import-tree")))
+          all(x in out for x in ("stat", "rm", "link", "setxattr", "import-tree",
+                                 "lvs", "rename", "chmod", "truncate", "symlink", "readlink")))
+    check("cli help mentions exfat and lvm", "exFAT" in flat and "LVM2" in flat, flat[:160])
 
     # both spellings of a target must behave the same, and asking for both is an error
     c1, a = cli("ls", f"{img}:/")
@@ -3767,6 +4145,51 @@ def t_cli():
     check("cli import-tree mode", e.mode & 0o7777 == 0o755, oct(e.mode))
     c, out = cli("import-tree", f"{img}:/nope", host)
     check("cli import-tree missing dest", c != 0 and "does not exist" in out, out.strip()[:60])
+
+    # rename / chmod / truncate / symlink / readlink
+    c, out = cli("symlink", f"{img}:/symtest", "hello.txt")
+    check("cli symlink ok", c == 0 and q.open(img).filesystem().stat("/symtest").is_symlink, out.strip())
+    c, out = cli("readlink", f"{img}:/symtest")
+    check("cli readlink ok", c == 0 and out.strip() == "hello.txt", out.strip())
+    c, out = cli("rename", f"{img}:/symtest", "/symtest2")
+    check("cli rename ok", c == 0 and not q.open(img).filesystem().exists("/symtest") and
+          q.open(img).filesystem().stat("/symtest2").is_symlink, out.strip())
+    wfs = q.open(img, writable=True).filesystem()
+    wfs.create("/trunc.txt", b"abcdefghij")
+    del wfs
+    gc.collect()
+    c, out = cli("truncate", f"{img}:/trunc.txt", "4")
+    check("cli truncate ok", c == 0 and q.open(img).filesystem().read_file("/trunc.txt") == b"abcd", out.strip())
+    c, out = cli("chmod", f"{img}:/trunc.txt", "600")
+    check("cli chmod ok", c == 0 and q.open(img).filesystem().stat("/trunc.txt").mode & 0o7777 == 0o600,
+          out.strip())
+
+    # LVM2 scan and --lv selection
+    lvmfs = os.path.join(tmp, "lvmfs.img")
+    _build_lvm_fs(lvmfs)
+    c, out = cli("lvs", lvmfs)
+    check("cli lvs lists LV", c == 0 and "vgfs/root" in out and "ok" in out, out.strip()[:100])
+    c, out = cli("lvs", "--json", lvmfs)
+    try:
+        jv = __import__("json").loads(out)
+        ok_lvs = len(jv) == 1 and jv[0]["vg"] == "vgfs" and jv[0]["name"] == "root" and jv[0]["available"] is True
+    except Exception:
+        ok_lvs = False
+    check("cli lvs --json", ok_lvs, out.strip()[:120])
+    c, out = cli("ls", "--lv", "root", lvmfs, "/")
+    check("cli --lv ls works", c == 0, out.strip()[:100])
+    c, out = cli("fsinfo", "--lv", "root", lvmfs)
+    check("cli --lv fsinfo ext4", c == 0 and "kind: ext4" in out, out.strip()[:100])
+    c, out = cli("ls", "--lv", "nope", lvmfs, "/")
+    check("cli --lv missing errors", c != 0 and "not found" in out, out.strip()[:100])
+    c, out = cli("ls", "--lv", "root", "--partition", "1", lvmfs, "/")
+    check("cli --lv+--partition rejected", c != 0 and "cannot be combined" in out, out.strip()[:100])
+    lvmraw = os.path.join(IMG, "lvm.img")
+    if os.path.exists(lvmraw):
+        c, out = cli("lvs", lvmraw)
+        check("cli lvs flags unsupported",
+              c == 0 and "thinlv" in out and "unavailable" in out and "stripe_count 2" in out,
+              out.strip()[:160])
 
     # put: xattrs are not copied unless asked, and that is announced
     src = os.path.join(tmp, "h.txt")
@@ -4224,6 +4647,36 @@ def t_cli_bin():
         check("bin rm two args", c == 0, out.strip())
         c, out = cli("xattr", img + ":/nope")
         check("bin xattr missing path errors", c != 0, out.strip()[:60])
+        c, out = cli("symlink", img + ":/sym", "hello.txt")
+        check("bin symlink", c == 0, out.strip())
+        c, out = cli("readlink", img + ":/sym")
+        check("bin readlink", c == 0 and out.strip() == "hello.txt", out.strip())
+        c, out = cli("rename", img + ":/sym", "/sym2")
+        check("bin rename", c == 0 and q.open(img).filesystem().stat("/sym2").is_symlink, out.strip())
+        c, out = cli("put", img + ":/tr.txt", "/dev/null")
+        _sh.copyfile(os.path.join(IMG, "ext4.img"), os.path.join(tmp, "src.bin"))
+        with open(os.path.join(tmp, "src.bin"), "wb") as f:
+            f.write(b"abcdefgh")
+        c, out = cli("put", img + ":/tr.txt", os.path.join(tmp, "src.bin"))
+        c, out = cli("truncate", img + ":/tr.txt", "3")
+        check("bin truncate", c == 0 and q.open(img).filesystem().read_file("/tr.txt") == b"abc", out.strip())
+        c, out = cli("chmod", img + ":/tr.txt", "600")
+        check("bin chmod", c == 0 and q.open(img).filesystem().stat("/tr.txt").mode & 0o7777 == 0o600, out.strip())
+        lvmfs = os.path.join(tmp, "lvmfs.img")
+        _build_lvm_fs(lvmfs)
+        c, out = cli("lvs", lvmfs)
+        check("bin lvs", c == 0 and "vgfs/root" in out, out.strip()[:90])
+        c, out = cli("lvs", "--json", lvmfs)
+        try:
+            jv = _json.loads(out)
+            ok_lvs = len(jv) == 1 and isinstance(jv[0]["status"], list) and jv[0]["available"] is True
+        except Exception:
+            ok_lvs = False
+        check("bin lvs --json", ok_lvs, out.strip()[:120])
+        c, out = cli("fsinfo", "--lv", "root", lvmfs)
+        check("bin --lv fsinfo", c == 0 and "kind: ext4" in out, out.strip()[:100])
+        c, out = cli("ls", "--lv", "nope", lvmfs, "/")
+        check("bin --lv missing errors", c != 0 and "not found" in out, out.strip()[:90])
     finally:
         _sh.rmtree(tmp, ignore_errors=True)
 
@@ -4350,6 +4803,10 @@ def main():
     run(t_stream_read)
     run(t_open_memory)
     run(t_squashfs)
+    run(t_squashfs_xattr)
+    run(t_exfat)
+    run(t_lvm)
+    run(t_ext4_rename_truncate)
     run(t_ext4_sparse)
     run(t_squashfs_bigdir)
     run(t_qcow2_zero_cluster)

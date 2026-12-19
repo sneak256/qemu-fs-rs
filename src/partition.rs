@@ -165,6 +165,7 @@ fn gpt_type_name(g: &[u8]) -> String {
         ("7c3457ef-0000-11aa-aa11-00306543ecac", "Apple APFS"),
         ("21686148-6449-6e6f-744e-656564454649", "BIOS boot"),
         ("4f68bce3-e8cd-4db1-96e7-fbcaf984b709", "Linux x86-64 root"),
+        ("e6d6d379-f507-44c2-a23c-238f2a3df928", "Linux LVM"),
     ];
     let s = guid_str(g);
     for (gu, name) in table {

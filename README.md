@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**A disk image filesystem tool** — read, write and format ext4/FAT/NTFS/EROFS/SquashFS and read APFS *inside* qcow2, raw, vmdk and vhdx images, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
+**A disk image filesystem tool** — read, write and format ext4/FAT/NTFS and read exFAT/EROFS/SquashFS/APFS *inside* qcow2, raw, vmdk and vhdx images, with LVM2 logical-volume scanning, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
 
 ```python
 >>> from qemu_fs import open as qopen
@@ -28,8 +28,9 @@ The reference implementation is `qemu-src/` (a `git clone --depth 1` of QEMU mas
 
 - **12 image formats**: raw, qcow2 (v2/v3 — compressed clusters, extended L2, backing chains, snapshot metadata, cluster allocation + refcounts + COW writes), qcow (v1), vmdk (monolithicSparse / streamOptimized / flat), vdi, vpc (VHD fixed/dynamic), qed, bochs, cloop, dmg (UDIF), parallels, vhdx
 - **Partition tables**: MBR (including extended partition chains), GPT (type names, partition names, GUIDs)
-- **Filesystem read**: FAT12/16/32, ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks), APFS (unencrypted volumes: directories, symlinks, xattrs, sparse/fragmented extents, multi-volume containers, volume groups with 64-bit system-volume inodes, sealed volumes, decmpfs compression; read-only)
-- **Filesystem write**: FAT, ext4, NTFS create file, mkdir, overwrite, delete (NTFS delete excluded); `import_tree` / `extract` move whole directory trees, preserving mode, mtime and symlinks on ext4 — no root, no FUSE
+- **Filesystem read**: FAT12/16/32, exFAT (multi-segment UTF-16 names, upcase table, FAT chains and NoFatChain, ValidDataLength; read-only), ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks, `user./trusted./security.` xattr tables; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks), APFS (unencrypted volumes: directories, symlinks, xattrs, sparse/fragmented extents, multi-volume containers, volume groups with 64-bit system-volume inodes, sealed volumes, decmpfs compression; read-only)
+- **Filesystem write**: FAT, ext4, NTFS create file, mkdir, overwrite, delete and rename (ext4 adds sparse truncate/extend, chmod/set_meta, directory rename with `..` and parent link-count updates); `import_tree` / `extract` move whole directory trees, preserving mode, mtime and symlinks on ext4 — no root, no FUSE
+- **LVM2 logical volumes**: scan raw PVs and MBR/GPT partitions for LVM2 labels/MDA metadata (including wrapped metadata), resolve VG/PV ids across disks, read linear and single-stripe segments, and report thin/striped/RAID volumes as unavailable with a reason. Logical volumes are read-only (`Image.logical_volumes()` / `LvmVolume`)
 - **Write protection**: writable opens use `flock` to keep out concurrent qemu-fs processes and `fcntl(F_GETLK)` to detect QEMU / qemu-img write locks; `backup=True` creates a sparse, atomic `.bak` on first write; journal replay on a read-only image happens on a temporary copy
 - **Native Python API**; **format ext4 / FAT12 / FAT16 / FAT32 from scratch**. The CLI is a separate distribution, [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
 - Pure Rust core, no runtime dependencies
@@ -178,15 +179,19 @@ qemu-fs mkfs disk.img ext4 --force --label NEW
 | | `.read_sector(n, count=1)` `.read_all()` | 512-byte sectors / whole read (≤ 1 GiB); `read_sector` is just as strict about bounds |
 | | `.write(offset, data)` | Raw write at the image layer (qcow2 allocates clusters and does COW) |
 | | `.partitions()` `.slice(offset, length)` | Partition table / sub-view |
+| | `.logical_volumes()` `.lvm_volumes()` | Scan LVM2 PV metadata and return `LvmVolume` objects (read-only); unsupported segments report `available=False` and a `reason` |
 | | `.filesystem(partition=None, replay=False, force=False, replay_copy=True)` | Open a filesystem; errors when several candidates exist and needs an explicit `partition=N`; read-only replay uses a temp copy automatically |
 | | `.format_fs(fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=False)` | Format in place over the whole image, returning a new `Filesystem`; must be writable, existing content needs `force=True` |
 | `Partition` | `.index` `.scheme` `.kind` `.label` `.start` `.length` `.bootable` `.uuid` | |
 | | `.open()` / `.filesystem()` | Open as a standalone device |
+| `LvmVolume` | `.vg` `.name` `.uuid` `.size` `.status` `.available` `.reason` | One logical volume discovered from LVM2 metadata; read-only |
+| | `.open()` / `.filesystem()` / `.info()` | Open as a raw `Image`, auto-detect a filesystem inside it, or return metadata |
 | `Filesystem` | `.kind_name` `.info()` `.ls(path)` `.list()` `.stat()` `.exists()` `.read_file()` `.read_range(path, offset, length)` `.open(path)` `.stream(path, chunk_size)` `.read_text()` `.walk(path, max_depth=2)` | Reading; `read_range`/`open`/`stream` fetch only the needed blocks instead of reading big files whole; `walk` accepts depth 1..32 |
 | | `.streams()` `.read_stream()` `.read_link()` | NTFS ADS / symlink target |
-| | `.writable()` `.capabilities()` `.supports(op)` | `writable()` says whether the current open mode is writable; `capabilities()` is per-format support (`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/xattr/link`) plus `open_writable`; `supports(op)` returns a single bool |
+| | `.writable()` `.capabilities()` `.supports(op)` | `writable()` says whether the current open mode is writable; `capabilities()` is per-format support (`read/write/create/mkdir/remove/symlink/chmod/mtime/rename/truncate/xattr/link`) plus `open_writable`; `supports(op)` returns a single bool |
 | | `.create(path, data=None, mode=None, mtime=None)` `.mkdir(path, mode=None, mtime=None)` `.write_file(path, data, mode=None, mtime=None)` `.write_text(path, str)` | Create/overwrite; mode/mtime persist on ext4 only and are ignored on FAT/NTFS |
-| | `.remove(path)` / `.unlink(path)` | Delete (FAT/ext4; NTFS reports unsupported) |
+| | `.remove(path)` / `.unlink(path)` | Delete (FAT/ext4/NTFS; NTFS rebuilds the directory index) |
+| | `.rename(src, dst)` `.truncate(path, size)` `.chmod(path, mode)` `.set_meta(path, mode=None, mtime=None)` | Rename/move (ext4 with POSIX overwrite/subtree checks; NTFS files and directories), sparse truncate or extend and permission/mtime updates (ext4); NTFS chmod is a no-op, FAT rejects rename/truncate |
 | | `.symlink(path, target, mode=None, mtime=None)` `.import_tree(src_dir, dest=None)` `.extract(dest, *, overwrite=False, allow_symlinks=False, allow_absolute_symlinks=False, preserve=True)` | Directory tree ↔ image; on ext4 mode/mtime of files, directories and the root are preserved/restored, and symlinks are kept (FAT/NTFS have none). The return value is the count of files and symlinks; directories are created but not counted |
 | `Entry` | `.name` `.path` `.is_dir` `.is_symlink` `.size` `.mode` `.inode` `.inode64` `.nlink` `.mtime` `.link_target` `.to_dict()` | `mode` is an integer including type bits; `mtime` is a UTC string; `inode` is the low 32 bits and `inode64` the full 64-bit inode number; `nlink` is the hard-link count, provided by ext and APFS — `None` for FAT/NTFS/EROFS/SquashFS |
 
@@ -200,6 +205,9 @@ qemu-fs probe disk.qcow2
 qemu-fs info disk.qcow2
 qemu-fs --allow-backing info overlay.qcow2
 qemu-fs partitions disk.img
+qemu-fs lvs vg.img                    # list LVM2 logical volumes
+qemu-fs lvs vg.img --json
+qemu-fs --lv root ls vg.img /          # operate inside an LVM2 logical volume
 qemu-fs ls disk.img /etc
 qemu-fs ls disk.img:/etc            # same thing, guestfish style
 qemu-fs cat disk.img /etc/hostname
@@ -211,6 +219,11 @@ qemu-fs extract disk.img ./rootfs-chroot --allow-symlinks --allow-absolute-symli
 qemu-fs put disk.img ./host.conf /etc/host.conf --mode 600 --backup
 qemu-fs mkdir disk.img /etc/qemu-fs-demo --mode 755
 qemu-fs link disk.img:/bin/sh /bin/sh.orig
+qemu-fs rename disk.img:/bin/sh.orig /bin/sh.backup
+qemu-fs chmod disk.img:/bin/sh.backup 600
+qemu-fs truncate disk.img:/var/tmp/blob 0
+qemu-fs symlink disk.img:/etc/mtab ../proc/mounts
+qemu-fs readlink disk.img:/etc/mtab
 qemu-fs rm disk.img:/etc/qemu-fs-demo
 qemu-fs setxattr disk.img:/init security.selinux "u:object_r:init_exec:s0" --nul
 qemu-fs getxattr disk.img:/init security.selinux | xxd
@@ -219,9 +232,9 @@ qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs --json ls disk.img /
 ```
 
-Every command that takes a path accepts both forms: `image path` and `image:/path`; giving both is an error. `stat`/`xattr`/`getxattr` are read-only; `put`/`import-tree`/`mkdir`/`rm`/`link`/`setxattr`/`rmxattr` open the image writable.
+Every command that takes a path accepts both forms: `image path` and `image:/path`; giving both is an error. `stat`/`xattr`/`getxattr`/`readlink`/`lvs` are read-only; `put`/`import-tree`/`mkdir`/`rm`/`link`/`rename`/`chmod`/`truncate`/`symlink`/`setxattr`/`rmxattr` open the image writable (a filesystem inside an LVM2 LV is still read-only). `lvs` lists LVM2 logical volumes (`--lv NAME`, which may also be placed after the subcommand, selects one by name or `vg/name`; it cannot be combined with `--partition`).
 
-`put` **does not copy the host file's extended attributes by default**: if the source has xattrs it prints `not copied` on stderr; use `--preserve-xattr` to keep them (e.g. `security.selinux`), or `--xattr NAME=VALUE` to set one explicitly. Extended attributes on the image side are supported by ext2/3/4 (read/write) and APFS (read-only); other formats report an error.
+`put` **does not copy the host file's extended attributes by default**: if the source has xattrs it prints `not copied` on stderr; use `--preserve-xattr` to keep them (e.g. `security.selinux`), or `--xattr NAME=VALUE` to set one explicitly. Extended attributes on the image side are supported by ext2/3/4 (read/write), APFS (read-only) and SquashFS (read-only); other formats report an error.
 
 `mkdir` is not idempotent: an existing target reports `ext already exists`; use a directory that does not exist in the image yet. Global options `--json`, `--allow-backing`, `-f/--format` go before the subcommand; `put` / `mkdir` open the image writable, `extract` is read-only. `--backup` is a one-shot semantic: if `.bak` already exists, further writes are refused — use another copy or move `.bak` away first. `put` supports `--mode` (e.g. `755`) and `--mtime` (Unix seconds).
 
@@ -254,17 +267,18 @@ Open the printed URL from another machine on the LAN. It supports directory list
 | dmg (UDIF) | ✅ | ✅ plist/blkx | ✅ | raw / zlib / zero / ignored mish chunks; virtual size from koly SectorCount; GPT at LBA 1 accepted without a 0x55AA MBR | bzip2/ADC/lzfse chunks and segmented DMGs unsupported |
 | parallels | ✅ | ✅ | ✅ | v2/v3 header | differencing images unsupported |
 
-Partitions/filesystems: MBR, GPT, FAT12/16/32, ext2/3/4, NTFS, EROFS, SquashFS, APFS (read-only; LVM and exFAT are out of scope).
+Partitions/filesystems: MBR, GPT, FAT12/16/32, exFAT (read-only), ext2/3/4, NTFS, EROFS, SquashFS, APFS (read-only), plus LVM2 PV scanning (raw disks and MBR/GPT partitions; Linux LVM type `e6d6d379-...`). LVM2 supports linear and single-stripe segments (`striped` with `stripe_count=1`); thin, striped/RAID with stripe_count > 1 and missing PVs are listed with `available=False` and a reason.
 
 Filesystem read/write matrix:
 
-| Filesystem | Read | Create file/dir | Overwrite | Delete | Notes |
-|---|---|---|---|---|---|
-| FAT12/16/32 | ✅ | ✅ | ✅ | ✅ | 8.3 + LFN, FAT32 FSInfo maintained; no POSIX mode |
-| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | needs metadata_csum; extent trees up to depth 5; htree directories rewritten as linear on write; dirty volumes get jbd2 replay first; mode/mtime preserved; xattr list/get/set/remove (including external blocks); hard links can be created, read and removed |
-| NTFS | ✅ | ✅ | ✅ | ❌ | allocates new INDX blocks when an index fills; delete needs B+ tree rebalancing and is not implemented; creation ignores mode/mtime |
-| EROFS | ✅ | ❌ | ❌ | ❌ | flat/inline/chunk, compact/extended inodes, LZ4 compression; read-only |
-| SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only, xattr tables not parsed |
+| Filesystem | Read | Create file/dir | Overwrite | Delete | Rename | Notes |
+|---|---|---|---|---|---|---|
+| FAT12/16/32 | ✅ | ✅ | ✅ | ✅ | ❌ | 8.3 + LFN, FAT32 FSInfo maintained; no POSIX mode; rename/truncate unsupported |
+| exFAT | ✅ | ❌ | ❌ | ❌ | ❌ | read-only; FAT chains and NoFatChain, upcase-table lookup, UTF-16 long names, timestamps, ValidDataLength; no write support |
+| ext2/3/4 | ✅ | ✅ | ✅ | ✅ | ✅ | needs metadata_csum; extent trees up to depth 5; htree directories rewritten as linear on write; dirty volumes get jbd2 replay first; mode/mtime preserved; xattr list/get/set/remove (including external blocks); hard links; sparse truncate/extend, chmod/set_meta, POSIX directory/file rename |
+| NTFS | ✅ | ✅ | ✅ | ✅ | ✅ | allocates new INDX blocks when an index fills; delete/rename rebuild the directory B-tree index (`$INDEX_ALLOCATION` + `$INDEX_ROOT` + bitmap); rename supports files and directories (empty-dir overwrite, non-empty/subtree/type checks); creation ignores mode/mtime; no truncate/symlink |
+| EROFS | ✅ | ❌ | ❌ | ❌ | ❌ | flat/inline/chunk, compact/extended inodes, LZ4 compression; read-only |
+| SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only; full xattr table + xattr-id parsing (basic/extended inodes, OOL values) for `listxattr`/`getxattr` |
 | APFS | ✅ | ❌ | ❌ | ❌ | unencrypted volumes; multiple volumes mounted under `/`, sealed volumes (hashed/header-less catalog + file-extent tree + integrity metadata), symlinks, xattrs (inline + data stream), sparse/fragmented extents, decmpfs compression (zlib, plain, LZVN/LZFSE, LZBITMAP); read-only; encrypted volumes are listed but unavailable; Fusion and snapshots unsupported |
 
 ## Architecture
@@ -275,7 +289,8 @@ qemu-fs-rs/
 │   ├── io.rs            # BlockDevice, FileDevice, SubDevice, flock/F_GETLK, endian helpers
 │   ├── format/          # one file per format, ported against QEMU block/*.c
 │   ├── partition.rs     # MBR / GPT
-│   ├── fs/              # fat.rs, ext.rs, ext_write.rs, erofs.rs, squashfs.rs, ntfs.rs, apfs.rs, mkfs.rs, mod.rs
+│   ├── lvm.rs           # LVM2 PV/MDA/CRC + text metadata scan and LV mapping
+│   ├── fs/              # fat.rs, exfat.rs, ext.rs, ext_write.rs, erofs.rs, squashfs.rs, ntfs.rs, apfs.rs, mkfs.rs, mod.rs
 │   ├── py.rs            # PyO3 bindings
 │   ├── bin/qemu-fs.rs   # cargo CLI, same subcommands as the wheel CLI (driven directly by t_cli_bin)
 │   └── lib.rs
@@ -293,11 +308,11 @@ Every layer is a `BlockDevice`, so they stack arbitrarily: `qcow2 → partition 
 ## Tests
 
 ```bash
-python3 tests/make_images.py     # ext4 via mkfs.ext4 + debugfs; NTFS needs mkntfs/ntfscp (APFS images are generated on the fly by tests/make_apfs.py)
-python3 tests/test_all.py        # 877 passed, 0 failed; 890/0 with fsck.fat on PATH
+python3 tests/make_images.py     # ext4 via mkfs.ext4 + debugfs; NTFS needs mkntfs/ntfscp; exFAT needs mkfs.exfat (EXFAT_TOOLS); SquashFS xattr needs mksquashfs (SQUASHFS_TOOLS); LVM fixtures are pure Python (APFS images are generated on the fly by tests/make_apfs.py)
+python3 tests/test_all.py        # 1000 passed, 0 failed with fsck.fat, mkfs.exfat, mksquashfs and ntfsfix available (exFAT and fsck.fat checks skip when absent)
 ```
 
-Covers data reads for every format (compressed clusters, extended L2, backing chains), metadata, MBR/GPT, FAT/ext4/NTFS/SquashFS/APFS reads (cross-extent, cross-runlist, 80-entry indexed directories, four SquashFS compressors with a 300-entry directory, generated APFS unsealed/sealed/multi-volume/volume-group/64-bit-inode/Unicode/encrypted/malformed images with xattrs, symlinks and decmpfs compression, UDIF raw/zlib/ignored chunks and GPT-without-MBR partitions), write round-trips for three filesystems, ext4 inline_data and htree, heavily fragmented files, dirty-volume journal replay, NTFS compressed streams and ADS, qcow2 snapshot COW / sparse L1 / multi-L1 / cross-refcount-block, plus what this release added: ext4 single-group/multi-group formatting (1 MiB…4 GiB, 1/8/32 block groups), FAT12/16/32 formatting and 2 MiB…256 MiB auto-selection, ext4↔FAT32/EROFS→FAT32 cross-format rewrites (return type, read/write, reopen, `e2fsck`/`fsck.fat`), qcow2 in-place formatting, `format_fs` force protection and `backup` trigger, ext4 xattr survival across overwrites and inline conversions, xattr API inline/external-block/shrink-back-to-inline and old-image feature-bit upgrade, `link()` shared inode and refusal branches, hard links with one inode and two names, qcow2 backup, `/dev/shm` space pre-check, `overwrite=True` keeping the old target, ext/EROFS capabilities, and the existing extract whole-tree preflight, host symlink replacement policy, GBK decoding, friendly `create(str)` error, mode/mtime, strict out-of-bounds reads, dual partition, flock, replay copy and `.bak` cases.
+Covers data reads for every format (compressed clusters, extended L2, backing chains), metadata, MBR/GPT, FAT/exFAT/ext4/NTFS/SquashFS/APFS reads (cross-extent, cross-runlist, 80-entry indexed directories, four SquashFS compressors with a 300-entry directory, SquashFS xattr values including binary/empty/long OOL values, generated APFS unsealed/sealed/multi-volume/volume-group/64-bit-inode/Unicode/encrypted/malformed images with xattrs, symlinks and decmpfs compression, UDIF raw/zlib/ignored chunks and GPT-without-MBR partitions), write round-trips for three filesystems, ext4 inline_data and htree, heavily fragmented files, dirty-volume journal replay, NTFS compressed streams and ADS, qcow2 snapshot COW / sparse L1 / multi-L1 / cross-refcount-block, plus what this release added: SquashFS xattr table parsing, exFAT read-only support, LVM2 raw/MBR/GPT PV scan and LV mapping (including wrapped MDA metadata, unavailable thin/striped reasons, and ext4 inside an LV), NTFS delete/rename with index rebuilds and `ntfsfix -n`, ext4 rename/chmod/truncate (including inline images) verified with `e2fsck -fn`, and new CLI commands `lvs`/`--lv`/`rename`/`chmod`/`truncate`/`symlink`/`readlink` in both the wheel and cargo CLIs.
 
 Robustness: the repo ships three layers of fuzzing, all demanding that "a malformed image may only raise — never panic, read out of bounds, or allocate huge memory".
 
@@ -323,7 +338,9 @@ Write paths are cross-checked with external tools: `fsck.fat -n`, `e2fsck -fn`, 
 - **qcow2 refcount tables do not grow**: table capacity is fixed at creation; host clusters beyond its coverage raise `refcount table is too small`; refcount blocks are allocated on demand. Snapshot deletion/rollback is not supported.
 - **Do not write the same image as QEMU**: the library detects an existing holder at open time via `flock` + `F_GETLK` and refuses, but it does not coordinate writes with QEMU; QEMU started after the library has opened the image may still grab the lock — close QEMU first.
 - **ext4 sparse files**: the logical size may exceed the volume size; `stat().size` agrees with `read_range()`, and blocks past the volume read as zero; `read_file()` errors on files over 1 GiB — use `read_range()`/`open()` instead.
-- **SquashFS boundaries**: directory streams are capped at 64 MiB; lzma/lzo compression is explicitly reported as unsupported at `open()`; `extract()` handles regular files, directories and symlinks only and errors on fifo/device nodes; xattr tables are not parsed.
+- **SquashFS boundaries**: directory streams are capped at 64 MiB; lzma/lzo compression is explicitly reported as unsupported at `open()`; `extract()` handles regular files, directories and symlinks only and errors on fifo/device nodes; xattrs are read-only (`listxattr`/`getxattr`, prefix names such as `user.`, `trusted.`, `security.`), with limits of 4096 attributes per inode and 16 MiB per attribute value; OOL xattr values are supported.
+- **exFAT boundaries**: read-only — writes raise `exfat: filesystem is read-only`. Directory enumeration, UTF-16 multi-segment names, upcase-table case-insensitive lookup, FAT chains and NoFatChain contiguous streams, valid-volume zero fill for `ValidDataLength < DataLength`, timestamps and read-only detection/attributes are supported. TexFAT/transactional exFAT, encryption and allocation bitmap consistency checks are not implemented; the sector-size/cluster-size combinations are validated but only 512-byte sectors are covered by fixtures.
+- **LVM2 boundaries**: metadata scanning is read-only and supports entire-disk PVs and MBR/GPT partitions with the Linux LVM type GUID; multiple PVs in one VG are matched by normalized PV UUID, and the highest metadata `seqno` wins. Only linear and single-stripe (`stripe_count=1`) segments are mapped; thin/thin-pool, striped with `stripe_count>1`, RAID, mirror, snapshot, cache and missing PVs are reported in `logical_volumes()` with `available=False` and a `reason`. LVM metadata text is parsed but never written; device-mapper labels, duplicate PV resolution policies and non-4KiB extent sizes beyond metadata-encoded extent_size are not covered by tests. Logical volumes are exposed as read-only `BlockDevice` views (`LvmVolume.open()` returns an `Image`, `LvmVolume.filesystem()` detects their contents).
 - **APFS boundaries**: read-only — every mutation raises `apfs: filesystem is read-only`. Encrypted volumes are listed in the top-level directory but raise `apfs: volume '...' is encrypted; encrypted APFS volumes are not supported` when accessed (no decryption is attempted). Fusion containers and snapshots are not handled. Volume groups are supported by keeping the root inode at 2 and keeping full 64-bit file ids internally (the system volume inode space bit 59 is preserved; `Entry.inode` is the low-32-bit compatibility view, `Entry.inode64` has the full value). Hashed directory lookups compare names after Unicode full case folding (when case-insensitive) and canonical NFD decomposition; Apple's exact APFS Unicode table version may differ on rare code points. `read_file()` refuses files above 1 GiB (use `read_range()`); inline decmpfs payloads above 16 MiB and xattr data streams above 64 MiB are rejected instead of allocated. LZVN/LZFSE decompression uses `ferrosys-lzfse`, but the generated test fixtures only cover zlib, plain and LZBITMAP compression (no LZVN/LZFSE compressor exists in the test environment).
 - **Streaming reads**: `fs.read_range(path, offset, length)` fetches only the blocks covering that range; `with fs.open(path) as f:` yields a `File` supporting `read(n)` (default 1 MiB, sliced internally at 1 MiB), `seek`/`tell`, `chunks(n)`, iteration, and `stream(path, chunk_size)`. ext4 resolves by extent (including indirect blocks), FAT walks the cluster chain skipping unrelated clusters, NTFS walks the $DATA runlist, and EROFS uncompressed layouts are read block-by-block; EROFS compressed inodes and NTFS compressed streams still decode the whole file before slicing (compression units are not independently addressable).
 - **`read_file()` still materialises the whole file**: reading a 3.9 GB `vmlinux` takes 3.9 GB of RAM; `extract()` is also whole-file-per-entry for now. For large files, use `open()`/`stream()` and write to disk yourself.
@@ -340,12 +357,12 @@ Write paths are cross-checked with external tools: `fsck.fat -n`, `e2fsck -fn`, 
 - **`read_text()` decoding is strict**: `encoding=` accepts any Python codec (e.g. `gbk`), default UTF-8; invalid bytes raise `UnicodeDecodeError` and are no longer silently replaced with ``.
 - **No context manager**: `with qemu_fs.open(...)` is currently unavailable; file handles and write locks are released when the object is dropped (CPython refcounting/GC). For deterministic release, `del img` and `gc.collect()` explicitly.
 - **`create()` / `write_file()` accept bytes-like only**: passing `str` gives a clear error; `encode()` it first or use `write_text()`.
-- **NTFS capabilities are incomplete**: format-level `capabilities().remove == False` and `supports("remove")` returns False, and `remove()` reports "not supported" explicitly; but `capabilities().create/mkdir/write` are True and `open_writable` depends on opening with `writable=True`. Scripts that rely on delete/link/chmod should check `capabilities()` first.
+- **NTFS write capabilities**: create/mkdir/overwrite/delete/rename are supported (`capabilities().remove/rename == True`); `truncate` is not supported, `chmod` is a no-op (NTFS has no POSIX mode), symbolic links/hard links are not created, and compressed/EFS/reparse attributes are not written. Rename/delete rebuild the directory B+ tree as depth-1 (`$INDEX_ALLOCATION` blocks are reused; a directory whose index exceeds its allocated INDX blocks returns an error instead of allocating new blocks). `$FILE_NAME` parent/name updates apply to the primary name.
 - **Replay copies do not include the backing chain**: on a read-only image with an external backing file, the automatic copy may not find the backing file and errors; prepare a complete copy first.
 - **Encryption / differencing images**: qcow2 AES/LUKS is only recognised and rejected; vdi/vpc/vhdx/qed child disks are explicitly rejected; qcow2 backing chains are capped at 8 levels and off by default.
 - **vmdk** supports single files only (monolithicSparse, streamOptimized, flat); `twoGbMaxExtent*` is unsupported.
-- **NTFS delete is unsupported** (needs B+ tree rebalancing), and compressed/EFS/reparse attributes are not written; EFS encrypted streams are explicitly rejected.
-- **ext4** requires `metadata_csum`; encrypted/casefold directories are unsupported; `meta_bg` volumes refuse writes.
+- **NTFS delete/rename limits**: delete and rename rebuild and flatten the directory index; records with multiple hard-link names update only the primary `$FILE_NAME`, and compressed/EFS/reparse attributes remain read-only. EFS encrypted streams are explicitly rejected. `truncate` is unsupported; use `write_file` to replace content.
+- **ext4** requires `metadata_csum`; encrypted/casefold directories are unsupported; `meta_bg` volumes refuse writes. `truncate` frees tail extent blocks (merging physical runs and zeroing the partial last block), grows sparsely by updating `i_size`, and falls back to whole-file rewrite for inline or non-extent files (capped at 64 MiB for inline files). `rename` supports files and directories across parents (updates `..` and parent `nlink`, degrades htree directories to linear), POSIX overwrite checks, and rejects moving a directory into its own subtree. `chmod`/`set_meta` only persist POSIX mode/mtime on ext4; FAT/NTFS accept chmod as a no-op but reject truncate or rename where unsupported.
 - **ext4 extended attributes (xattr)**: `listxattr` / `getxattr` / `setxattr` / `removexattr` support the `user.` / `trusted.` / `security.` / `system.` namespaces, with values packed 4-byte aligned: they go into the inode body (`128 + i_extra_isize`) if they fit, otherwise an external xattr block is allocated/reused and accounted for in `i_blocks`, and the block is freed when shrinking back. `system.data` carries inline_data and is preserved but not exposed; `system.posix_acl_*` sharing an inode with `system.data` gets no special handling (read and written as-is). Writing an attribute also sets the superblock's `ext_attr` (compat `0x8`) and `extra_isize` (ro `0x40`) bits — without them e2fsprogs ignores inode-body attributes entirely, which was the case for images made by early `qemu_fs mkfs`; writes now fill them in, refreshing the primary superblock and each block group's backup (backup GDT counts are still snapshot semantics, so `e2fsck -b` count diffs are expected). Old inodes with `i_extra_isize=0` have no body space, so attributes always go to an external block — even one byte takes a whole block. `i_blocks` is always recomputed by `recompute_i_blocks()` (data blocks + extent index blocks + external xattr blocks): overwrite, truncate, attribute shrink and delete all take the same path, no more ±8 accumulation. An external block's `e_hash` follows e2fsprogs' rotate-left algorithm (5-bit name hash, value as 32-bit little-endian 16-bit halves) and `h_hash` stays 0 (blocks are not shared, matching `debugfs`).
 - **ext4 hard links**: `link(src, dst)` creates a new one and increments `i_links_count`; with several directory entries pointing at one inode, `stat().inode` is the same, `remove()` just decrements the count and data blocks are freed only when the last link is gone. Existing targets, directories (`hard links to directories are not supported`) and missing sources are refused. `Entry.nlink` gives the hard-link count directly (ext reads `i_links_count`; FAT/NTFS/EROFS/SquashFS return `None`). FAT has neither capability: `xattr: <kind> has no extended attributes (ext2/3/4 only)`, `link: hard links are not supported on <kind>`.
 - **Exceptions, string metadata and legacy names**: exceptions are all `RuntimeError`; `info()` numeric fields and `Entry.mtime` are strings; `Entry.mode` includes type bits; `ls`/`list`, `remove`/`unlink`, `readlink`/`read_link` all coexist; `Entry.inode` is only the low 32-bit view — use `Entry.inode64` (and `inode64` in CLI JSON) for the full inode number.

@@ -3,6 +3,7 @@
 
 pub mod apfs;
 pub mod erofs;
+pub mod exfat;
 pub mod ext;
 pub mod ext_write;
 pub mod fat;
@@ -23,6 +24,7 @@ pub enum FsKind {
     Erofs(erofs::Erofs),
     Squashfs(squashfs::Squashfs),
     Apfs(apfs::Apfs),
+    Exfat(exfat::Exfat),
 }
 
 #[derive(Clone)]
@@ -107,18 +109,19 @@ pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<
         Ok(_) => {}
         Err(e) => note(e),
     }
-    // exFAT is not supported (no exFAT driver)
-    if let Ok(h) = read_vec(&*dev, 3, 8) {
-        if &h == b"EXFAT   " {
-            return Err(Error::new("exFAT is not supported by qemu-fs"));
+    match read_vec(&*dev, 3, 8) {
+        Ok(h) if &h == b"EXFAT   " => {
+            return Ok(FsKind::Exfat(exfat::Exfat::open(dev)?));
         }
+        Ok(_) => {}
+        Err(e) => note(e),
     }
     match read_vec(&*dev, 0, 512) {
         Ok(b) if mbr_fat_ok(&b) => return Ok(FsKind::Fat(fat::Fat::open(dev)?)),
         Ok(_) => {}
         Err(e) => note(e),
     }
-    let list = "FAT12/16/32, ext2/3/4, NTFS, EROFS, SquashFS, APFS";
+    let list = "FAT12/16/32, exFAT, ext2/3/4, NTFS, EROFS, SquashFS, APFS";
     match probe_err {
         Some(e) => Err(Error::new(format!(
             "no supported filesystem found (probed for {list}); first probe failed: {e}"
@@ -890,6 +893,7 @@ impl FsKind {
             FsKind::Erofs(_) => "erofs",
             FsKind::Squashfs(_) => "squashfs",
             FsKind::Apfs(_) => "apfs",
+            FsKind::Exfat(_) => "exfat",
         }
     }
 
@@ -901,6 +905,7 @@ impl FsKind {
             FsKind::Erofs(e) => e.info(),
             FsKind::Squashfs(e) => e.info(),
             FsKind::Apfs(a) => a.info(),
+            FsKind::Exfat(e) => e.info(),
         }
     }
 
@@ -980,6 +985,7 @@ impl FsKind {
                 .collect()),
             FsKind::Squashfs(e) => e.list(p),
             FsKind::Apfs(a) => a.list(p),
+            FsKind::Exfat(e) => e.list(p),
         }
     }
 
@@ -1069,6 +1075,7 @@ impl FsKind {
             FsKind::Erofs(e) => e.read_range(&real, offset, length),
             FsKind::Squashfs(e) => e.read_range(&real, offset, length),
             FsKind::Apfs(a) => a.read_range(&real, offset, length),
+            FsKind::Exfat(e) => e.read_range(&real, offset, length),
         }
     }
 
@@ -1081,6 +1088,7 @@ impl FsKind {
             FsKind::Erofs(e) => e.read_file(&real),
             FsKind::Squashfs(e) => e.read_file(&real),
             FsKind::Apfs(a) => a.read_file(&real),
+            FsKind::Exfat(e) => e.read_file(&real),
         }
     }
 
@@ -1127,6 +1135,7 @@ impl FsKind {
             FsKind::Erofs(e) => Ok(e.stat(path)?.link_target.clone()),
             FsKind::Squashfs(e) => Ok(e.stat_entry(path)?.link_target.clone()),
             FsKind::Apfs(a) => Ok(a.stat_entry(path)?.link_target.clone()),
+            FsKind::Exfat(_) => Ok(None),
         }
     }
 
@@ -1204,6 +1213,7 @@ impl FsKind {
             }
             FsKind::Squashfs(e) => e.stat_entry(path),
             FsKind::Apfs(a) => a.stat_entry(path),
+            FsKind::Exfat(e) => e.stat_entry(path),
         }
     }
 
@@ -1215,6 +1225,7 @@ impl FsKind {
             FsKind::Erofs(_) => false,
             FsKind::Squashfs(_) => false,
             FsKind::Apfs(_) => false,
+            FsKind::Exfat(_) => false,
         }
     }
 
@@ -1228,38 +1239,44 @@ impl FsKind {
             FsKind::Fat(_) => vec![
                 ("read", true), ("write", true), ("create", true), ("mkdir", true),
                 ("remove", true), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", false),
+                ("mtime", false), ("rename", false), ("truncate", false),
                 ("xattr", false), ("link", false),
             ],
             FsKind::Ext(_) => vec![
                 ("read", true), ("write", true), ("create", true), ("mkdir", true),
                 ("remove", true), ("symlink", true), ("chmod", true),
-                ("mtime", true), ("rename", false),
+                ("mtime", true), ("rename", true), ("truncate", true),
                 ("xattr", true), ("link", true),
             ],
             FsKind::Ntfs(_) => vec![
                 ("read", true), ("write", true), ("create", true), ("mkdir", true),
-                ("remove", false), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", false),
+                ("remove", true), ("symlink", false), ("chmod", false),
+                ("mtime", false), ("rename", true), ("truncate", false),
                 ("xattr", false), ("link", false),
             ],
             FsKind::Erofs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
                 ("remove", false), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", false),
+                ("mtime", false), ("rename", false), ("truncate", false),
                 ("xattr", false), ("link", false),
             ],
             FsKind::Squashfs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
                 ("remove", false), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", false),
-                ("xattr", false), ("link", false),
+                ("mtime", false), ("rename", false), ("truncate", false),
+                ("xattr", true), ("link", false),
             ],
             FsKind::Apfs(_) => vec![
                 ("read", true), ("write", false), ("create", false), ("mkdir", false),
                 ("remove", false), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", false),
+                ("mtime", false), ("rename", false), ("truncate", false),
                 ("xattr", true), ("link", false),
+            ],
+            FsKind::Exfat(_) => vec![
+                ("read", true), ("write", false), ("create", false), ("mkdir", false),
+                ("remove", false), ("symlink", false), ("chmod", false),
+                ("mtime", false), ("rename", false), ("truncate", false),
+                ("xattr", false), ("link", false),
             ],
         }
     }
@@ -1314,7 +1331,7 @@ impl FsKind {
             FsKind::Fat(f) => f.create_file(&real, data),
             FsKind::Ext(e) => e.create_file_with(&real, data, mode, mtime),
             FsKind::Ntfs(n) => n.create_file(&real, data),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Err(Error::new(format!(
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1333,7 +1350,7 @@ impl FsKind {
             FsKind::Fat(f) => f.mkdir(&real),
             FsKind::Ext(e) => e.mkdir_with(&real, mode, mtime),
             FsKind::Ntfs(n) => n.mkdir(&real),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Err(Error::new(format!(
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1344,7 +1361,7 @@ impl FsKind {
     pub fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.set_meta(path, mode, mtime),
-            FsKind::Fat(_) | FsKind::Ntfs(_) | FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Ok(()),
+            FsKind::Fat(_) | FsKind::Ntfs(_) | FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Ok(()),
         }
     }
 
@@ -1362,7 +1379,7 @@ impl FsKind {
             FsKind::Ext(e) => e.symlink_with(&real, target, mode, mtime),
             FsKind::Fat(_) => Err(Error::new("fat: symbolic links are not supported")),
             FsKind::Ntfs(_) => Err(Error::new("ntfs: symbolic links are not supported")),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Err(Error::new(format!(
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1376,7 +1393,48 @@ impl FsKind {
             FsKind::Fat(f) => f.remove(&real),
             FsKind::Ext(e) => e.remove(&real),
             FsKind::Ntfs(n) => n.remove(&real),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) => Err(Error::new(format!(
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
+        }
+    }
+
+    /// Rename/move a file or directory (POSIX overwrite semantics where the
+    /// underlying filesystem supports it).
+    pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        let sp = self.resolve_parent(src)?;
+        let dp = self.resolve_parent(dst)?;
+        match self {
+            FsKind::Ext(e) => e.rename(&sp, &dp),
+            FsKind::Ntfs(n) => n.rename(&sp, &dp),
+            FsKind::Fat(_) => Err(Error::new("fat: rename is not supported")),
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
+        }
+    }
+
+    /// Change POSIX permission bits (only ext persists them).
+    pub fn chmod(&self, path: &str, mode: u16) -> Result<()> {
+        match self {
+            FsKind::Ext(e) => e.set_meta(path, Some(mode), None),
+            FsKind::Fat(_) | FsKind::Ntfs(_) => Ok(()),
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
+        }
+    }
+
+    /// Truncate or extend a regular file (ext only).
+    pub fn truncate(&self, path: &str, size: u64) -> Result<()> {
+        match self {
+            FsKind::Ext(e) => e.truncate(path, size),
+            FsKind::Fat(_) => Err(Error::new("fat: truncate is not supported")),
+            FsKind::Ntfs(_) => Err(Error::new("ntfs: truncate is not supported")),
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1393,8 +1451,9 @@ impl FsKind {
         match self {
             FsKind::Ext(e) => e.list_xattr(&self.resolve_parent(path)?),
             FsKind::Apfs(a) => a.list_xattr(path),
+            FsKind::Squashfs(e) => e.list_xattr(path),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4 and APFS only)",
+                "xattr: {} has no extended attributes (ext2/3/4, APFS and SquashFS only)",
                 self.kind()
             ))),
         }
@@ -1404,8 +1463,9 @@ impl FsKind {
         match self {
             FsKind::Ext(e) => e.get_xattr(&self.resolve_parent(path)?, name),
             FsKind::Apfs(a) => a.get_xattr(path, name),
+            FsKind::Squashfs(e) => e.get_xattr(path, name),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4 and APFS only)",
+                "xattr: {} has no extended attributes (ext2/3/4, APFS and SquashFS only)",
                 self.kind()
             ))),
         }
@@ -1414,9 +1474,12 @@ impl FsKind {
     pub fn set_xattr(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.set_xattr(&self.resolve_parent(path)?, name, value),
-            FsKind::Apfs(_) => Err(Error::new("apfs: filesystem is read-only")),
+            FsKind::Apfs(_) | FsKind::Squashfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4 and APFS only)",
+                "xattr: {} has no extended attributes (ext2/3/4, APFS and SquashFS only)",
                 self.kind()
             ))),
         }
@@ -1425,9 +1488,12 @@ impl FsKind {
     pub fn remove_xattr(&self, path: &str, name: &str) -> Result<()> {
         match self {
             FsKind::Ext(e) => e.remove_xattr(&self.resolve_parent(path)?, name),
-            FsKind::Apfs(_) => Err(Error::new("apfs: filesystem is read-only")),
+            FsKind::Apfs(_) | FsKind::Squashfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+                "{}: filesystem is read-only",
+                self.kind()
+            ))),
             _ => Err(Error::new(format!(
-                "xattr: {} has no extended attributes (ext2/3/4 and APFS only)",
+                "xattr: {} has no extended attributes (ext2/3/4, APFS and SquashFS only)",
                 self.kind()
             ))),
         }

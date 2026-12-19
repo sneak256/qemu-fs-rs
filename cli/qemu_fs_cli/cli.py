@@ -20,7 +20,8 @@ import qemu_fs
 
 SUMMARY = (
     "Read, write and format disk images (qcow2, raw, vmdk, vhdx) and the "
-    "ext4/FAT/NTFS/EROFS/SquashFS/APFS filesystems inside them (APFS read-only) - "
+    "ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS filesystems inside them "
+    "(exFAT/EROFS/SquashFS/APFS read-only), plus LVM2 logical volume lookup - "
     "no root, no mount, no FUSE."
 )
 
@@ -112,8 +113,27 @@ def _open(args, writable=False, backup=False):
     )
 
 
+def _select_lv(img, name):
+    vols = img.logical_volumes()
+    matches = [v for v in vols if name in (v.name, f"{v.vg}/{v.name}")]
+    if not matches:
+        known = ", ".join(f"{v.vg}/{v.name}" for v in vols) or "none"
+        raise SystemExit(f"qemu-fs: error: logical volume {name!r} not found (available: {known})")
+    if len(matches) > 1:
+        raise SystemExit(f"qemu-fs: error: logical volume name {name!r} is ambiguous; use vg/name")
+    lv = matches[0]
+    if not lv.available:
+        raise SystemExit(f"qemu-fs: error: logical volume {lv.vg}/{lv.name} is not readable: {lv.reason}")
+    return lv
+
+
 def _fs(args, writable=False, backup=False):
     img = _open(args, writable=writable, backup=backup)
+    lv = getattr(args, "lv", None)
+    if lv:
+        if getattr(args, "partition", None) is not None:
+            raise SystemExit("qemu-fs: error: --partition cannot be combined with --lv")
+        return _select_lv(img, lv).open().filesystem()
     return img.filesystem(partition=getattr(args, "partition", None))
 
 
@@ -150,6 +170,28 @@ def _cmd_partitions(args):
     else:
         for p in parts:
             print(f"{p['index']}: {p['kind']} @ {p['start']} ({p['length']} bytes) {p['label']}")
+
+
+def _cmd_lvs(args):
+    img = _open(args)
+    vols = []
+    for lv in img.logical_volumes():
+        vols.append({
+            "vg": lv.vg,
+            "name": lv.name,
+            "uuid": lv.uuid,
+            "size": lv.size,
+            "status": lv.status,
+            "available": bool(lv.available),
+            "reason": lv.reason,
+        })
+    if args.json:
+        _print_json(vols)
+        return
+    for v in vols:
+        state = "ok" if v["available"] else f"unavailable ({v['reason']})"
+        status = ",".join(v["status"]) if isinstance(v["status"], (list, tuple)) else v["status"]
+        print(f"{v['vg']}/{v['name']} size={v['size']} status={status} {state}")
 
 
 def _cmd_ls(args):
@@ -386,6 +428,74 @@ def _cmd_link(args):
     print(f"linked {src} -> {dst}")
 
 
+def _src_dst(args, verb):
+    _, embedded = _split_target(args.image)
+    rest = list(args.rest)
+    if embedded is not None:
+        if len(rest) != 1:
+            raise SystemExit(f"qemu-fs: error: {verb}: give either image:/src dst or image src dst")
+        src, dst = embedded, rest[0]
+    else:
+        if len(rest) != 2:
+            raise SystemExit(f"qemu-fs: error: {verb}: give either image:/src dst or image src dst")
+        src, dst = rest
+    return src, dst
+
+
+def _dst_target(args, verb):
+    _, embedded = _split_target(args.image)
+    rest = list(args.rest)
+    if embedded is not None:
+        if len(rest) != 1:
+            raise SystemExit(f"qemu-fs: error: {verb}: give either image:/path arg or image path arg")
+        return embedded, rest[0]
+    if len(rest) != 2:
+        raise SystemExit(f"qemu-fs: error: {verb}: give either image:/path arg or image path arg")
+    return rest
+
+
+def _cmd_rename(args):
+    src, dst = _src_dst(args, "rename")
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.rename(_norm(src), _norm(dst))
+    print(f"renamed {src} -> {dst}")
+
+
+def _cmd_chmod(args):
+    path, mode_text = _dst_target(args, "chmod")
+    try:
+        mode = int(mode_text, 8)
+    except ValueError:
+        raise SystemExit(f"qemu-fs: error: bad octal mode {mode_text!r}")
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.chmod(_norm(path), mode)
+    print(f"chmod {mode:04o} {path}")
+
+
+def _cmd_truncate(args):
+    path, size_text = _dst_target(args, "truncate")
+    try:
+        size = _size(size_text)
+    except ValueError:
+        raise SystemExit(f"qemu-fs: error: bad size {size_text!r}")
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.truncate(_norm(path), size)
+    print(f"truncated {path} to {size} bytes")
+
+
+def _cmd_readlink(args):
+    _, paths = _target(args, args.rest, minimum=1, maximum=1)
+    fs = _fs(args)
+    print(fs.readlink(_norm(paths[0])))
+
+
+def _cmd_symlink(args):
+    path, target = _dst_target(args, "symlink")
+    fs = _fs(args, writable=True, backup=args.backup)
+    fs.symlink(_norm(path), target)
+    print(f"symlink {path} -> {target}")
+
+
 def _cmd_import(args):
     _, embedded = _split_target(args.image)
     rest = list(args.rest)
@@ -493,11 +603,33 @@ def main(argv=None):
         argv = sys.argv[1:]
     # --json is a global switch, but people type it after the subcommand.
     argv = list(argv)
+    # Hoist global switches that people commonly type after the subcommand.
+    lv_opt = []
+    rest_argv = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--lv":
+            if i + 1 >= len(argv):
+                argv = argv[:i]
+                break
+            lv_opt = ["--lv", argv[i + 1]]
+            i += 2
+            continue
+        if a.startswith("--lv="):
+            lv_opt = [a]
+            i += 1
+            continue
+        rest_argv.append(a)
+        i += 1
+    argv = lv_opt + rest_argv
     if "--json" in argv:
         argv = ["--json"] + [a for a in argv if a != "--json"]
     p = argparse.ArgumentParser(prog="qemu-fs", description=SUMMARY)
     p.add_argument("--version", action="version", version=f"%(prog)s {_version()}")
     p.add_argument("--json", action="store_true", help="machine readable output")
+    p.add_argument("--lv", default=None, metavar="NAME",
+                   help="operate inside LVM2 logical volume NAME (name or vg/name)")
     p.add_argument("--allow-backing", action="store_true", help="open qcow2 backing files")
     p.add_argument("-f", "--format", default=None, help="force image format instead of probing")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -512,6 +644,7 @@ def main(argv=None):
 
     q = cmd("info", "show format metadata", _cmd_info, paths=False)
     q = cmd("partitions", "list partitions", _cmd_partitions, paths=False)
+    q = cmd("lvs", "list LVM2 logical volumes", _cmd_lvs, paths=False)
     q = cmd("probe", "show candidate formats", _cmd_probe, paths=False)
 
     q = cmd("ls", "list a directory", _cmd_ls)
@@ -577,6 +710,25 @@ def main(argv=None):
     q = cmd("link", "create a hard link", _cmd_link)
     q.add_argument("--partition", type=int, default=None)
     q.add_argument("--backup", action="store_true")
+
+    q = cmd("rename", "rename or move a file or directory", _cmd_rename)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("chmod", "change permission bits", _cmd_chmod)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("truncate", "truncate or sparsely extend a file", _cmd_truncate)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("symlink", "create a symbolic link", _cmd_symlink)
+    q.add_argument("--partition", type=int, default=None)
+    q.add_argument("--backup", action="store_true")
+
+    q = cmd("readlink", "print a symbolic link's target", _cmd_readlink)
+    q.add_argument("--partition", type=int, default=None)
 
     q = sub.add_parser("extract", help="extract a tree, preserving mode/mtime")
     q.add_argument("image")
