@@ -1563,9 +1563,24 @@ impl Ntfs {
         self.write_attribute_list(number, &raw, &attrs)
     }
 
+    fn index_entry_key(e: &[u8]) -> Option<&[u8]> {
+        if e.len() < 26 {
+            return None;
+        }
+        let klen = rd_le16(e, 10) as usize;
+        if klen < 66 || 16 + klen > e.len() {
+            return None;
+        }
+        Some(&e[16..16 + klen])
+    }
+
     /// Turn an empty-of-allocation directory into a B+tree: one INDX block holds
     /// every entry, the resident root shrinks to a subnode pointer.
-    fn create_index_allocation(&self, dir_rec: &Record, entries: &[u8]) -> Result<()> {
+    fn create_index_allocation(
+        &self,
+        dir_rec: &Record,
+        entries: &mut Vec<(u64, Vec<u8>)>,
+    ) -> Result<()> {
         let cs = self.cluster_size as usize;
         let bps = self.bytes_per_sector as usize;
         // Keep the index block size from $INDEX_ROOT. It may be smaller than
@@ -1581,7 +1596,18 @@ impl Ntfs {
         let entry_off = ((usa_off + usa_cnt * 2 + 7) & !7usize) - 0x18;
         let hdr = 0x18usize;
         let start = hdr + entry_off;
-        let mut body: Vec<u8> = entries.to_vec();
+        // Keep the first INDX block sorted with the same $UpCase collation as
+        // the resident root and the rebuild path. A new directory that spills
+        // directly into $INDEX_ALLOCATION has no later rebuild to fix it.
+        entries.sort_by(|a, b| {
+            let ka = Self::index_entry_key(&a.1).unwrap_or(&[]);
+            let kb = Self::index_entry_key(&b.1).unwrap_or(&[]);
+            self.compare_index_keys(ka, kb)
+        });
+        let mut body: Vec<u8> = Vec::new();
+        for (_, e) in entries.iter() {
+            body.extend_from_slice(e);
+        }
         body.extend_from_slice(&index_entry(0, &[], true, None));
         if start + body.len() > bs {
             self.free_clusters(&clusters)?;
@@ -1635,7 +1661,6 @@ impl Ntfs {
         dir_rec: &Record,
         child_ref: u64,
         key: &[u8],
-        name: &str,
     ) -> Result<()> {
         // 1) try the resident $INDEX_ROOT
         let root = dir_rec
@@ -1682,23 +1707,16 @@ impl Ntfs {
             return Err(Error::new("ntfs: malformed directory index"));
         };
         let new_entry = index_entry(child_ref, key, false, None);
-        let upper = |s: &str| s.to_uppercase();
-        let target = upper(name);
+        // Insert by the volume's $I30 collation ($UpCase 1:1 UTF-16 code
+        // units), comparing full $FILE_NAME keys as raw bytes. Using Rust
+        // to_uppercase()/chars here splits surrogate pairs and expands ß to SS,
+        // producing an unsorted resident $INDEX_ROOT for ntfs-3g/Windows.
         let mut at = items.len();
         for (i, (_fr, e)) in items.iter().enumerate() {
-            let klen = rd_le16(e, 10) as usize;
-            if e.len() >= 16 + klen && klen >= 66 {
-                let key = &e[16..16 + klen];
-                let nl = key[64] as usize;
-                if 66 + nl * 2 <= key.len() {
-                    let mut s = String::new();
-                    for c in key[66..66 + nl * 2].chunks_exact(2) {
-                        s.push(char::from_u32(u16::from_le_bytes([c[0], c[1]]) as u32).unwrap_or('\u{fffd}'));
-                    }
-                    if upper(&s) > target {
-                        at = i;
-                        break;
-                    }
+            if let Some(old_key) = Self::index_entry_key(e) {
+                if self.compare_index_keys(key, old_key).is_lt() {
+                    at = i;
+                    break;
                 }
             }
         }
@@ -1724,8 +1742,7 @@ impl Ntfs {
         }
         // 2) create the first $INDEX_ALLOCATION block, moving all entries into it
         if !dir_rec.attrs.iter().any(|a| a.kind == ATTR_INDEX_ALLOCATION) {
-            let entries = &body[..body.len() - term.len()];
-            self.create_index_allocation(dir_rec, entries)?;
+            self.create_index_allocation(dir_rec, &mut items)?;
             return Ok(());
         }
         // 3) when $INDEX_ALLOCATION already exists, merge and rebuild the
@@ -1798,19 +1815,10 @@ impl Ntfs {
             }
             let mut at = items.len();
             for (i, e) in items.iter().enumerate() {
-                let klen = rd_le16(e, 10) as usize;
-                if e.len() >= 16 + klen && klen >= 66 {
-                    let keyb = &e[16..16 + klen];
-                    let nl = keyb[64] as usize;
-                    if 66 + nl * 2 <= keyb.len() {
-                        let mut s = String::new();
-                        for c in keyb[66..66 + nl * 2].chunks_exact(2) {
-                            s.push(char::from_u32(u16::from_le_bytes([c[0], c[1]]) as u32).unwrap_or('\u{fffd}'));
-                        }
-                        if upper(&s) > target {
-                            at = i;
-                            break;
-                        }
+                if let Some(keyb) = Self::index_entry_key(e) {
+                    if self.compare_index_keys(key, keyb).is_lt() {
+                        at = i;
+                        break;
                     }
                 }
             }
@@ -2484,7 +2492,7 @@ impl Ntfs {
         self.write_record(number, &raw)?;
         let child_ref = number | ((seq as u64) << 48);
         let key = index_key(prent.number, &name, false, data.len() as u64, data.len() as u64, times);
-        if let Err(e) = self.insert_index_entry(&prent, child_ref, &key, &name) {
+        if let Err(e) = self.insert_index_entry(&prent, child_ref, &key) {
             // roll the allocation back so the volume stays consistent
             let _ = self.free_clusters(&clusters);
             let _ = self.free_mft_record(number);
@@ -2563,7 +2571,7 @@ impl Ntfs {
         self.write_record(number, &raw)?;
         let child_ref = number | ((seq as u64) << 48);
         let key = index_key(prent.number, &name, true, 0, 0, times);
-        if let Err(e) = self.insert_index_entry(&prent, child_ref, &key, &name) {
+        if let Err(e) = self.insert_index_entry(&prent, child_ref, &key) {
             let _ = self.free_mft_record(number);
             return Err(e);
         }

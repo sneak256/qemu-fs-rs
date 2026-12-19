@@ -309,10 +309,10 @@ qemu-fs-rs/
 
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp；exFAT 需 mkfs.exfat（EXFAT_TOOLS）；SquashFS xattr 需 mksquashfs（SQUASHFS_TOOLS）；LVM 夹具为纯 Python 生成
-python3 tests/test_all.py        # 1.7.1 验证环境（有 mkntfs/ntfsfix）1036 passed, 0 failed；fsck.fat/mkfs.exfat/mksquashfs 相关检查在工具可用时自动追加
+python3 tests/test_all.py        # 1.7.2 验证环境（有 mkntfs/ntfsfix）1045 passed, 0 failed；fsck.fat/mkfs.exfat/mksquashfs 相关检查在工具可用时自动追加
 ```
 
-覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/exFAT/ext4/NTFS/SquashFS/APFS 读取（跨 extent、跨 runlist、80 项索引目录、SquashFS 四压缩器与 300 项目录、SquashFS xattr 含二进制/空值/长 OOL 值、测试生成的 APFS 未封存/封存/多卷/卷组/64 位 inode/Unicode/加密/损坏镜像，含 xattr、符号链接与 decmpfs 压缩、UDIF raw/zlib/ignored 块与无 MBR 的 GPT 分区）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，1.7.0 新增的 SquashFS xattr 表解析、exFAT 只读支持、LVM2 裸盘/MBR/GPT PV 扫描与 LV 映射（含环绕 MDA、thin/striped 不可用原因、LV 内 ext4）、NTFS 删除/重命名与索引重建及 `ntfsfix -n` 校验、ext4 rename/chmod/truncate（含 inline 镜像）与 `e2fsck -fn` 校验，以及 wheel 与 cargo 两套 CLI 的 `lvs`/`--lv`/`rename`/`chmod`/`truncate`/`symlink`/`readlink` 用例；1.7.1 回归覆盖 ext4 稀疏 truncate（`debugfs punch` + `e2fsck -fn`）、普通文件父路径与 `.`/`..` 叶子名拒绝（镜像字节不变）、NTFS 仅改大小写重命名、UTF-16/`$UpCase` 排序与硬链接拒绝，以及可选的 64 KiB 簇 / 4 KiB 索引块 NTFS 多块重建（`ntfsfix -n` 校验）。
+覆盖所有格式的数据读取（压缩簇、扩展 L2、backing 链）、元数据、MBR/GPT、FAT/exFAT/ext4/NTFS/SquashFS/APFS 读取（跨 extent、跨 runlist、80 项索引目录、SquashFS 四压缩器与 300 项目录、SquashFS xattr 含二进制/空值/长 OOL 值、测试生成的 APFS 未封存/封存/多卷/卷组/64 位 inode/Unicode/加密/损坏镜像，含 xattr、符号链接与 decmpfs 压缩、UDIF raw/zlib/ignored 块与无 MBR 的 GPT 分区）、三种文件系统写入往返、ext4 inline_data 与 htree、强碎片文件、脏卷日志回放、NTFS 压缩流与 ADS、qcow2 快照 COW / 稀疏 L1 / 多 L1 / 跨 refcount 块，1.7.0 新增的 SquashFS xattr 表解析、exFAT 只读支持、LVM2 裸盘/MBR/GPT PV 扫描与 LV 映射（含环绕 MDA、thin/striped 不可用原因、LV 内 ext4）、NTFS 删除/重命名与索引重建及 `ntfsfix -n` 校验、ext4 rename/chmod/truncate（含 inline 镜像）与 `e2fsck -fn` 校验，以及 wheel 与 cargo 两套 CLI 的 `lvs`/`--lv`/`rename`/`chmod`/`truncate`/`symlink`/`readlink` 用例；1.7.1 回归覆盖 ext4 稀疏 truncate（`debugfs punch` + `e2fsck -fn`）、普通文件父路径与 `.`/`..` 叶子名拒绝（镜像字节不变）、NTFS 仅改大小写重命名、UTF-16/`$UpCase` 排序与硬链接拒绝，以及可选的 64 KiB 簇 / 4 KiB 索引块 NTFS 多块重建（`ntfsfix -n` 校验）。1.7.2 回归（`t_ntfs_172`）使用独立原始 NTFS 解析器断言新建目录的常驻 `$INDEX_ROOT` 与恰好首次溢出到 INDX 的目录块在创建时即按卷 `$UpCase` 表排序（`strasse` < `straße` < `😀emoji`）。
 
 健壮性：仓库自带三层模糊测试，全部要求“损坏镜像只能报错，不能 panic/越界/超大分配”。
 
@@ -357,7 +357,7 @@ python fuzz/atheris_qemu_fs.py fuzz/corpus
 - **`read_text()` 解码是严格的**：`encoding=` 接受任意 Python 编解码器（如 `gbk`），默认 UTF-8；非法字节抛 `UnicodeDecodeError`，不再静默替换成 `�`。
 - **没有上下文管理器**：`with qemu_fs.open(...)` 目前不可用；文件句柄和写锁靠对象释放（CPython 引用计数/GC）。需要确定性释放时显式 `del img` 并 `gc.collect()`。
 - **`create()` / `write_file()` 只接受 bytes-like**：传 `str` 会得到明确 error，请先 `encode()` 或用 `write_text()`。
-- **NTFS 写能力**：支持建文件/建目录/覆盖写/删除/重命名（`capabilities().remove/rename == True`）；不支持 `truncate`，`chmod` 是空操作（NTFS 没有 POSIX mode），不支持创建符号链接/硬链接，不写压缩/EFS/reparse 属性。删除/重命名会把目录 B+ 树重建为 depth-1（复用已有 `$INDEX_ALLOCATION` 块；索引超出已分配 INDX 块容量时报错而不是新分配块）。目录项按卷 `$UpCase` 表做 1:1 UTF-16 code unit 排序（与 Windows/ntfs-3g 一致，含非 BMP 字符）；索引块大小取自 `$INDEX_ROOT`，64 KiB 簇卷上的 4 KiB 索引块使用按扇区计数的 INDX VCN；被镜像的 MFT 记录会同步更新 `$MFTMirr`。仅大小写变化的 rename 会更新存储名称；`$FILE_NAME` 的父目录/名称更新作用于主文件名。
+- **NTFS 写能力**：支持建文件/建目录/覆盖写/删除/重命名（`capabilities().remove/rename == True`）；不支持 `truncate`，`chmod` 是空操作（NTFS 没有 POSIX mode），不支持创建符号链接/硬链接，不写压缩/EFS/reparse 属性。删除/重命名会把目录 B+ 树重建为 depth-1（复用已有 `$INDEX_ALLOCATION` 块；索引超出已分配 INDX 块容量时报错而不是新分配块）。目录项按卷 `$UpCase` 表做 1:1 UTF-16 code unit 排序（与 Windows/ntfs-3g 一致，含非 BMP 字符），覆盖常驻 `$INDEX_ROOT` 插入、首次 `$INDEX_ALLOCATION` 溢出、查找与重建全部路径；索引块大小取自 `$INDEX_ROOT`，64 KiB 簇卷上的 4 KiB 索引块使用按扇区计数的 INDX VCN；被镜像的 MFT 记录会同步更新 `$MFTMirr`。仅大小写变化的 rename 会更新存储名称；`$FILE_NAME` 的父目录/名称更新作用于主文件名。
 - **replay 副本不含 backing 链**：只读镜像带外部 backing 时，自动副本可能找不到 backing 文件并报错；请先准备完整副本。
 - **加密/差异盘**：qcow2 AES/LUKS 只识别报错；vdi/vpc/vhdx/qed 的 child 盘明确报错；qcow2 backing 最多 8 层且默认关闭。
 - **vmdk** 只支持单文件（monolithicSparse、streamOptimized、flat）；`twoGbMaxExtent*` 不支持。

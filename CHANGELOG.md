@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.2
+
+Bug-fix release for 1.7.1 (the `v1.7.0` and `v1.7.1` tags and releases are unchanged). Completes the NTFS `$UpCase` collation fix for resident directories and the first INDX spill.
+
+- **NTFS resident `$INDEX_ROOT` insertion order (P2)**: `insert_index_entry()` now places new entries using `compare_index_keys()` against the full `$FILE_NAME` key instead of decoding names with `char::from_u32` and comparing Rust `to_uppercase()` strings. Names such as `strasse` vs `straße` and non-BMP surrogate pairs follow the volume's `$UpCase` table from the very first create, so ntfs-3g/Windows binary searches find entries in newly created directories without waiting for a later rebuild. The unreachable legacy INDX fallback was updated to the same comparator as well.
+- **NTFS first `$INDEX_ALLOCATION` spill order (P2)**: `create_index_allocation()` now parses and sorts its entries with the same `$UpCase` collation before writing the first INDX block, so a new directory that outgrows its resident root is correctly ordered immediately (not only after a subsequent create/rename/remove rebuild).
+- **Tests and packaging**: added `t_ntfs_172` with an independent raw NTFS parser (boot sector/MFT runlist, `$UpCase` table, `$INDEX_ROOT`, `$INDEX_ALLOCATION` INDX blocks) asserting `strasse` < `straße` < `😀emoji` in a new resident directory and in a new directory at the exact first spill to INDX. Bumped `qemu-fs` and `qemu-fs-cli` to 1.7.2 (`qemu-fs-cli` depends on `qemu-fs>=1.7.2`); README/README.zh-CN updated with the verification result and the complete NTFS collation path. Python suite `1045 passed / 0 failed` in the verification environment with `mkntfs`/`ntfsfix`; `cargo test --release --offline` passes (unit tests, `fuzz_malformed`, doc-test).
+
 ## 1.7.1
 
 Bug-fix release for 1.7.0 (the `v1.7.0` tag and release are unchanged). Fixes two data-corruption bugs and the P2 correctness issues found in review, plus 64 KiB-cluster NTFS hardening discovered while verifying them.

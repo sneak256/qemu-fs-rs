@@ -5106,6 +5106,242 @@ def t_ntfs_171():
         shutil.rmtree(td, ignore_errors=True)
 
 
+class _NtfsRaw:
+    """Minimal independent NTFS reader used to inspect raw directory indexes."""
+
+    def __init__(self, path):
+        with open(path, "rb") as f:
+            self.d = f.read()
+        d = self.d
+        self.bps = struct.unpack_from("<H", d, 0x0b)[0]
+        self.cs = self.bps * d[0x0d]
+        rs_b = struct.unpack_from("<b", d, 0x40)[0]
+        self.rs = (1 << (-rs_b)) if rs_b < 0 else rs_b * self.cs
+        mft_lcn = struct.unpack_from("<Q", d, 0x30)[0]
+        raw0 = self._fixup(d[mft_lcn * self.cs:mft_lcn * self.cs + self.rs], self.bps)
+        attrs0 = self._attrs(raw0)
+        mft = next(a for a in attrs0 if a["kind"] == 0x80 and a["name"] == "")
+        self.mft_runs = mft["runs"] if mft["nonres"] else None
+        self.mft_data = None if mft["nonres"] else mft["value"]
+        rec10 = self.record(10)
+        up = next(a for a in rec10["attrs"] if a["kind"] == 0x80 and a["name"] == "")
+        up = self._read_runs(up["runs"], 0, up["real_size"]) if up["nonres"] else up["value"]
+        self.upcase = struct.unpack_from("<65536H", up, 0)
+
+    def _fixup(self, buf, sector):
+        b = bytearray(buf)
+        if len(b) >= 8 and b[:4] in (b"FILE", b"INDX"):
+            usa_off, usa_cnt = struct.unpack_from("<HH", b, 4)
+            for i in range(1, usa_cnt):
+                end = i * sector
+                if end > len(b) or usa_off + i * 2 + 2 > len(b):
+                    break
+                b[end - 2:end] = b[usa_off + i * 2:usa_off + i * 2 + 2]
+        return bytes(b)
+
+    @staticmethod
+    def _parse_runs(b):
+        runs = []
+        p = 0
+        lcn = 0
+        while p < len(b):
+            h = b[p]
+            p += 1
+            if h == 0:
+                break
+            nlen, olen = h & 0x0f, h >> 4
+            if nlen == 0 or p + nlen + olen > len(b):
+                break
+            length = int.from_bytes(b[p:p + nlen], "little")
+            p += nlen
+            if olen == 0:
+                runs.append((None, length))
+            else:
+                lcn += int.from_bytes(b[p:p + olen], "little", signed=True)
+                p += olen
+                runs.append((lcn, length))
+        return runs
+
+    def _attrs(self, raw):
+        out = []
+        pos = struct.unpack_from("<H", raw, 20)[0]
+        used = min(len(raw), struct.unpack_from("<I", raw, 24)[0])
+        while pos + 8 <= used:
+            kind, length = struct.unpack_from("<II", raw, pos)
+            if kind == 0xffffffff or length < 24 or pos + length > len(raw):
+                break
+            nonres = raw[pos + 8]
+            nlen, noff = raw[pos + 9], struct.unpack_from("<H", raw, pos + 10)[0]
+            name = raw[pos + noff:pos + noff + nlen * 2].decode("utf-16le", "replace") if nlen else ""
+            a = {"kind": kind, "name": name, "nonres": bool(nonres)}
+            if nonres:
+                run_off = struct.unpack_from("<H", raw, pos + 0x20)[0]
+                a["real_size"] = struct.unpack_from("<Q", raw, pos + 0x30)[0]
+                a["runs"] = self._parse_runs(raw[pos + run_off:pos + length])
+                a["value"] = None
+            else:
+                vlen, voff = struct.unpack_from("<I", raw, pos + 16)[0], struct.unpack_from("<H", raw, pos + 20)[0]
+                a["value"] = raw[pos + voff:pos + voff + vlen]
+                a["runs"] = []
+                a["real_size"] = vlen
+            out.append(a)
+            pos = (pos + length + 7) & ~7
+        return out
+
+    def _read_runs(self, runs, off, size):
+        out = bytearray()
+        pos = 0
+        for lcn, length in runs:
+            n = length * self.cs
+            start, end = pos, pos + n
+            pos = end
+            s, e = max(off, start), min(off + size, end)
+            if e <= s:
+                continue
+            if lcn is None:
+                out.extend(b"\0" * (e - s))
+            else:
+                out.extend(self.d[lcn * self.cs + (s - start):lcn * self.cs + (e - start)])
+            if len(out) >= size:
+                break
+        return bytes(out[:size])
+
+    def _mft_bytes(self, number):
+        off = number * self.rs
+        if self.mft_runs is not None:
+            return self._read_runs(self.mft_runs, off, self.rs)
+        return self.mft_data[off:off + self.rs]
+
+    def record(self, number):
+        raw = self._fixup(self._mft_bytes(number), self.bps)
+        flags = struct.unpack_from("<H", raw, 22)[0]
+        return {"flags": flags, "attrs": self._attrs(raw)}
+
+    @staticmethod
+    def _index_pairs(value, hdr_off):
+        if len(value) < hdr_off + 16:
+            return []
+        entry_off, idx_len = struct.unpack_from("<II", value, hdr_off)
+        pos = hdr_off + entry_off
+        end = min(len(value), hdr_off + idx_len)
+        out = []
+        while pos + 16 <= end:
+            fr, elen, klen, fl = struct.unpack_from("<QHHH", value, pos)
+            if elen < 16 or pos + elen > len(value):
+                break
+            if fl & 2:
+                break
+            key = value[pos + 16:pos + 16 + klen]
+            if len(key) >= 66:
+                out.append((fr, key))
+            pos += elen
+        return out
+
+    def pairs(self, number):
+        rec = self.record(number)
+        out = []
+        root = next((a for a in rec["attrs"] if a["kind"] == 0x90), None)
+        if root is not None:
+            out += self._index_pairs(root["value"], 16)
+        alloc = next((a for a in rec["attrs"] if a["kind"] == 0xa0), None)
+        if alloc is not None and root is not None:
+            bs = struct.unpack_from("<I", root["value"], 8)[0]
+            if alloc["nonres"]:
+                total = sum((l or 0) * self.cs for l, _ in alloc["runs"])
+                data = self._read_runs(alloc["runs"], 0, max(total, alloc["real_size"]))
+            else:
+                data = alloc["value"]
+            for off in range(0, len(data) - bs + 1, bs):
+                blk = self._fixup(data[off:off + bs], self.bps)
+                if blk[:4] == b"INDX":
+                    out += self._index_pairs(blk, 0x18)
+        return out
+
+    def _units(self, key):
+        nl = key[64]
+        raw = key[66:66 + nl * 2]
+        return struct.unpack("<%dH" % nl, raw)
+
+    def names(self, number):
+        out = []
+        for fr, key in self.pairs(number):
+            nl, ns = key[64], key[65]
+            if ns != 2 and nl:
+                out.append((key[66:66 + nl * 2].decode("utf-16le", "replace"), fr))
+        return out
+
+    def lookup(self, parent, name):
+        want = struct.unpack("<%dH" % (len(name.encode("utf-16le")) // 2), name.encode("utf-16le"))
+        wup = tuple(self.upcase[u] for u in want)
+        for fr, key in self.pairs(parent):
+            units = self._units(key)
+            if len(units) == len(want) and tuple(self.upcase[u] for u in units) == wup:
+                return fr & 0x0000ffffffffffff
+        return None
+
+    def sort_names(self, names):
+        def k(name):
+            u = struct.unpack("<%dH" % (len(name.encode("utf-16le")) // 2), name.encode("utf-16le"))
+            return tuple(self.upcase[x] for x in u), len(u), u
+        return sorted(names, key=k)
+
+
+def t_ntfs_172():
+    """1.7.2: resident $INDEX_ROOT and the first spilled INDX block must be
+    sorted with the volume's $UpCase collation at insertion time."""
+    print("ntfs resident/INDX collation (1.7.2)")
+    src = os.path.join(IMG, "ntfs.img")
+    if not os.path.exists(src):
+        print("  SKIP ntfs 1.7.2 (no image)")
+        return
+    td = tempfile.mkdtemp(prefix="qfs_172_ntfs_")
+    try:
+        work = os.path.join(td, "ntfs.img")
+        shutil.copyfile(src, work)
+        special = ["straße", "strasse", "😀emoji"]
+        # The 5th entry fills the resident index and spills to the first INDX
+        # block; stop there so no later rebuild can silently repair the order.
+        spill = special + ["a00_longname.txt", "a01_longname.txt"]
+        fs = q.open(work, writable=True).filesystem()
+        fs.mkdir("/t")
+        for n in special:
+            fs.create("/t/" + n, n.encode())
+        fs.mkdir("/spill")
+        for n in spill:
+            fs.create("/spill/" + n, b"x")
+        check("172 ntfs special names readable",
+              all(fs.read_file("/t/" + n) == n.encode() for n in special))
+        check("172 ntfs spill listing count", len(fs.ls("/spill")) == len(spill),
+              str(len(fs.ls("/spill"))))
+        fs = None
+        gc.collect()
+        raw = _NtfsRaw(work)
+        tno = raw.lookup(5, "t")
+        sno = raw.lookup(5, "spill")
+        check("172 ntfs found raw dirs", tno is not None and sno is not None)
+        trec, srec = raw.record(tno), raw.record(sno)
+        check("172 ntfs resident root stays resident",
+              not any(a["kind"] == 0xa0 for a in trec["attrs"]))
+        check("172 ntfs spill dir has INDEX_ALLOCATION",
+              any(a["kind"] == 0xa0 for a in srec["attrs"]))
+        want_t = raw.sort_names(special)
+        want_s = raw.sort_names(spill)
+        check("172 ntfs expected UpCase order",
+              want_t == ["strasse", "straße", "😀emoji"], repr(want_t))
+        tnames = [n for n, _ in raw.names(tno)]
+        snames = [n for n, _ in raw.names(sno)]
+        check("172 ntfs resident INDEX_ROOT raw order", tnames == want_t, repr(tnames))
+        check("172 ntfs first INDX block raw order", snames == want_s, repr(snames))
+        fs = q.open(work).filesystem()
+        check("172 ntfs reopen reads",
+              all(fs.read_file("/t/" + n) == n.encode() for n in special) and
+              len(fs.ls("/spill")) == len(spill))
+        fs = None
+        gc.collect()
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main():
     def run(fn, *a, **kw):
         """A fixture that needs qemu-img/mkfs/find is not a code failure:
@@ -5205,6 +5441,7 @@ def main():
     run(t_path_parent_validation_171)
     run(t_ntfs_171)
     run(t_ntfs_64k_171)
+    run(t_ntfs_172)
     run(t_ext4_sparse)
     run(t_squashfs_bigdir)
     run(t_qcow2_zero_cluster)
