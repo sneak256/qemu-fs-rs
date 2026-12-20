@@ -698,7 +698,9 @@ impl Ntfs {
             let it = items
                 .iter()
                 .find(|i| self.names_equal(&i.name, part))
-                .ok_or_else(|| Error::new(format!("ntfs: not found: {part}")))?;
+                .ok_or_else(|| Error::new(format!(
+                    "ntfs: {path}: not found (missing component {part:?})"
+                )))?;
             rec = self.record(it.mft_ref)?;
         }
         Ok(rec)

@@ -204,7 +204,7 @@ fn extract_check_link_target(
     if link.starts_with('/') {
         if !allow_absolute {
             return Err(Error::new(format!(
-                "extract: refusing absolute symlink target {:?} (pass allow_absolute_symlinks=True to keep it)",
+                "extract: refusing absolute symlink target {:?} (use allow_absolute_symlinks=True in Python or --allow-absolute-symlinks in the CLI to keep it)",
                 link
             )));
         }
@@ -428,7 +428,7 @@ impl ExtractDir {
                         path.display()
                     ),
                     Some(libc::EEXIST) => format!(
-                        "extract: refusing to overwrite existing path {} (a symlink is never followed; pass overwrite=True for regular files)",
+                        "extract: refusing to overwrite existing path {} (a symlink is never followed; use overwrite=True in Python or --overwrite in the CLI for regular files)",
                         path.display()
                     ),
                     _ => format!("extract: cannot create {}: {e}", path.display()),
@@ -736,7 +736,7 @@ fn extract_preflight(
         if e.is_symlink {
             if !allow_symlinks {
                 issues.push(format!(
-                    "{}: image symlink is disabled (pass allow_symlinks=True)",
+                    "{}: image symlink is disabled (use allow_symlinks=True in Python or --allow-symlinks in the CLI)",
                     target.display()
                 ));
                 continue;
@@ -754,7 +754,7 @@ fn extract_preflight(
                     ));
                 } else if !overwrite {
                     issues.push(format!(
-                        "{}: existing path (pass overwrite=True to replace it)",
+                        "{}: existing path (use overwrite=True in Python or --overwrite in the CLI to replace it)",
                         target.display()
                     ));
                 }
@@ -806,7 +806,7 @@ fn extract_preflight(
                     ));
                 } else if !overwrite {
                     issues.push(format!(
-                        "{}: refusing to overwrite an existing file (pass overwrite=True)",
+                        "{}: refusing to overwrite an existing file (use overwrite=True in Python or --overwrite in the CLI)",
                         target.display()
                     ));
                 }
@@ -877,7 +877,7 @@ fn extract_walk(
         if e.is_symlink {
             if !allow_symlinks {
                 return Err(Error::new(format!(
-                    "extract: refusing symlink {} (pass allow_symlinks=True to allow safe relative targets)",
+                    "extract: refusing symlink {} (use allow_symlinks=True in Python or --allow-symlinks in the CLI to allow safe relative targets)",
                     target.display()
                 )));
             }
@@ -1112,7 +1112,13 @@ impl FsKind {
             }
             full.push('/');
             full.push_str(&part);
-            let st = self.stat(&full)?;
+            let st = self.stat(&full).map_err(|e| {
+                if e.msg.contains(path) {
+                    e
+                } else {
+                    Error::new(format!("{path}: {e}"))
+                }
+            })?;
             if st.is_symlink {
                 hops += 1;
                 if hops > MAX_HOPS {
@@ -1583,6 +1589,55 @@ impl FsKind {
         }
     }
 
+    /// Create a directory and any missing parents (`mkdir -p`). Existing
+    /// components must be directories; the mode/mtime apply only when the
+    /// final directory is newly created.
+    pub fn mkdir_all(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
+        let p = path.trim_end_matches('/');
+        if p.is_empty() || p == "/" {
+            return Ok(());
+        }
+        let mut cur = String::new();
+        let mut created_final = false;
+        let comps: Vec<&str> = p.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+        if comps.is_empty() {
+            return Ok(());
+        }
+        // Validate the whole path before creating anything, so a rejection can
+        // never leave earlier components behind.
+        if comps.iter().any(|c| *c == "..") {
+            return Err(Error::new(format!("{path}: '..' is not allowed in mkdir -p")));
+        }
+        for (i, comp) in comps.iter().enumerate() {
+            cur.push('/');
+            cur.push_str(comp);
+            match self.stat_follow(&cur, true) {
+                Ok(st) => {
+                    if !st.is_dir {
+                        return Err(Error::new(format!(
+                            "{path}: {cur} exists and is not a directory"
+                        )));
+                    }
+                    if i + 1 == comps.len() {
+                        created_final = false;
+                    }
+                }
+                Err(_) => {
+                    self.mkdir_with(&cur, None, None)?;
+                    if i + 1 == comps.len() {
+                        created_final = true;
+                    }
+                }
+            }
+        }
+        if created_final {
+            if mode.is_some() || mtime.is_some() {
+                self.set_meta(&cur, mode, mtime)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Set metadata on an existing path. ext stores POSIX mode and mtime;
     /// NTFS stores mtime in $STANDARD_INFORMATION/$FILE_NAME and ignores mode.
     pub fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> Result<()> {
@@ -1641,8 +1696,10 @@ impl FsKind {
         }
         self.check_name_len(Self::leaf_name(src))?;
         self.check_name_len(Self::leaf_name(dst))?;
-        let sp = self.resolve_parent(src)?;
-        let dp = self.resolve_parent(dst)?;
+        let sp = self.resolve_parent(src)
+            .map_err(|e| Error::new(format!("rename source {src}: {e}")))?;
+        let dp = self.resolve_parent(dst)
+            .map_err(|e| Error::new(format!("rename destination {dst}: {e}")))?;
         match self {
             FsKind::Ext(e) => e.rename(&sp, &dp),
             FsKind::Ntfs(n) => n.rename(&sp, &dp),
@@ -1651,7 +1708,7 @@ impl FsKind {
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
-        }
+        }.map_err(|e| Error::new(format!("rename {src} -> {dst}: {e}")))
     }
 
     /// Change POSIX permission bits (only ext persists them).
@@ -1692,7 +1749,7 @@ impl FsKind {
     /// reject writes.
     pub fn list_xattr(&self, path: &str) -> Result<Vec<String>> {
         match self {
-            FsKind::Ext(e) => e.list_xattr(&self.resolve_parent(path)?),
+            FsKind::Ext(e) => e.list_xattr(&self.resolve(path, true)?),
             FsKind::Ntfs(n) => {
                 let real = self.resolve(path, true)?;
                 n.list_xattr(&real)
@@ -1708,7 +1765,7 @@ impl FsKind {
 
     pub fn get_xattr(&self, path: &str, name: &str) -> Result<Vec<u8>> {
         match self {
-            FsKind::Ext(e) => e.get_xattr(&self.resolve_parent(path)?, name),
+            FsKind::Ext(e) => e.get_xattr(&self.resolve(path, true)?, name),
             FsKind::Ntfs(n) => {
                 let real = self.resolve(path, true)?;
                 n.get_xattr(&real, name)
@@ -1724,7 +1781,7 @@ impl FsKind {
 
     pub fn set_xattr(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
         match self {
-            FsKind::Ext(e) => e.set_xattr(&self.resolve_parent(path)?, name, value),
+            FsKind::Ext(e) => e.set_xattr(&self.resolve(path, true)?, name, value),
             FsKind::Ntfs(n) => {
                 let real = self.resolve(path, true)?;
                 n.set_xattr(&real, name, value)
@@ -1745,7 +1802,7 @@ impl FsKind {
 
     pub fn remove_xattr(&self, path: &str, name: &str) -> Result<()> {
         match self {
-            FsKind::Ext(e) => e.remove_xattr(&self.resolve_parent(path)?, name),
+            FsKind::Ext(e) => e.remove_xattr(&self.resolve(path, true)?, name),
             FsKind::Ntfs(n) => {
                 let real = self.resolve(path, true)?;
                 n.remove_xattr(&real, name)
@@ -1772,8 +1829,10 @@ impl FsKind {
         }
         self.check_name_len(Self::leaf_name(src))?;
         self.check_name_len(Self::leaf_name(dst))?;
-        let src_real = self.resolve_parent(src)?;
-        let dst_real = self.resolve_parent(dst)?;
+        let src_real = self.resolve_parent(src)
+            .map_err(|e| Error::new(format!("link source {src}: {e}")))?;
+        let dst_real = self.resolve_parent(dst)
+            .map_err(|e| Error::new(format!("link destination {dst}: {e}")))?;
         match self {
             FsKind::Ext(e) => e.link(&src_real, &dst_real),
             FsKind::Ntfs(n) => n.link(&src_real, &dst_real),
@@ -1782,7 +1841,7 @@ impl FsKind {
                 "link: hard links are not supported on {}",
                 self.kind()
             ))),
-        }
+        }.map_err(|e| Error::new(format!("link {src} -> {dst}: {e}")))
     }
 
     /// Resolve symlinks in the parent only: the last component may not exist.
@@ -1794,10 +1853,14 @@ impl FsKind {
         match p.rfind('/') {
             Some(0) | None => Ok(format!("/{}", p.trim_start_matches('/'))),
             Some(i) => {
-                let parent = self.resolve(&p[..i], true)?;
-                let st = self.stat(&parent)?;
+                let parent = self.resolve(&p[..i], true)
+                    .map_err(|e| Error::new(format!("{path}: {e}")))?;
+                let st = self.stat(&parent)
+                    .map_err(|e| Error::new(format!("{path}: {e}")))?;
                 if !st.is_dir {
-                    return Err(Error::new(format!("{parent}: not a directory")));
+                    return Err(Error::new(format!(
+                        "{path}: parent {parent} is not a directory"
+                    )));
                 }
                 Ok(format!("{}/{}", parent.trim_end_matches('/'), &p[i + 1..]))
             }
@@ -1808,13 +1871,34 @@ impl FsKind {
     /// links. Directory and root metadata are applied after their contents so
     /// creating children cannot overwrite the source timestamps.
     pub fn import_tree(&self, src: &std::path::Path) -> Result<usize> {
-        self.import_tree_to(src, "")
+        self.import_tree_to_opts(src, "", false, false)
     }
 
     /// Same as [`Self::import_tree`] but places the tree under `base`
     /// (`""` is the image root).  The root inode metadata of the image is only
     /// applied when importing into the root.
     pub fn import_tree_to(&self, src: &std::path::Path, base: &str) -> Result<usize> {
+        self.import_tree_to_opts(src, base, false, false)
+    }
+
+    /// Import a host tree with explicit conflict policy: `overwrite` merges
+    /// existing directories and replaces existing files/symlinks;
+    /// `skip_existing` merges directories and keeps existing files/symlinks.
+    /// The default (both false) refuses any pre-existing destination entry.
+    /// All conflicts and host-side prerequisites are checked before the first
+    /// write.
+    pub fn import_tree_to_opts(
+        &self,
+        src: &std::path::Path,
+        base: &str,
+        overwrite: bool,
+        skip_existing: bool,
+    ) -> Result<usize> {
+        if overwrite && skip_existing {
+            return Err(Error::new(
+                "import-tree: --overwrite and --skip-existing are mutually exclusive",
+            ));
+        }
         fn meta(md: &std::fs::Metadata) -> (Option<u16>, Option<u32>) {
             #[cfg(unix)]
             let mode = {
@@ -1830,11 +1914,185 @@ impl FsKind {
                 .map(|d| d.as_secs() as u32);
             (mode, mtime)
         }
+        // Resolve an existing destination prefix through guest symlinks and
+        // reject `..`; returns a canonical guest path ("" means the root).  A
+        // missing suffix is kept lexically because no symlink can exist below
+        // a missing component.
+        fn normalize_base(fs: &FsKind, base: &str) -> Result<String> {
+            let mut raw = base.trim_end_matches('/').to_string();
+            if raw.is_empty() || raw == "/" {
+                return Ok(String::new());
+            }
+            if !raw.starts_with('/') {
+                raw.insert(0, '/');
+            }
+            let comps: Vec<&str> = raw
+                .split('/')
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            if comps.iter().any(|c| *c == "..") {
+                return Err(Error::new(format!(
+                    "import-tree: destination {base:?} must not contain '..'"
+                )));
+            }
+            let mut resolved = String::new();
+            for (i, comp) in comps.iter().enumerate() {
+                let cand = format!("{resolved}/{comp}");
+                match fs.stat_follow(&cand, false) {
+                    Ok(st) => {
+                        if st.is_symlink {
+                            let target = fs.resolve(&cand, true).map_err(|e| {
+                                Error::new(format!(
+                                    "import-tree: destination {base:?}: cannot resolve symlink {cand}: {e}"
+                                ))
+                            })?;
+                            resolved = target.trim_end_matches('/').to_string();
+                        } else {
+                            if i + 1 < comps.len() && !st.is_dir {
+                                return Err(Error::new(format!(
+                                    "import-tree: destination {cand} is not a directory"
+                                )));
+                            }
+                            resolved = cand;
+                        }
+                    }
+                    Err(_) => {
+                        for rest in &comps[i..] {
+                            resolved.push('/');
+                            resolved.push_str(rest);
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(resolved)
+        }
+        // An existing directory may only be replaced by a file/symlink when
+        // it is empty; otherwise tell the user how to unblock the conflict.
+        fn ensure_replaceable_dir(fs: &FsKind, path: &str, kind: &str) -> Result<()> {
+            let entries = fs.list(path).map_err(|e| {
+                Error::new(format!("import-tree: {path}: cannot inspect directory: {e}"))
+            })?;
+            if !entries.is_empty() {
+                return Err(Error::new(format!(
+                    "import-tree: cannot replace non-empty directory {path} with {kind}; remove its children first"
+                )));
+            }
+            Ok(())
+        }
+        fn preflight(
+            fs: &FsKind,
+            dir: &std::path::Path,
+            base: &str,
+            overwrite: bool,
+            skip_existing: bool,
+        ) -> Result<()> {
+            let entries = std::fs::read_dir(dir).map_err(|e| {
+                Error::new(format!(
+                    "import-tree: cannot read source directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            for ent in entries {
+                let ent = ent?;
+                let name = ent.file_name().to_string_lossy().to_string();
+                let path = format!("{base}/{name}");
+                let md = std::fs::symlink_metadata(ent.path())?;
+                let is_symlink = md.file_type().is_symlink();
+                // Mirror walk(): sockets/FIFOs/devices are ignored.
+                if !md.is_dir() && !md.is_file() && !is_symlink {
+                    continue;
+                }
+                fs.check_name_len(&name)
+                    .map_err(|e| Error::new(format!("import-tree: {path}: {e}")))?;
+                if is_symlink {
+                    if !fs.supports("symlink") {
+                        return Err(Error::new(format!(
+                            "import-tree: {path}: symbolic links are not supported on {}",
+                            fs.kind()
+                        )));
+                    }
+                    std::fs::read_link(ent.path()).map_err(|e| {
+                        Error::new(format!(
+                            "import-tree: cannot read host symlink {}: {e}",
+                            ent.path().display()
+                        ))
+                    })?;
+                } else if md.is_file() {
+                    std::fs::File::open(ent.path()).map_err(|e| {
+                        Error::new(format!(
+                            "import-tree: cannot read host file {}: {e}",
+                            ent.path().display()
+                        ))
+                    })?;
+                }
+                let existing = fs.stat_follow(&path, false).ok();
+                if md.is_dir() {
+                    if let Some(de) = existing {
+                        if de.is_dir {
+                            if !overwrite && !skip_existing {
+                                return Err(Error::new(format!(
+                                    "import-tree: {path} already exists; use --overwrite to merge or --skip-existing to keep existing entries"
+                                )));
+                            }
+                        } else if skip_existing {
+                            continue;
+                        } else if !overwrite {
+                            return Err(Error::new(format!(
+                                "import-tree: {path} already exists and is not a directory; use --overwrite to replace it"
+                            )));
+                        }
+                    }
+                    // Validate the host subtree even when the destination
+                    // directory does not exist yet.
+                    preflight(fs, &ent.path(), &path, overwrite, skip_existing)?;
+                } else if is_symlink {
+                    if let Some(de) = existing {
+                        if skip_existing {
+                            continue;
+                        }
+                        if de.is_dir {
+                            if !overwrite {
+                                return Err(Error::new(format!(
+                                    "import-tree: cannot replace directory {path} with a symlink (use --skip-existing to keep it; --overwrite only replaces an empty directory)"
+                                )));
+                            }
+                            ensure_replaceable_dir(fs, &path, "a symlink")?;
+                        } else if !overwrite {
+                            return Err(Error::new(format!(
+                                "import-tree: {path} already exists; use --overwrite to replace it or --skip-existing to keep it"
+                            )));
+                        }
+                    }
+                } else if md.is_file() {
+                    if let Some(de) = existing {
+                        if skip_existing {
+                            continue;
+                        }
+                        if de.is_dir {
+                            if !overwrite {
+                                return Err(Error::new(format!(
+                                    "import-tree: cannot replace directory {path} with a file (use --skip-existing to keep it; --overwrite only replaces an empty directory)"
+                                )));
+                            }
+                            ensure_replaceable_dir(fs, &path, "a file")?;
+                        } else if !overwrite {
+                            return Err(Error::new(format!(
+                                "import-tree: {path} already exists; use --overwrite to replace it or --skip-existing to keep it"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         fn walk(
             fs: &FsKind,
             dir: &std::path::Path,
             base: &str,
             n: &mut usize,
+            overwrite: bool,
+            skip_existing: bool,
         ) -> Result<()> {
             for ent in std::fs::read_dir(dir)? {
                 let ent = ent?;
@@ -1845,17 +2103,92 @@ impl FsKind {
                 let md = std::fs::symlink_metadata(ent.path())?;
                 let (mode, mtime) = meta(&md);
                 if md.file_type().is_symlink() {
+                    let mut has_existing = false;
+                    if let Ok(de) = fs.stat_follow(&path, false) {
+                        if skip_existing {
+                            continue;
+                        }
+                        if de.is_dir {
+                            if !overwrite {
+                                return Err(Error::new(format!(
+                                    "import-tree: cannot replace directory {path} with a symlink (use --skip-existing to keep it; --overwrite only replaces an empty directory)"
+                                )));
+                            }
+                            ensure_replaceable_dir(fs, &path, "a symlink")?;
+                        } else if !overwrite {
+                            return Err(Error::new(format!(
+                                "import-tree: {path} already exists; use --overwrite to replace it or --skip-existing to keep it"
+                            )));
+                        }
+                        has_existing = true;
+                    }
                     let target = std::fs::read_link(ent.path())?;
+                    if !fs.supports("symlink") {
+                        return Err(Error::new(format!(
+                            "import-tree: {path}: symbolic links are not supported on {}",
+                            fs.kind()
+                        )));
+                    }
+                    if has_existing {
+                        fs.remove(&path)?;
+                    }
                     fs.symlink_with(&path, &target.to_string_lossy(), mode, mtime)?;
                     *n += 1;
                 } else if md.is_dir() {
-                    fs.mkdir_with(&path, mode, mtime)?;
-                    walk(fs, &ent.path(), &path, n)?;
-                    // children changed the directory times; restore the source
-                    fs.set_meta(&path, mode, mtime)?;
+                    let mut preexisting_dir = false;
+                    if let Ok(de) = fs.stat_follow(&path, false) {
+                        if de.is_dir {
+                            preexisting_dir = true;
+                            if !overwrite && !skip_existing {
+                                return Err(Error::new(format!(
+                                    "import-tree: {path} already exists; use --overwrite to merge or --skip-existing to keep existing entries"
+                                )));
+                            }
+                        } else if skip_existing {
+                            continue;
+                        } else if overwrite {
+                            fs.remove(&path)?;
+                            fs.mkdir_with(&path, mode, mtime)?;
+                        } else {
+                            return Err(Error::new(format!(
+                                "import-tree: {path} already exists and is not a directory; use --overwrite to replace it"
+                            )));
+                        }
+                    } else {
+                        fs.mkdir_with(&path, mode, mtime)?;
+                    }
+                    walk(fs, &ent.path(), &path, n, overwrite, skip_existing)?;
+                    // Only newly created directories take the source metadata;
+                    // merging into an existing directory leaves its mode/times
+                    // alone (same for --skip-existing and --overwrite).
+                    if !preexisting_dir {
+                        fs.set_meta(&path, mode, mtime)?;
+                    }
                 } else if md.is_file() {
+                    let mut remove_symlink = false;
+                    if let Ok(de) = fs.stat_follow(&path, false) {
+                        if skip_existing {
+                            continue;
+                        }
+                        if de.is_dir {
+                            if !overwrite {
+                                return Err(Error::new(format!(
+                                    "import-tree: cannot replace directory {path} with a file (use --skip-existing to keep it; --overwrite only replaces an empty directory)"
+                                )));
+                            }
+                            ensure_replaceable_dir(fs, &path, "a file")?;
+                        } else if !overwrite {
+                            return Err(Error::new(format!(
+                                "import-tree: {path} already exists; use --overwrite to replace it or --skip-existing to keep it"
+                            )));
+                        }
+                        remove_symlink = de.is_symlink || de.is_dir;
+                    }
                     use std::io::Read as _;
                     let mut srcf = std::fs::File::open(ent.path())?;
+                    if remove_symlink {
+                        fs.remove(&path)?;
+                    }
                     let mut st = fs.begin_write(&path, mode, mtime)?;
                     let mut buf = vec![0u8; 1 << 20];
                     loop {
@@ -1871,17 +2204,51 @@ impl FsKind {
             }
             Ok(())
         }
-        let base = base.trim_end_matches('/');
-        let mut n = 0usize;
-        walk(self, src, base, &mut n)?;
-        if base.is_empty() {
-            let root_md = std::fs::metadata(src)?;
-            let (mode, mtime) = meta(&root_md);
-            self.set_meta("/", mode, mtime)?;
+        // Validate the host source before touching the image: a failed
+        // request must not leave a newly created destination behind.
+        let root_md = std::fs::metadata(src).map_err(|e| {
+            Error::new(format!(
+                "import-tree: cannot read source directory {}: {e}",
+                src.display()
+            ))
+        })?;
+        if !root_md.is_dir() {
+            return Err(Error::new(format!(
+                "import-tree: source {} is not a directory",
+                src.display()
+            )));
+        }
+        let base = normalize_base(self, base)?;
+        let base_preexisting = if base.is_empty() {
+            true
         } else {
-            let root_md = std::fs::metadata(src)?;
-            let (mode, mtime) = meta(&root_md);
-            self.set_meta(base, mode, mtime)?;
+            match self.stat_follow(&base, true) {
+                Ok(st) => {
+                    if !st.is_dir {
+                        return Err(Error::new(format!(
+                            "import-tree: destination {base} exists and is not a directory"
+                        )));
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        // Check every conflict and host-side prerequisite up front so a
+        // rejected import leaves the image unchanged.
+        preflight(self, src, &base, overwrite, skip_existing)?;
+        if !base.is_empty() && !base_preexisting {
+            self.mkdir_all(&base, None, None)?;
+        }
+        let mut n = 0usize;
+        walk(self, src, &base, &mut n, overwrite, skip_existing)?;
+        let (mode, mtime) = meta(&root_md);
+        if !(base_preexisting && (skip_existing || overwrite)) {
+            if base.is_empty() {
+                self.set_meta("/", mode, mtime)?;
+            } else {
+                self.set_meta(&base, mode, mtime)?;
+            }
         }
         Ok(n)
     }
@@ -1940,7 +2307,7 @@ impl FsKind {
                 msg.push_str(&format!("  ... and {} more\n", total - 20));
             }
             msg.push_str(
-                "Resolve the paths above, or pass overwrite=True / allow_symlinks=True as appropriate.",
+                "Resolve the paths above, or use overwrite=True / allow_symlinks=True in Python, or --overwrite / --allow-symlinks / --allow-absolute-symlinks in the CLI, as appropriate.",
             );
             return Err(Error::new(msg));
         }
@@ -1971,6 +2338,11 @@ impl FsKind {
 
     /// Recursively list a directory tree (bounded depth).
     pub fn walk(&self, path: &str, depth: usize) -> Result<Vec<UnifiedEntry>> {
+        if !(1..=32).contains(&depth) {
+            return Err(Error::new(format!(
+                "max_depth must be between 1 and 32 (got {depth})"
+            )));
+        }
         let mut out = self.list(path)?;
         if depth > 1 {
             for e in out.clone() {

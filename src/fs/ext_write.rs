@@ -1404,7 +1404,7 @@ impl Ext {
             }
         }
         if !found {
-            return Err(Error::new(format!("ext: entry not found: {name}")));
+            return Err(Error::new(format!("ext4: {name}: not found")));
         }
         let nblocks = data.len() / bs;
         for b in 0..nblocks {
@@ -1454,9 +1454,11 @@ impl Ext {
     fn resolve_ino(&self, path: &str) -> Result<u32> {
         let mut ino = 2u32;
         for part in path.split('/').filter(|s| !s.is_empty()) {
-            ino = self
-                .lookup(ino, part)?
-                .ok_or_else(|| Error::new(format!("ext: not found: {part}")))?;
+            ino = self.lookup(ino, part)?.ok_or_else(|| {
+                Error::new(format!(
+                    "ext4: {path}: not found (missing component {part:?})"
+                ))
+            })?;
         }
         Ok(ino)
     }
@@ -1519,7 +1521,7 @@ impl Ext {
         Self::check_name(&name)?;
         let pino = self.resolve_ino(&parent)?;
         if self.lookup(pino, &name)?.is_some() {
-            return Err(Error::new(format!("ext: {path} already exists")));
+            return Err(Error::new(format!("ext4: {path} already exists")));
         }
         if target.is_empty() {
             return Err(Error::new("ext: refusing empty symlink target"));
@@ -1564,7 +1566,7 @@ impl Ext {
             Some(i) => {
                 let raw = self.inode_raw(i)?;
                 if rd_le16(&raw, 0) & S_IFDIR != 0 {
-                    return Err(Error::new(format!("ext: {path} is a directory")));
+                    return Err(Error::new(format!("ext4: {path} is a directory")));
                 }
                 i
             }
@@ -1625,7 +1627,7 @@ impl Ext {
         Self::check_name(&name)?;
         let pino = self.resolve_ino(&parent)?;
         if self.lookup(pino, &name)?.is_some() {
-            return Err(Error::new(format!("ext: {path} already exists")));
+            return Err(Error::new(format!("ext4: {path} already exists")));
         }
         let ino = self.alloc_inode(true)?;
         let perm = mode.unwrap_or(0o755) & 0o7777;
@@ -1676,7 +1678,7 @@ impl Ext {
         let pino = self.resolve_ino(&parent)?;
         let ino = self
             .lookup(pino, &name)?
-            .ok_or_else(|| Error::new(format!("ext: not found: {path}")))?;
+            .ok_or_else(|| Error::new(format!("ext4: {path}: not found")))?;
         let mut raw = self.inode_raw(ino)?;
         let is_dir = rd_le16(&raw, 0) & S_IFDIR != 0;
         if is_dir {
@@ -1706,7 +1708,7 @@ impl Ext {
                 }
             }
             if children > 0 {
-                return Err(Error::new(format!("ext: {path} is not empty")));
+                return Err(Error::new(format!("ext4: {path}: directory not empty")));
             }
             let mut prow = self.inode_raw(pino)?;
             let links = rd_le16(&prow, 26).saturating_sub(1);
@@ -1994,7 +1996,7 @@ impl Ext {
         let dpino = self.resolve_ino(&dparent)?;
         let sino = self
             .lookup(spino, &sname)?
-            .ok_or_else(|| Error::new(format!("ext: not found: {src}")))?;
+            .ok_or_else(|| Error::new(format!("ext4: {src}: not found")))?;
         if spino == dpino && sname == dname {
             return Ok(());
         }
@@ -2448,7 +2450,7 @@ impl Ext {
         let pino = self.resolve_ino(&dparent)?;
         let sino = self.resolve_ino(src)?;
         if self.lookup(pino, &dname)?.is_some() {
-            return Err(Error::new(format!("ext: {dst} already exists")));
+            return Err(Error::new(format!("ext4: {dst} already exists")));
         }
         let mut raw = self.inode_raw(sino)?;
         let mode = rd_le16(&raw, 0);

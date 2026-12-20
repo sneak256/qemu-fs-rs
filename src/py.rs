@@ -11,7 +11,10 @@ fn qemu_fs_ext_opts(replay: bool, force: bool) -> ExtOpenOptions {
 use crate::io::{self, BackupDevice, BlockDevice, SubDevice};
 use crate::lvm;
 use crate::partition;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{
+    PyFileExistsError, PyFileNotFoundError, PyIsADirectoryError, PyNotADirectoryError,
+    PyNotImplementedError, PyOSError, PyRuntimeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyByteArray, PyByteArrayMethods, PyBytes, PyBytesMethods, PyDict, PyList, PySlice, PyString,
@@ -19,7 +22,32 @@ use pyo3::types::{
 use std::sync::Arc;
 
 fn err(e: io::Error) -> PyErr {
-    PyRuntimeError::new_err(e.to_string())
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    // Map common POSIX path failures to standard Python exception classes so
+    // callers can use `except FileNotFoundError:` and friends. Other errors
+    // (malformed images, read-only filesystems, unsupported features) stay
+    // RuntimeError.
+    if lower.contains("not a directory") {
+        PyNotADirectoryError::new_err(msg)
+    } else if lower.contains("is a directory") {
+        PyIsADirectoryError::new_err(msg)
+    } else if lower.contains("already exists") || lower.contains("file exists") {
+        PyFileExistsError::new_err(msg)
+    } else if lower.contains("directory not empty") || lower.contains("is not empty") {
+        PyOSError::new_err(msg)
+    } else if lower.contains("no such file or directory")
+        || lower.contains("missing component")
+        || lower.contains(": not found")
+        || lower.contains("not found:")
+    {
+        // Path lookups use "...: <path>: not found" / "missing component";
+        // host OS errors include "No such file or directory". Attribute/stream
+        // style messages ("ntfs: attribute ... not found") stay RuntimeError.
+        PyFileNotFoundError::new_err(msg)
+    } else {
+        PyRuntimeError::new_err(msg)
+    }
 }
 
 fn super_replay_err() -> PyErr {
@@ -91,6 +119,9 @@ pub struct Entry {
     pub inode64: u64,
     #[pyo3(get)]
     pub mtime: String,
+    /// Raw Unix timestamp in seconds (0 when the filesystem has no mtime).
+    #[pyo3(get)]
+    pub mtime_unix: u64,
     #[pyo3(get)]
     pub link_target: Option<String>,
     /// Hard link count; `None` when the filesystem does not report one
@@ -137,10 +168,12 @@ impl Entry {
         d.set_item("is_dir", self.is_dir)?;
         d.set_item("is_symlink", self.is_symlink)?;
         d.set_item("size", self.size)?;
-        d.set_item("mode", format!("{:o}", self.mode))?;
+        d.set_item("mode", self.mode)?;
+        d.set_item("mode_str", format!("{:04o}", self.mode & 0o7777))?;
         d.set_item("inode", self.inode64 as u32)?;
         d.set_item("inode64", self.inode64)?;
         d.set_item("mtime", &self.mtime)?;
+        d.set_item("mtime_unix", self.mtime_unix)?;
         d.set_item("link_target", &self.link_target)?;
         d.set_item("nlink", self.nlink)?;
         Ok(d.unbind())
@@ -158,6 +191,7 @@ impl From<fs::UnifiedEntry> for Entry {
             mode: e.mode,
             inode64: e.inode64,
             mtime: fmt_ts(e.mtime),
+            mtime_unix: e.mtime,
             link_target: e.link_target,
             nlink: e.nlink,
         }
@@ -558,11 +592,13 @@ impl File {
         Ok(total)
     }
 
-    /// No-op hook for file-like compatibility; writes are committed by
-    /// `close()`/context exit.
+    /// Writing handles commit on `close()`/context exit, so `flush()` is not
+    /// a silent no-op: calling it on a writer raises NotImplementedError.
     fn flush(&mut self) -> PyResult<()> {
-        if self.writer.is_none() {
-            return Ok(());
+        if self.writer.is_some() {
+            return Err(PyNotImplementedError::new_err(
+                "flush() is not supported for streaming writers; call close() or exit the with block to commit",
+            ));
         }
         Ok(())
     }
@@ -631,7 +667,10 @@ impl File {
 
     fn __repr__(&self) -> String {
         if self.writer.is_some() {
-            format!("<File {:?} mode='wb' pos={}>", self.path, self.pos)
+            format!(
+                "<File {:?} mode='wb' pos={} pending={} (commit on close)>",
+                self.path, self.pos, self.pos
+            )
         } else {
             format!("<File {:?} pos={} size={}>", self.path, self.pos, self.size)
         }
@@ -941,9 +980,20 @@ impl Filesystem {
     }
 
     /// Create a directory. `mode` is the POSIX permission bits to store.
-    #[pyo3(signature = (path, mode=None, mtime=None))]
-    fn mkdir(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> PyResult<()> {
-        self.fs.mkdir_with(path, mode, mtime).map_err(err)
+    /// `parents=True` creates missing parent directories like `mkdir -p`.
+    #[pyo3(signature = (path, mode=None, mtime=None, parents=false))]
+    fn mkdir(
+        &self,
+        path: &str,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+        parents: bool,
+    ) -> PyResult<()> {
+        if parents {
+            self.fs.mkdir_all(path, mode, mtime).map_err(err)
+        } else {
+            self.fs.mkdir_with(path, mode, mtime).map_err(err)
+        }
     }
 
     /// Rename or move a file/directory. Supports overwrite semantics where
@@ -1030,13 +1080,28 @@ impl Filesystem {
     /// Copy a host directory tree into the filesystem. Returns the file and
     /// symlink count; directories are created but not counted.
     ///
-    /// `dest` places the tree under an existing directory of the image
-    /// (default: the image root).
-    #[pyo3(signature = (src, dest=None))]
-    fn import_tree(&self, src: &str, dest: Option<&str>) -> PyResult<usize> {
+    /// `dest` places the tree under a directory of the image (default: the
+    /// image root); missing destination directories are created automatically.
+    /// `overwrite=True` merges existing directories and replaces existing
+    /// files/symlinks; `skip_existing=True` merges directories and keeps
+    /// existing files/symlinks.  Both default to False, which rejects any
+    /// pre-existing destination entry before writing.
+    #[pyo3(signature = (src, dest=None, overwrite=false, skip_existing=false))]
+    fn import_tree(
+        &self,
+        src: &str,
+        dest: Option<&str>,
+        overwrite: bool,
+        skip_existing: bool,
+    ) -> PyResult<usize> {
+        if overwrite && skip_existing {
+            return Err(PyValueError::new_err(
+                "import_tree(): overwrite=True and skip_existing=True are mutually exclusive",
+            ));
+        }
         let base = dest.unwrap_or("");
         self.fs
-            .import_tree_to(std::path::Path::new(src), base)
+            .import_tree_to_opts(std::path::Path::new(src), base, overwrite, skip_existing)
             .map_err(err)
     }
 
@@ -1337,7 +1402,7 @@ fn fs_from_dev(
             .into_iter()
             .find(|p| p.index == idx)
             .ok_or_else(|| PyRuntimeError::new_err(format!(
-                "partition {idx} not found; partitions are numbered from 1 (see .partitions())"
+                "partition {idx} not found; partitions are numbered from 1"
             )))?;
         let sub: Arc<dyn BlockDevice> = Arc::new(SubDevice::new(
             dev.clone(),
@@ -1363,7 +1428,7 @@ fn fs_from_dev(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(PyRuntimeError::new_err(format!(
-            "multiple filesystems found ({list}); pass partition=N to choose one explicitly"
+            "multiple filesystems found ({list}); pass partition=N in Python or --partition N in the CLI to choose one explicitly"
         )));
     }
     if let Some((_, k)) = found.pop() {
@@ -1397,7 +1462,7 @@ fn fs_from_dev(
                 .join(", ");
             return Err(PyRuntimeError::new_err(format!(
                 "multiple filesystems found in Android super image ({list}); \
-                 pass super_partition='NAME' to choose one explicitly (see .super_partitions())"
+                 choose one explicitly with super_partition='NAME' in Python or --super-partition NAME in the CLI"
             )));
         }
     }
@@ -1414,7 +1479,7 @@ fn fs_from_super(
     let parts = android_super::scan(&dev, slot).map_err(err)?;
     if parts.is_empty() {
         return Err(PyRuntimeError::new_err(
-            "image contains no Android super LP metadata (see .super_partitions())",
+            "image contains no Android super LP metadata",
         ));
     }
     let slot_desc = match slot {
@@ -1447,7 +1512,7 @@ fn fs_from_super(
                     .join(", ");
                 return Err(PyRuntimeError::new_err(format!(
                     "multiple filesystems found in Android super metadata {slot_desc} ({list}); \
-                     pass super_partition='NAME' to choose one explicitly (see .super_partitions())"
+                     choose one explicitly with super_partition='NAME' in Python or --super-partition NAME in the CLI"
                 )));
             }
             return Err(PyRuntimeError::new_err(format!(

@@ -352,12 +352,12 @@ def t_errors():
     try:
         q.open(os.path.join(IMG, "disk.qcow2"), "vdi")
         check("wrong format raises", False)
-    except RuntimeError:
+    except (RuntimeError, OSError):
         check("wrong format raises", True)
     try:
         q.open("/nonexistent/file.img")
         check("missing file raises", False)
-    except RuntimeError:
+    except (RuntimeError, OSError):
         check("missing file raises", True)
 
 
@@ -987,7 +987,7 @@ def t_extract_replace_host_symlink():
             try:
                 fs.extract(out, overwrite=overwrite, allow_symlinks=True,
                            allow_absolute_symlinks=True)
-            except RuntimeError as exc:
+            except (RuntimeError, OSError) as exc:
                 if overwrite:
                     raise
                 refused = True
@@ -1092,7 +1092,7 @@ def t_mkfs_force():
         img = q.open(path, writable=True)
         try:
             img.format_fs("ext4")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("format_fs refuses existing fs", "force=True" in str(e), str(e)[:100])
         else:
             check("format_fs refuses existing fs", False, "no error")
@@ -1267,7 +1267,7 @@ def t_mkfs_geometry():
         try:
             q.mkfs(path, "ext4", size=4096)
             check("mkfs ext4 below minimum rejected", False, "accepted 4096 bytes")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("mkfs ext4 below minimum rejected", "inode table" in str(e) or "too small" in str(e),
                   str(e)[:90])
 
@@ -1275,7 +1275,7 @@ def t_mkfs_geometry():
         try:
             q.mkfs(path, "ext4", size=(64 << 20) + 1)
             check("mkfs ext4 rejects unaligned size", False, "accepted")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("mkfs ext4 rejects unaligned size", "multiple of 4096" in str(e), str(e)[:90])
 
         # qcow2 in place: the container survives, the payload is replaced.
@@ -1315,7 +1315,7 @@ def t_backup_lazy_sparse():
         try:
             q.open(path, format="raw", backup=True)
             check("backup requires writable", False, "no error")
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             check("backup requires writable", "requires writable=True" in str(exc), str(exc))
         img = q.open(path, format="raw", writable=True, backup=True)
         check("backup not created at open", not os.path.exists(path + ".bak"))
@@ -1336,7 +1336,7 @@ def t_backup_lazy_sparse():
         try:
             img2.write(0, b"X")
             check("existing backup refuses at write", False, "write succeeded")
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             check("existing backup refuses at write", "existing backup" in str(exc), str(exc))
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -1374,7 +1374,7 @@ def t_extract_write_error_cleanup():
                     fs.extract(out, overwrite=overwrite)
                     check(f"extract reports file write failure (overwrite={overwrite})",
                           False, "extract succeeded")
-                except RuntimeError as exc:
+                except (RuntimeError, OSError) as exc:
                     msg = str(exc)
                     check(f"extract reports file write failure (overwrite={overwrite})",
                           "/big.bin" in msg, msg[:160])
@@ -1436,7 +1436,7 @@ def t_extract_space_preflight():
         try:
             fs.extract(dest)
             check("extract space preflight refuses", False, "extract succeeded")
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             msg = str(exc)
             check("extract space preflight refuses",
                   "bytes free but the tree needs" in msg and "nothing was written" in msg,
@@ -1605,7 +1605,7 @@ def t_ext4_xattr():
         try:
             fs.write_text("/small.txt", "y" * 3000)
             check("ext4 xattr shared block refused", False, "converted and dropped user.big")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("ext4 xattr shared block refused", "refusing to convert" in str(e), str(e)[:110])
         fs = None
         gc.collect()
@@ -1733,13 +1733,13 @@ def t_ext4_link_api():
             try:
                 fs.link(src, dst)
                 check("link api rejects " + dst, False, "no error")
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 check("link api rejects " + dst, want in str(e), str(e)[:110])
         fs.mkdir("/d")
         try:
             fs.link("/d", "/d2")
             check("link api rejects directories", False, "no error")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("link api rejects directories", "directories" in str(e), str(e)[:110])
         fs = None
         gc.collect()
@@ -1753,7 +1753,7 @@ def t_ext4_link_api():
             try:
                 fn()
                 check("fat %s refused" % op, False, "no error")
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 check("fat %s refused" % op, want in str(e), str(e)[:110])
         fs = None
         gc.collect()
@@ -1986,7 +1986,7 @@ def t_stream_write():
             try:
                 f.chunks(4096)
                 ro_ok = False
-            except RuntimeError:
+            except (RuntimeError, OSError):
                 ro_ok = True
             check("stream write chunks rejected", ro_ok)
         check("stream write views bytes",
@@ -2024,7 +2024,7 @@ def t_stream_write():
         try:
             wr.read(1)
             ro_ok = False
-        except RuntimeError:
+        except (RuntimeError, OSError):
             ro_ok = True
         check("stream write read rejected", ro_ok)
         wr.close()
@@ -2033,7 +2033,7 @@ def t_stream_write():
         try:
             rd.write(b"x")
             ro_ok = False
-        except RuntimeError:
+        except (RuntimeError, OSError):
             ro_ok = True
         check("stream read write rejected", ro_ok)
         try:
@@ -2191,7 +2191,7 @@ def t_squashfs():
     for name, comp in cases:
         try:
             fs = q.open(os.path.join(IMG, name)).filesystem()
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check(name + " open", False, str(e))
             continue
         check(name + " kind", fs.kind_name == "squashfs", fs.kind_name)
@@ -2214,7 +2214,7 @@ def t_squashfs():
         check(name + " readonly", fs.writable() is False)
         try:
             fs.write_file("/nope", b"x")
-        except RuntimeError:
+        except (RuntimeError, OSError):
             pass
         else:
             check(name + " write rejected", False)
@@ -2237,13 +2237,13 @@ def t_squashfs_xattr():
     check("sq xattr symlink none", fs.listxattr("/link") == [])
     try:
         fs.getxattr("/x.txt", "user.missing")
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         check("sq xattr missing name errors", "missing" in str(e).lower() or "no such" in str(e).lower(), str(e)[:90])
     else:
         check("sq xattr missing name errors", False, "no error")
     try:
         fs.setxattr("/x.txt", "user.new", b"v")
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         check("sq xattr read-only set rejected", "read-only" in str(e), str(e)[:80])
     else:
         check("sq xattr read-only set rejected", False, "no error")
@@ -2292,7 +2292,7 @@ def t_exfat():
     check("exfat range", fs.read_range("/big.bin", 5000, 16) == big[5000:5016])
     try:
         fs.write_file("/x.txt", b"x")
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         check("exfat write rejected", "read-only" in str(e), str(e)[:70])
     else:
         check("exfat write rejected", False, "no error")
@@ -2358,7 +2358,7 @@ def t_lvm():
               "stripe_count 2" in (by["striped2"].reason or ""), str(by["striped2"].reason))
         try:
             by["thinlv"].open()
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("lvm unavailable open errors", "not readable" in str(e), str(e)[:80])
         else:
             check("lvm unavailable open errors", False, "opened")
@@ -2449,7 +2449,7 @@ def t_ext4_rename_truncate():
               fs.read_file("/b/moved/sub/g.txt") == b"gg")
         try:
             fs.rename("/b", "/b/moved/x")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("ext4 rename into itself rejected", "itself" in str(e), str(e)[:80])
         else:
             check("ext4 rename into itself rejected", False, "succeeded")
@@ -2462,13 +2462,13 @@ def t_ext4_rename_truncate():
         fs.mkdir("/d3"); fs.mkdir("/d2/sub"); fs.write_file("/d2/sub/y", b"y")
         try:
             fs.rename("/d3", "/d2")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("ext4 rename nonempty dir rejected", "not empty" in str(e), str(e)[:80])
         else:
             check("ext4 rename nonempty dir rejected", False, "succeeded")
         try:
             fs.rename("/f2", "/d2")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("ext4 rename type mismatch rejected", "directory with a file" in str(e), str(e)[:90])
         else:
             check("ext4 rename type mismatch rejected", False, "succeeded")
@@ -2638,7 +2638,7 @@ def t_ntfs_180():
             ok = False
             try:
                 fn()
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 ok = True
             check(f"180 ntfs ads rejects {name}", ok)
         check("180 ntfs ads errors preserve data",
@@ -2665,13 +2665,13 @@ def t_ntfs_180():
             ok = False
             try:
                 fs.setxattr("/xa.txt", name, val)
-            except RuntimeError:
+            except (RuntimeError, OSError):
                 ok = True
             check(f"180 ntfs xattr rejects {name[:10]!r}", ok)
         try:
             fs.removexattr("/xa.txt", "missing")
             ok = False
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             ok = "not found" in str(e)
         check("180 ntfs xattr missing remove", ok)
         fs.setxattr("/xa.txt", "user.big", b"small")
@@ -2724,7 +2724,7 @@ def t_ntfs_180():
             ok = False
             try:
                 fn()
-            except RuntimeError:
+            except (RuntimeError, OSError):
                 ok = True
             check(f"180 ntfs link rejects {label}", ok)
 
@@ -2779,13 +2779,13 @@ def t_ntfs_180():
         ok = False
         try:
             fs.read_file("/dangling")
-        except RuntimeError:
+        except (RuntimeError, OSError):
             ok = True
         check("180 ntfs dangling symlink read error", ok and fs.stat("/dangling").is_symlink)
         ok = False
         try:
             fs.symlink("/abs_link", "other")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             ok = "exists" in str(e)
         check("180 ntfs symlink existing rejected", ok)
 
@@ -2798,7 +2798,7 @@ def t_ntfs_180():
             cfs = q.open(cw, writable=True).filesystem()
             try:
                 cfs.truncate("/comp.bin", 100)
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 comp_ok = "compressed" in str(e)
             check("180 ntfs compressed truncate rejected", comp_ok)
             check("180 ntfs compressed read intact",
@@ -3033,7 +3033,7 @@ def t_squashfs_bigdir():
             f.write(raw)
         try:
             q.open(tmp).filesystem()
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("squashfs lzma rejected at open", "lzma" in str(e), str(e))
         else:
             check("squashfs lzma rejected at open", False, "no error")
@@ -3062,7 +3062,7 @@ def t_open_memory():
         junk = b"\x00" * 512
         try:
             q.open_memory(junk).filesystem()
-        except RuntimeError:
+        except (RuntimeError, OSError):
             pass
         else:
             check("open_memory junk rejected", False, "no error")
@@ -4648,7 +4648,7 @@ def t_api_contract():
         try:
             fs.extract(os.path.join(td, "out2"), allow_symlinks=True)
             check("extract rejects absolute by default", False, "extract went through")
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("extract rejects absolute by default", "absolute symlink target" in str(e), str(e)[:90])
         check("extract root mode", (os.stat(out).st_mode & 0o777) == 0o700, oct(os.stat(out).st_mode))
         check("extract root mtime", int(os.stat(out).st_mtime) == 1700000200, str(os.stat(out).st_mtime))
@@ -4674,13 +4674,13 @@ def t_api_contract():
         try:
             fs.create("/str.txt", "text")
             check("create str friendly error", False, "str accepted")
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             check("create str friendly error", "data must be bytes" in str(exc), str(exc)[:90])
         check("create str wrote nothing", not fs.exists("/str.txt"))
         try:
             fs.write_file("/str2.txt", "text")
             check("write_file str friendly error", False, "str accepted")
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             check("write_file str friendly error", "data must be bytes" in str(exc), str(exc)[:90])
 
         size = img.info()["size"]
@@ -4688,25 +4688,25 @@ def t_api_contract():
         try:
             img.read(size, 16)
             check("read past eof raises", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("read past eof raises", "past the image size" in str(e), str(e))
         padded = img.read(size, 16, allow_past_eof=True)
         check("read past eof explicit pad", padded == b"\0" * 16)
         try:
             img.read_sector(size // 512, 1)
             check("read_sector past eof raises", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("read_sector past eof raises", "past the image size" in str(e))
 
         try:
             fs.walk("/", max_depth=0)
             check("walk depth 0 raises", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("walk depth 0 raises", "between 1 and 32" in str(e), str(e))
         try:
             fs.walk("/", max_depth=33)
             check("walk depth 33 raises", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("walk depth 33 raises", "between 1 and 32" in str(e), str(e))
 
         dual_path = os.path.join(IMG, "dual.img")
@@ -4715,7 +4715,7 @@ def t_api_contract():
             try:
                 dual.filesystem()
                 check("dual auto raises", False)
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 check("dual auto raises", "multiple filesystems found" in str(e), str(e))
             f1 = dual.filesystem(partition=1)
             f2 = dual.filesystem(partition=2)
@@ -4745,7 +4745,7 @@ def t_api_contract():
             try:
                 q.open(lock_img, writable=True)
                 check("fcntl lock detected", False, "open went through")
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 msg = str(e)
                 check("fcntl lock detected",
                       "holds a write lock" in msg and "QEMU/qemu-img" in msg, msg[:100])
@@ -4776,7 +4776,7 @@ def t_api_contract():
         try:
             q.open(qc).filesystem(replay=True, replay_copy=False)
             check("replay copy opt-out refuses", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("replay copy opt-out refuses", "read-only" in str(e), str(e))
 
         bimg = os.path.join(td, "backup.img")
@@ -5646,7 +5646,9 @@ def t_cli():
     e = q.open(img).filesystem().stat("/system/bin/sh")
     check("cli import-tree mode", e.mode & 0o7777 == 0o755, oct(e.mode))
     c, out = cli("import-tree", f"{img}:/nope", host)
-    check("cli import-tree missing dest", c != 0 and "does not exist" in out, out.strip()[:60])
+    check("cli import-tree creates missing dest", c == 0 and "imported 1" in out, out.strip()[:80])
+    check("cli import-tree auto-created path",
+          q.open(img).filesystem().read_file("/nope/bin/sh") == b"#!/bin/sh\n")
 
     # rename / chmod / truncate / symlink / readlink
     c, out = cli("symlink", f"{img}:/symtest", "hello.txt")
@@ -5917,12 +5919,12 @@ def t_apfs():
             try:
                 getattr(fs, op)(*args)
                 check(f"apfs read-only {op}", False, "no error")
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 check(f"apfs read-only {op}", "read-only" in str(e), str(e)[:80])
         try:
             fs.read_file("/Data/nope.txt")
             check("apfs missing path errors", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("apfs missing path errors", "no such file" in str(e), str(e)[:80])
 
         # sealed volume: hashed/header-less catalog + file extent tree
@@ -5957,7 +5959,7 @@ def t_apfs():
             try:
                 mfs.read_text(bad)
                 check(f"apfs multi case-sensitive reject {bad}", False)
-            except RuntimeError:
+            except (RuntimeError, OSError):
                 check(f"apfs multi case-sensitive reject {bad}", True)
         check("apfs multi shared dirs distinct",
               mfs.stat("/Data/shared").inode == 16 and mfs.stat("/Data#1/shared").inode == 16)
@@ -5971,7 +5973,7 @@ def t_apfs():
         try:
             efs.ls("/Locked")
             check("apfs encrypted ls errors", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("apfs encrypted ls errors", "encrypted" in str(e) and "not supported" in str(e), str(e)[:90])
 
         # plain resource fork (absolute offset table, type 10)
@@ -6059,7 +6061,7 @@ def t_apfs():
         try:
             ufs.read_text("/Data/cafe.txt")
             check("apfs unicode reject missing", False)
-        except RuntimeError:
+        except (RuntimeError, OSError):
             check("apfs unicode reject missing", True)
 
         # Malformed huge sizes must raise errors, never abort the process.
@@ -6072,7 +6074,7 @@ def t_apfs():
         try:
             hfs.read_file("/Data/huge.bin")
             check("apfs huge read_file rejects", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("apfs huge read_file rejects", "1 GiB" in str(e) and "read_range" in str(e), str(e)[:80])
 
         chfs = q.open(cmphuge).filesystem()
@@ -6081,12 +6083,12 @@ def t_apfs():
         try:
             chfs.read_file("/Data/cmpbig.txt")
             check("apfs huge decmpfs read_file rejects", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("apfs huge decmpfs read_file rejects", "1 GiB" in str(e), str(e)[:80])
         try:
             chfs.read_range("/Data/cmpbig.txt", 0, 10)
             check("apfs huge decmpfs read_range rejects", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("apfs huge decmpfs read_range rejects", "limit" in str(e), str(e)[:90])
 
         xfs = q.open(os.path.join(tmp, "apfs_xattr_huge.img")).filesystem()
@@ -6094,13 +6096,581 @@ def t_apfs():
         try:
             xfs.getxattr("/Data/xattr.bin", "user.big")
             check("apfs huge xattr rejects", False)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             check("apfs huge xattr rejects", "too large" in str(e) and "limit" in str(e), str(e)[:90])
         check("apfs huge xattr file still readable", xfs.read_text("/Data/xattr.bin") == "tiny file\n")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+
+def t_ux_101():
+    """Usability fixes from the 1.10.0 fresh-user audit: standard exceptions,
+    full-path errors, flush, mkdir -p, auto-created import dest, metadata schema,
+    CLI option placement, put safety, backup reuse, Rust multi-partition guard,
+    extract flags, feedback text, walk truncation notice and root xattrs."""
+    print("ux polish 1.10.1")
+    import contextlib
+    import io
+    import json as _json
+    import qemu_fs_cli.cli as climod
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    binp = os.path.join(root, "target", "release", "qemu-fs")
+    tmp = tempfile.mkdtemp(prefix="qfsux")
+    img = os.path.join(tmp, "ux.img")
+    try:
+        q.mkfs(img, "ext4", size=32 << 20)
+        h = q.open(img, writable=True)
+        fs = h.filesystem()
+        fs.mkdir("/d")
+        fs.write_text("/f", "x")
+        fs.symlink("/dangling", "/no/target")
+
+        # --- exception types and path context ---
+        for label, fn, cls, needles in (
+            ("stat missing", lambda: fs.stat("/nope"), FileNotFoundError, ("/nope", "missing component")),
+            ("mkdir missing parent", lambda: fs.mkdir("/no/such/dir"), FileNotFoundError,
+             ("/no/such/dir", "no/such", "no")),
+            ("rename missing parent", lambda: fs.rename("/f", "/nodir/y"), FileNotFoundError,
+             ("rename destination", "/nodir/y")),
+            ("mkdir existing file", lambda: fs.mkdir("/f"), FileExistsError, ("already exists",)),
+            ("read file on dir", lambda: fs.read_file("/d"), IsADirectoryError, ("/d", "is a directory")),
+            ("open missing", lambda: fs.open("/zzz"), FileNotFoundError, ("/zzz",)),
+            ("list a file", lambda: fs.ls("/f"), NotADirectoryError, ("/f", "not a directory")),
+        ):
+            try:
+                fn()
+                check(f"ux {label} raises {cls.__name__}", False, "no error")
+            except cls as e:
+                msg = str(e)
+                check(f"ux {label} raises {cls.__name__}",
+                      all(n in msg for n in needles), msg[:140])
+        try:
+            fs.open("/f", "ab")
+            check("ux invalid mode still ValueError", False, "no error")
+        except ValueError:
+            check("ux invalid mode still ValueError", True)
+        try:
+            q.open(os.path.join(tmp, "missing.img"))
+            check("ux open missing host image FileNotFoundError", False, "no error")
+        except FileNotFoundError as e:
+            check("ux open missing host image FileNotFoundError", "missing.img" in str(e), str(e)[:120])
+        try:
+            fs.import_tree(os.path.join(tmp, "missing-src"), "/should-not-exist")
+            check("ux import_tree missing source FileNotFoundError", False, "no error")
+        except FileNotFoundError as e:
+            check("ux import_tree missing source FileNotFoundError",
+                  "missing-src" in str(e) and not fs.exists("/should-not-exist"), str(e)[:140])
+        try:
+            fs.mkdir("/partial/..", parents=True)
+            check("ux mkdir parents rejects .. without partial", False, "no error")
+        except RuntimeError as e:
+            check("ux mkdir parents rejects .. without partial",
+                  "'..'" in str(e) and not fs.exists("/partial"), str(e)[:140])
+
+        # --- flush is explicit on writers, no-op on readers ---
+        wr = fs.open("/flush.bin", "wb")
+        wr.write(b"abc")
+        try:
+            wr.flush()
+            check("ux writer flush raises", False, "no error")
+        except NotImplementedError as e:
+            check("ux writer flush raises", "close()" in str(e) and "flush()" in str(e), str(e))
+        check("ux writer repr mentions pending", "pending=3" in repr(wr), repr(wr))
+        wr.close()
+        check("ux writer close after flush error commits", fs.read_text("/flush.bin") == "abc")
+        with fs.open("/flush.bin") as rd:
+            rd.flush()
+        check("ux reader flush stays no-op", True)
+        wr = None
+        rd = None
+
+        # --- mkdir parents / import-tree auto-create ---
+        fs.mkdir("/p/q/r", parents=True)
+        fs.mkdir("/p/q/r", parents=True)
+        check("ux mkdir parents idempotent", fs.stat("/p/q/r").is_dir)
+        try:
+            fs.mkdir("/f/child", parents=True)
+            check("ux mkdir parents rejects file component", False, "no error")
+        except (NotADirectoryError, FileExistsError) as e:
+            check("ux mkdir parents rejects file component", "not a directory" in str(e), str(e))
+        host = os.path.join(tmp, "host")
+        os.makedirs(os.path.join(host, "sub"))
+        with open(os.path.join(host, "sub", "x.txt"), "wb") as f:
+            f.write(b"imported")
+        n = fs.import_tree(host, "/auto/deep")
+        check("ux import_tree auto-creates dest",
+              n == 1 and fs.read_text("/auto/deep/sub/x.txt") == "imported", str(n))
+        try:
+            fs.import_tree(host, "/f")
+            check("ux import_tree rejects file dest", False, "no error")
+        except NotADirectoryError as e:
+            check("ux import_tree rejects file dest", "not a directory" in str(e), str(e))
+        # import_tree merge policies + conflict preflight (no partial writes)
+        mh = os.path.join(tmp, "mergetree")
+        os.makedirs(os.path.join(mh, "sub"))
+        with open(os.path.join(mh, "sub", "a.txt"), "wb") as f:
+            f.write(b"v1")
+        os.symlink("sub/a.txt", os.path.join(mh, "rel_link"))
+        fs.import_tree(mh, "/merged")
+        with open(os.path.join(mh, "sub", "a.txt"), "wb") as f:
+            f.write(b"v2")
+        with open(os.path.join(mh, "sub", "new.txt"), "wb") as f:
+            f.write(b"new")
+        try:
+            fs.import_tree(mh, "/merged")
+            check("ux import_tree merge default refuses existing", False, "no error")
+        except (FileExistsError, RuntimeError) as e:
+            check("ux import_tree merge default refuses existing",
+                  "--overwrite" in str(e) and fs.read_text("/merged/sub/a.txt") == "v1"
+                  and not fs.exists("/merged/sub/new.txt"), str(e)[:140])
+        n = fs.import_tree(mh, "/merged", overwrite=True)
+        check("ux import_tree merge overwrite",
+              n == 3 and fs.read_text("/merged/sub/a.txt") == "v2"
+              and fs.read_text("/merged/sub/new.txt") == "new"
+              and fs.stat("/merged/rel_link").is_symlink
+              and fs.readlink("/merged/rel_link") == "sub/a.txt", str(n))
+        with open(os.path.join(mh, "sub", "a.txt"), "wb") as f:
+            f.write(b"v3")
+        with open(os.path.join(mh, "sub", "newer.txt"), "wb") as f:
+            f.write(b"newer")
+        n = fs.import_tree(mh, "/merged", skip_existing=True)
+        check("ux import_tree merge skip_existing",
+              n == 1 and fs.read_text("/merged/sub/a.txt") == "v2"
+              and fs.read_text("/merged/sub/newer.txt") == "newer", str(n))
+        # ENOTEMPTY is an OSError now and uses the ext4 wording
+        fs.mkdir("/nonempty")
+        fs.write_text("/nonempty/x", "x")
+        try:
+            fs.remove("/nonempty")
+            check("ux remove non-empty dir OSError", False, "no error")
+        except OSError as e:
+            check("ux remove non-empty dir OSError",
+                  "ext4:" in str(e) and "directory not empty" in str(e), str(e)[:120])
+
+        # --- Entry metadata schema ---
+        e = fs.stat("/p/q/r")
+        d = e.to_dict()
+        check("ux Entry.to_dict mode is int + mode_str",
+              isinstance(d["mode"], int) and d["mode_str"] == f"{d['mode'] & 0o7777:04o}"
+              and d["mode_str"] == "0755", repr((d["mode"], d["mode_str"])))
+        check("ux Entry mtime_unix", isinstance(e.mtime_unix, int) and d["mtime_unix"] == e.mtime_unix)
+
+        # --- root xattr on ext4 ---
+        check("ux ext root xattr supported", fs.supports("xattr") and fs.listxattr("/") == [])
+        fs.setxattr("/", "user.ux", b"root")
+        check("ux ext root xattr set/get",
+              fs.listxattr("/") == ["user.ux"] and fs.getxattr("/", "user.ux") == b"root")
+        fs.removexattr("/", "user.ux")
+        check("ux ext root xattr remove", fs.listxattr("/") == [])
+        fs.setxattr("/f", "user.ux", b"file")
+        del h, fs
+        gc.collect()
+
+        def cli(*a, cwd=None):
+            p = subprocess.run([sys.executable, "-m", "qemu_fs_cli", *a],
+                               capture_output=True, text=True, cwd=cwd)
+            return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+        def rcli(*a, cwd=None):
+            p = subprocess.run([binp, *a], capture_output=True, text=True, cwd=cwd)
+            return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+        # --- global options after subcommand, clear errors, schema ---
+        c, out = cli("ls", "-f", "raw", img, "/")
+        check("ux pycli -f after subcommand", c == 0 and "/f" in out, out.strip()[:100])
+        c, out = cli("ls", "--partition", "1", os.path.join(IMG, "dual.img"), "/")
+        check("ux pycli --partition after subcommand", c == 0 and "hello" in out, out.strip()[:100])
+        c, out = cli("ls", "--partition", "9", img, "/")
+        check("ux pycli bad partition no Python hint",
+              c != 0 and "partition 9 not found" in out and "partitions()" not in out
+              and "qemu-fs partitions" in out, out.strip()[:160])
+        c, out = cli("walk", img, "/", "--depth", "0")
+        check("ux pycli walk depth 0 clear", c != 0 and "--depth must be between 1 and 32" in out
+              and "max_depth" not in out, out.strip()[:120])
+        c, out = cli("stat", "--json", img + ":/")
+        try:
+            sj = _json.loads(out)
+            ok = (isinstance(sj["mode"], int) and sj["mode_str"] == "0755"
+                  and isinstance(sj["mtime_unix"], int) and sj["xattr_supported"] is True)
+        except Exception:
+            ok = False
+        check("ux pycli stat json schema + root xattr", ok, out.strip()[:160])
+        c, out = cli("stat", img + ":/")
+        check("ux pycli stat root xattrs", c == 0 and "xattr: none on this inode" in out,
+              out.strip()[-100:])
+
+        # --- empty listings and walk depth note ---
+        fs = q.open(img, writable=True).filesystem()
+        fs.mkdir("/empty")
+        fs.mkdir("/leaf/empty", parents=True)
+        fs.mkdir("/g1/g2/g3", parents=True)
+        fs.write_text("/g1/g2/g3/leaf", "leaf")
+        del fs; gc.collect()
+        c, out = cli("ls", img, "/empty")
+        check("ux pycli empty ls", c == 0 and out.strip() == "(empty)", out.strip())
+        c, out = cli("partitions", img)
+        check("ux pycli empty partitions", c == 0 and "no partition table found" in out, out.strip())
+        c, out = cli("walk", img, "/g1", "--depth", "1")
+        check("ux pycli walk depth note",
+              c == 0 and "/g1/g2" in out and "depth limit 1 reached" in out, out.strip())
+        c, out = cli("walk", img, "/leaf", "--depth", "1")
+        check("ux pycli walk empty boundary no false note",
+              c == 0 and "depth limit" not in out, out.strip())
+        c, out = cli("stat", "--no-follow", img + ":/dangling")
+        check("ux pycli stat no-follow dangling symlink",
+              c == 0 and "symlink not followed" in out, out.strip()[:160])
+        c, out = cli("ls", "--json", img, "/")
+        try:
+            lj = _json.loads(out)
+            fe = next(x for x in lj if x["name"] == "f")
+            ok = (isinstance(fe["mode"], int) and fe["mode_str"] == "0644"
+                  and isinstance(fe["mtime_unix"], int))
+        except Exception:
+            ok = False
+        check("ux pycli ls json schema", ok, out.strip()[:160])
+
+        # --- put guard / clarity ---
+        src = os.path.join(tmp, "src.txt")
+        with open(src, "wb") as f:
+            f.write(b"new-content")
+        hostrel = os.path.join(tmp, "hvictim.txt")
+        with open(hostrel, "wb") as f:
+            f.write(b"host")
+        c, out = rcli("put", img, src, "./hvictim.txt", cwd=tmp)
+        check("ux rust put refuses swapped path", c != 0 and "existing host path" in out, out.strip()[:140])
+        c, out = cli("put", img, src, "./hvictim.txt", cwd=tmp)
+        check("ux pycli put refuses swapped path", c != 0 and "existing host path" in out, out.strip()[:140])
+        c, out = rcli("put", img + ":/clear.txt", src)
+        check("ux rust put message", c == 0 and "copied host" in out and "image:/clear.txt" in out, out.strip())
+        c, out = cli("put", img + ":/clear2.txt", src)
+        check("ux pycli put message", c == 0 and "copied host" in out and "image:/clear2.txt" in out, out.strip())
+        c, out = cli("import-tree", img + ":/notfile", src)
+        check("ux pycli import-tree file source error",
+              c != 0 and "not a directory" in out, out.strip()[:140])
+        c, out = rcli("put", img + ":/pdir", tmp)
+        check("ux rust put directory source rejected", c != 0 and "is a directory" in out, out.strip()[:140])
+        # mkdir -p --mode must not chmod an existing directory (both CLIs)
+        fs = q.open(img, writable=True).filesystem(); fs.mkdir("/pmode"); del fs; gc.collect()
+        c, out = rcli("mkdir", img, "/pmode", "-p", "--mode", "700")
+        fs = q.open(img).filesystem(); m1 = fs.stat("/pmode").mode & 0o7777; del fs; gc.collect()
+        c2, out2 = cli("mkdir", img + ":/pmode", "-p", "--mode", "700")
+        fs = q.open(img).filesystem(); m2 = fs.stat("/pmode").mode & 0o7777; del fs; gc.collect()
+        check("ux mkdir -p --mode keeps existing mode",
+              c == 0 and c2 == 0 and m1 == 0o755 and m2 == 0o755, f"{m1:o} {m2:o} {out2[:80]}")
+
+        # --- backup reuse / strict ---
+        bak = img + ".bak"
+        c, out = cli("mkdir", img + ":/bu1", "--backup")
+        check("ux pycli first backup", c == 0 and os.path.exists(bak), out.strip()[:100])
+        before = open(bak, "rb").read()
+        c, out = cli("mkdir", img + ":/bu2", "--backup")
+        check("ux pycli repeated backup reuses",
+              c == 0 and "already exists; keeping it" in out, out.strip()[:140])
+        check("ux pycli backup preserved", open(bak, "rb").read() == before)
+        c, out = cli("mkdir", img + ":/bu3", "--backup-strict")
+        check("ux pycli backup strict refuses",
+              c != 0 and "refusing to overwrite existing backup" in out, out.strip()[:140])
+        c, out = rcli("mkdir", img + ":/rbu1", "--backup")
+        check("ux rust first backup", c == 0 and os.path.exists(bak), out.strip()[:100])
+        before = open(bak, "rb").read()
+        c, out = rcli("mkdir", img + ":/rbu2", "--backup")
+        check("ux rust repeated backup reuses",
+              c == 0 and "already exists; keeping it" in out, out.strip()[:140])
+        check("ux rust backup preserved", open(bak, "rb").read() == before)
+        c, out = rcli("mkdir", img + ":/rbu3", "--backup-strict")
+        check("ux rust backup strict refuses", c != 0 and "already exists" in out, out.strip()[:140])
+        # mkfs --backup-strict alone must enable and enforce the backup
+        bimg = os.path.join(tmp, "mkfsbak.img")
+        q.mkfs(bimg, "ext4", size=16 << 20)
+        c, out = cli("mkfs", bimg, "ext4", "--force", "--backup-strict")
+        check("ux pycli mkfs backup-strict creates backup",
+              c == 0 and os.path.exists(bimg + ".bak"), out.strip()[:140])
+        fs = q.open(bimg, writable=True).filesystem(); fs.write_text("/keepb", "1"); del fs; gc.collect()
+        c, out = cli("mkfs", bimg, "ext4", "--force", "--backup-strict")
+        fs = q.open(bimg).filesystem(); kept = fs.exists("/keepb"); del fs; gc.collect()
+        check("ux pycli mkfs backup-strict refuses existing backup",
+              c != 0 and "already exists" in out and kept, out.strip()[:160])
+
+        # --- Rust CLI multi-partition guard + arg validation ---
+        dual = os.path.join(IMG, "dual.img")
+        c, out = rcli("ls", dual, "/")
+        check("ux rust multi fs refuses",
+              c != 0 and "multiple filesystems found" in out and "partition 1: fat32" in out
+              and "partition 2: ext4" in out and "--partition" in out, out.strip()[:180])
+        c, out = rcli("ls", dual, "--partition", "2", "/")
+        check("ux rust multi fs explicit partition works", c == 0 and "/hello.txt" in out, out.strip()[:100])
+        c, out = rcli("ls", "--partition", "abc", dual, "/")
+        check("ux rust bad partition exit 2", c == 2 and "invalid --partition" in out, out.strip()[:120])
+        c, out = rcli("walk", dual, "/", "--depth", "0")
+        check("ux rust walk depth 0 exit 2", c == 2 and "--depth must be between 1 and 32" in out, out.strip()[:120])
+        c, out = rcli("walk", dual, "/", "--depth", "abc")
+        check("ux rust walk depth abc exit 2", c == 2 and "invalid --depth" in out, out.strip()[:120])
+
+        # --- Rust CLI extract flags ---
+        slimg = os.path.join(tmp, "sl.img")
+        q.mkfs(slimg, "ext4", size=16 << 20)
+        fs = q.open(slimg, writable=True).filesystem()
+        fs.symlink("/rel", "target.txt")
+        fs.symlink("/abs", "/etc/target")
+        del fs; gc.collect()
+        outdir = os.path.join(tmp, "extract-default")
+        c, out = rcli("extract", slimg, outdir)
+        check("ux rust extract default refuses symlink with CLI hint",
+              c != 0 and "--allow-symlinks" in out, out.strip()[:200])
+        outdir2 = os.path.join(tmp, "extract-rel")
+        c, out = rcli("extract", slimg, outdir2, "--allow-symlinks")
+        check("ux rust extract --allow-symlinks still refuses absolute",
+              c != 0 and "--allow-absolute-symlinks" in out, out.strip()[:200])
+        outdir3 = os.path.join(tmp, "extract-all")
+        c, out = rcli("extract", slimg, outdir3, "--allow-symlinks", "--allow-absolute-symlinks")
+        check("ux rust extract both flags work",
+              c == 0 and os.path.islink(os.path.join(outdir3, "rel"))
+              and os.readlink(os.path.join(outdir3, "abs")) == "/etc/target", out.strip()[:160])
+
+        # --- Rust CLI empty ls, walk note, JSON schema, root xattr ---
+        c, out = rcli("ls", img, "/empty")
+        check("ux rust empty ls", c == 0 and out.strip() == "(empty)", out.strip())
+        c, out = rcli("walk", img, "/g1", "--depth", "1")
+        check("ux rust walk depth note",
+              c == 0 and "/g1/g2" in out and "depth limit 1 reached" in out, out.strip())
+        c, out = rcli("walk", img, "/leaf", "--depth", "1")
+        check("ux rust walk empty boundary no false note",
+              c == 0 and "depth limit" not in out, out.strip())
+        c, out = rcli("stat", "--no-follow", img + ":/dangling")
+        check("ux rust stat no-follow dangling symlink",
+              c == 0 and "symlink not followed" in out, out.strip()[:160])
+        c, out = rcli("ls", "--json", img, "/")
+        try:
+            lj = _json.loads(out)
+            fe = next(x for x in lj if x["name"] == "f")
+            ok = (isinstance(fe["mode"], int) and fe["mode_str"] == "0644"
+                  and isinstance(fe["mtime_unix"], int))
+        except Exception:
+            ok = False
+        check("ux rust ls json schema", ok, out.strip()[:160])
+        c, out = rcli("stat", "--json", img + ":/")
+        try:
+            sj = _json.loads(out)
+            ok = (isinstance(sj["mode"], int) and sj["mode_str"] == "0755"
+                  and isinstance(sj["mtime_unix"], int) and sj["xattr_supported"] is True)
+        except Exception:
+            ok = False
+        check("ux rust stat json schema + root xattr", ok, out.strip()[:160])
+        c, out = rcli("stat", img + ":/")
+        check("ux rust stat root xattrs", c == 0 and "xattr: none on this inode" in out,
+              out.strip()[-100:])
+        # CLI import-tree merge flags / conflict preflight
+        mh = os.path.join(tmp, "mergetree")
+        c, out = cli("import-tree", img + ":/merged2", mh)
+        check("ux pycli import-tree initial", c == 0, out.strip()[:120])
+        with open(os.path.join(mh, "sub", "a.txt"), "wb") as f:
+            f.write(b"cli-v2")
+        with open(os.path.join(mh, "sub", "cli-new.txt"), "wb") as f:
+            f.write(b"cli-new")
+        c, out = cli("import-tree", img + ":/merged2", mh)
+        fs2 = q.open(img).filesystem()
+        unchanged = fs2.read_text("/merged2/sub/a.txt") == "v3"
+        del fs2; gc.collect()
+        check("ux pycli import-tree conflict refuses before write",
+              c != 0 and "--overwrite" in out and unchanged, out.strip()[:140])
+        c, out = cli("import-tree", img + ":/merged2", mh, "--overwrite")
+        fs2 = q.open(img).filesystem()
+        okmerge = (fs2.read_text("/merged2/sub/a.txt") == "cli-v2"
+                   and fs2.read_text("/merged2/sub/cli-new.txt") == "cli-new")
+        del fs2; gc.collect()
+        check("ux pycli import-tree --overwrite merges", c == 0 and okmerge, out.strip()[:140])
+        c, out = rcli("import-tree", img + ":/merged2", mh, "--skip-existing")
+        check("ux rust import-tree --skip-existing", c == 0, out.strip()[:140])
+        c, out = cli("--json", "mkdir", img, "/jm")
+        check("ux pycli --json write command rejected",
+              c == 2 and "--json is not supported" in out, out.strip()[:140])
+        c, out = rcli("--json", "mkdir", img, "/jm")
+        check("ux rust --json write command rejected",
+              c == 2 and "--json is not supported" in out, out.strip()[:140])
+        c, out = cli("put", img, src, "/./norm.txt")
+        fs2 = q.open(img).filesystem()
+        oknorm = "image:/norm.txt" in out and fs2.exists("/norm.txt")
+        del fs2; gc.collect()
+        check("ux pycli put normalizes dest", c == 0 and oknorm, out.strip()[:140])
+        c, out = rcli("put", img, src, "/./norm2.txt")
+        fs2 = q.open(img).filesystem()
+        oknorm2 = "image:/norm2.txt" in out and fs2.exists("/norm2.txt")
+        del fs2; gc.collect()
+        check("ux rust put normalizes dest", c == 0 and oknorm2, out.strip()[:140])
+        # --- import-tree P2 regressions: skip_existing vs dir, base symlink/.., overwrite safety ---
+        ufs = q.open(img, writable=True).filesystem()
+        ufs.mkdir("/skdir")
+        ufs.write_text("/skdir/keep.txt", "keep")
+        ufs.set_meta("/skdir", 0o711, None)
+        skh = os.path.join(tmp, "sktree")
+        os.makedirs(skh)
+        with open(os.path.join(skh, "skdir"), "wb") as f:
+            f.write(b"host-file")
+        try:
+            ufs.import_tree(skh, "/")
+            check("ux import_tree file-over-dir default refuses", False, "no error")
+        except (FileExistsError, OSError, RuntimeError) as e:
+            check("ux import_tree file-over-dir default refuses",
+                  "cannot replace directory" in str(e) and "--skip-existing" in str(e), str(e)[:140])
+        nskip = ufs.import_tree(skh, "/", skip_existing=True)
+        check("ux import_tree skip_existing keeps existing dir vs host file",
+              nskip == 0 and ufs.stat("/skdir").is_dir
+              and ufs.read_text("/skdir/keep.txt") == "keep", str(nskip))
+        check("ux import_tree skip_existing keeps existing dir mode",
+              (ufs.stat("/skdir").mode & 0o7777) == 0o711, str(ufs.stat("/skdir").mode))
+        ufs.mkdir("/skbase")
+        ufs.set_meta("/skbase", 0o711, None)
+        skbh = os.path.join(tmp, "skbasehost")
+        os.makedirs(skbh)
+        ufs.import_tree(skbh, "/skbase", skip_existing=True)
+        check("ux import_tree skip_existing preserves existing base mode",
+              (ufs.stat("/skbase").mode & 0o7777) == 0o711, str(ufs.stat("/skbase").mode))
+
+        bsh = os.path.join(tmp, "basetree")
+        os.makedirs(bsh)
+        with open(os.path.join(bsh, "x.txt"), "wb") as f:
+            f.write(b"new-base")
+        ufs.mkdir("/bdir")
+        ufs.write_text("/bdir/x.txt", "orig")
+        try:
+            ufs.import_tree(bsh, "/bdir/../bdir")
+            check("ux import_tree base '..' rejected", False, "no error")
+        except (RuntimeError, ValueError) as e:
+            check("ux import_tree base '..' rejected",
+                  "must not contain '..'" in str(e) and ufs.read_text("/bdir/x.txt") == "orig", str(e)[:140])
+        ufs.symlink("/blink", "/bdir")
+        try:
+            ufs.import_tree(bsh, "/blink")
+            check("ux import_tree symlink base preflight detects conflict", False, "no error")
+        except (FileExistsError, RuntimeError) as e:
+            check("ux import_tree symlink base preflight detects conflict",
+                  "already exists" in str(e) and ufs.read_text("/bdir/x.txt") == "orig", str(e)[:140])
+        nsbase = ufs.import_tree(bsh, "/blink", skip_existing=True)
+        check("ux import_tree symlink base skip_existing keeps existing",
+              nsbase == 0 and ufs.read_text("/bdir/x.txt") == "orig", str(nsbase))
+        del ufs; gc.collect()
+        c, out = cli("import-tree", img + ":/bdir/../bdir", bsh)
+        fs2 = q.open(img).filesystem()
+        same = fs2.read_text("/bdir/x.txt") == "orig"
+        del fs2; gc.collect()
+        check("ux pycli import-tree normalizes .. base and refuses conflict",
+              c != 0 and same, out.strip()[:140])
+
+        # overwrite must not delete existing entry when target FS cannot hold a symlink
+        fatimg = os.path.join(tmp, "uxfat.img")
+        q.mkfs(fatimg, "fat32", size=64 << 20)
+        fh2 = q.open(fatimg, writable=True)
+        ff = fh2.filesystem()
+        ff.write_text("/keep.txt", "old-fat")
+        del ff, fh2; gc.collect()
+        fsh = os.path.join(tmp, "fatover")
+        os.makedirs(fsh)
+        os.symlink("target-that-does-not-matter", os.path.join(fsh, "sl"))
+        fh2 = q.open(fatimg, writable=True)
+        ff = fh2.filesystem()
+        try:
+            ff.import_tree(fsh, overwrite=True)
+            okfat = False
+        except (RuntimeError, OSError) as e:
+            okfat = "symbolic links are not supported" in str(e)
+        kept = ff.read_text("/keep.txt") == "old-fat"
+        del ff, fh2; gc.collect()
+        check("ux import_tree FAT symlink overwrite keeps old data", okfat and kept,
+              f"err_ok={okfat} kept={kept}")
+
+        # overwrite can replace an empty directory, but refuses non-empty with an actionable hint
+        rh = os.path.join(tmp, "replhost")
+        os.makedirs(rh)
+        with open(os.path.join(rh, "empty_dir"), "wb") as f:
+            f.write(b"now-a-file")
+        rh2 = os.path.join(tmp, "replhost2")
+        os.makedirs(rh2)
+        with open(os.path.join(rh2, "nonempty_dir"), "wb") as f:
+            f.write(b"still-blocked")
+        eimg = os.path.join(tmp, "uxrep.img")
+        q.mkfs(eimg, "ext4", size=16 << 20)
+        eh = q.open(eimg, writable=True)
+        ef = eh.filesystem()
+        ef.mkdir("/empty_dir")
+        ef.mkdir("/nonempty_dir")
+        ef.write_text("/nonempty_dir/child", "c")
+        ef.set_meta("/nonempty_dir", 0o705, None)
+        del ef, eh; gc.collect()
+        c, out = cli("import-tree", eimg + ":/", rh, "--overwrite")
+        h3 = q.open(eimg).filesystem()
+        okrep = c == 0 and h3.exists("/empty_dir") and not h3.stat("/empty_dir").is_dir and h3.read_text("/empty_dir") == "now-a-file"
+        del h3; gc.collect()
+        check("ux import_tree overwrite replaces empty dir", okrep, out.strip()[:160])
+        c, out = cli("import-tree", eimg + ":/", rh2, "--overwrite")
+        h3 = q.open(eimg).filesystem()
+        stne = h3.stat("/nonempty_dir")
+        blocked = stne.is_dir and h3.read_text("/nonempty_dir/child") == "c" and (stne.mode & 0o7777) == 0o705
+        okhint = "cannot replace non-empty directory" in out and "remove its children first" in out
+        del h3; gc.collect()
+        check("ux import_tree overwrite refuses non-empty dir with hint", c != 0 and blocked and okhint, out.strip()[:160])
+
+        # overwrite merging into existing dir preserves that dir's mode
+        oh = os.path.join(tmp, "overmeta")
+        os.makedirs(os.path.join(oh, "sub"))
+        with open(os.path.join(oh, "sub", "new.txt"), "wb") as f:
+            f.write(b"n")
+        os.chmod(os.path.join(oh, "sub"), 0o750)
+        efh = q.open(eimg, writable=True)
+        eff = efh.filesystem()
+        eff.mkdir("/ometa")
+        eff.mkdir("/ometa/sub")
+        eff.set_meta("/ometa/sub", 0o700, 1700000000)
+        eff.import_tree(oh, "/ometa", overwrite=True)
+        om = eff.stat("/ometa/sub").mode & 0o7777
+        del eff, efh; gc.collect()
+        check("ux import_tree overwrite preserves existing dir mode", om == 0o700, oct(om))
+
+        try:
+            ex = q.open(eimg, writable=True)
+            xf = ex.filesystem()
+            try:
+                xf.import_tree(oh, "/ometa", overwrite=True, skip_existing=True)
+                okv = False
+            except ValueError as e:
+                okv = "overwrite=True" in str(e) and "skip_existing=True" in str(e)
+            del xf, ex; gc.collect()
+        except Exception:
+            okv = False
+        check("ux import_tree API mutually exclusive raises ValueError", okv)
+
+        # --json probe on both CLIs
+        c, out = cli("--json", "probe", img)
+        try:
+            pj = _json.loads(out)
+            okpj = c == 0 and isinstance(pj, list) and len(pj) >= 1 and all("format" in x and "confidence" in x for x in pj)
+        except Exception:
+            okpj = False
+        check("ux pycli --json probe gives JSON", okpj, out.strip()[:140])
+        c, out = rcli("--json", "probe", img)
+        try:
+            rj = _json.loads(out)
+            okrj = c == 0 and isinstance(rj, list) and len(rj) >= 1 and all("format" in x and "confidence" in x for x in rj)
+        except Exception:
+            okrj = False
+        check("ux rust --json probe gives JSON", okrj, out.strip()[:140])
+        c, out = rcli("import-tree", img + ":/mx", mh, "--overwrite", "--skip-existing")
+        check("ux rust import-tree flags mutually exclusive exit 2",
+              c == 2 and "mutually exclusive" in out, f"c={c} {out.strip()[:120]}")
+        c, out = rcli("mkdir", img, "/z", "--skip-existing")
+        check("ux rust --skip-existing rejected on mkdir",
+              c == 2 and "only supported by import-tree" in out, f"c={c} {out.strip()[:120]}")
+        c, out = cli("put", img, src, "//norm3.txt")
+        fs2 = q.open(img).filesystem()
+        oknorm3 = "image:/norm3.txt" in out and fs2.exists("/norm3.txt")
+        del fs2; gc.collect()
+        check("ux pycli put normalizes leading //", c == 0 and oknorm3, out.strip()[:140])
+        c, out = rcli("ls", img, "/empty")
+        c, out = rcli("ls", "--format", "raw", img, "/")
+        check("ux rust global option after subcommand", c == 0 and "/f" in out, out.strip()[:100])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 def t_cli_bin():
     """The cargo binary must behave like the wheel CLI: same path forms, same
@@ -6322,7 +6892,7 @@ def t_path_parent_validation_171():
                     fs.symlink("/probe/child", "target")
                 elif op == "link":
                     fs.link("/src.txt", "/probe/child")
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 ok = "not a directory" in str(e)
                 detail = str(e)[:100]
             except BaseException as e:
@@ -6354,7 +6924,7 @@ def t_path_parent_validation_171():
                     try:
                         fn()
                         errs.append(label + ":no-error")
-                    except RuntimeError:
+                    except (RuntimeError, OSError):
                         pass
                     except BaseException as e:
                         errs.append(label + ":" + type(e).__name__)
@@ -6379,7 +6949,7 @@ def t_path_parent_validation_171():
             rejected = False
             try:
                 fs.rename("/a", "/a/empty")
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 rejected = "itself" in str(e)
             check("171 ext4 move-into-itself rejected", rejected)
             check("171 ext4 move-into-itself keeps dst",
@@ -6405,7 +6975,7 @@ def t_path_parent_validation_171():
             ok = False
             try:
                 fs.rename("/src.txt", "/probe/child")
-            except RuntimeError as e:
+            except (RuntimeError, OSError) as e:
                 ok = "not a directory" in str(e)
             fs = None
             gc.collect()
@@ -6424,7 +6994,7 @@ def t_path_parent_validation_171():
                 ok = False
                 try:
                     fs.rename("/hello.txt", "/x/" + leaf)
-                except RuntimeError:
+                except (RuntimeError, OSError):
                     ok = True
                 fs = None
                 gc.collect()
@@ -6945,6 +7515,7 @@ def main():
     run(t_ext4_xattr_backup_sb)
     run(t_stream_read)
     run(t_stream_write)
+    run(t_ux_101)
     run(t_open_memory)
     run(t_squashfs)
     run(t_squashfs_xattr)

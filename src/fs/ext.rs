@@ -518,7 +518,9 @@ impl Ext {
             let found = entries
                 .iter()
                 .find(|(n, _, _)| n == part)
-                .ok_or_else(|| Error::new(format!("ext: not found: {part}")))?;
+                .ok_or_else(|| Error::new(format!(
+                    "ext4: {path}: not found (missing component {part:?})"
+                )))?;
             ino = found.1;
         }
         Ok(ino)
@@ -528,7 +530,7 @@ impl Ext {
         let ino = self.resolve(path)?;
         let raw = self.inode_raw(ino)?;
         if rd_le16(&raw, 0) & S_IFMT != S_IFDIR {
-            return Err(Error::new(format!("ext: {path} is not a directory")));
+            return Err(Error::new(format!("ext4: {path} is not a directory")));
         }
         let base = if path == "/" { String::new() } else { path.trim_end_matches('/').to_string() };
         let mut out = Vec::new();
@@ -600,7 +602,7 @@ impl Ext {
         let ino = self.resolve(path)?;
         let raw = self.inode_raw(ino)?;
         if rd_le16(&raw, 0) & S_IFMT == S_IFDIR {
-            return Err(Error::new(format!("ext: {path} is a directory")));
+            return Err(Error::new(format!("ext4: {path} is a directory")));
         }
         self.inode_read_range(&raw, offset, len)
     }
@@ -609,7 +611,7 @@ impl Ext {
         let ino = self.resolve(path)?;
         let raw = self.inode_raw(ino)?;
         if rd_le16(&raw, 0) & S_IFMT == S_IFDIR {
-            return Err(Error::new(format!("ext: {path} is a directory")));
+            return Err(Error::new(format!("ext4: {path} is a directory")));
         }
         self.inode_data(&raw)
     }

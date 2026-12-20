@@ -271,7 +271,9 @@ impl Fat {
                 .iter()
                 .find(|e| e.name.eq_ignore_ascii_case(part))
                 .cloned()
-                .ok_or_else(|| Error::new(format!("fat: not found: {part}")))?;
+                .ok_or_else(|| Error::new(format!(
+                    "fat: {path}: not found (missing component {part:?})"
+                )))?;
             cluster = found.start_cluster;
             size = found.size;
             is_dir = found.is_dir;
@@ -875,7 +877,7 @@ impl Fat {
             .find(|e| e.name.eq_ignore_ascii_case(name))
             .map(|e| e.name.clone());
         let Some(want) = want else {
-            return Err(Error::new(format!("fat: not found: {name}")));
+            return Err(Error::new(format!("fat: {name}: not found")));
         };
         let mut fragments: Vec<(u8, String)> = Vec::new();
         let mut target: Option<usize> = None;
@@ -933,7 +935,7 @@ impl Fat {
             fragments.clear();
         }
         let Some(off) = target else {
-            return Err(Error::new(format!("fat: entry slot not found: {name}")));
+            return Err(Error::new(format!("fat: {name}: entry not found")));
         };
         data[off + 22..off + 24].copy_from_slice(&time.to_le_bytes());
         data[off + 24..off + 26].copy_from_slice(&date.to_le_bytes());
@@ -1080,11 +1082,11 @@ impl Fat {
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(&name))
             .cloned()
-            .ok_or_else(|| Error::new(format!("fat: not found: {path}")))?;
+            .ok_or_else(|| Error::new(format!("fat: {path}: not found")))?;
         if e.is_dir {
             let inner = self.list_dir_raw(e.start_cluster, 0)?;
             if !inner.is_empty() {
-                return Err(Error::new(format!("fat: {path} is not empty")));
+                return Err(Error::new(format!("fat: {path}: directory not empty")));
             }
         }
         let (mut data, _) = self.dir_bytes(pdir, 0)?;
@@ -1135,7 +1137,7 @@ impl Fat {
             lfn_slots.clear();
         }
         if hits.is_empty() {
-            return Err(Error::new(format!("fat: entry not found: {path}")));
+            return Err(Error::new(format!("fat: {path}: not found")));
         }
         for h in hits {
             data[h] = 0xe5;

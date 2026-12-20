@@ -15,7 +15,7 @@ use qemu_fs::android_super;
 use qemu_fs::format;
 use qemu_fs::fs;
 use qemu_fs::lvm;
-use qemu_fs::io::SubDevice;
+use qemu_fs::io::{BackupDevice, SubDevice};
 use qemu_fs::partition;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -39,17 +39,22 @@ fn usage() -> ExitCode {
          \x20 ls <file[:path]>                 list a directory\n\
          \x20 stat <file:/path>                inode, nlink, mode, xattrs\n\
          \x20 cat <file:/path>                 write a file to stdout\n\
-         \x20 walk <file[:path]> [--depth N]   recursive listing\n\
-         \x20 extract <file> <dir>             extract the whole tree\n\
+         \x20 walk <file[:path]> [--depth N]   recursive listing (default depth 2)\n\
+         \x20 extract <file> <dir>             extract the whole tree (safe symlink defaults)\n\
+         \x20   --allow-symlinks              keep safe relative symlinks\n\
+         \x20   --allow-absolute-symlinks     keep absolute symlink targets (chroot images)\n\
+         \x20   --overwrite                    replace existing regular files\n\
+         \x20   --no-preserve                  do not restore mode/mtime\n\
          \x20 xattr <file:/path>               list extended attributes\n\
          \x20 getxattr <file:/path> <name>     raw attribute value to stdout\n\
          \x20 streams <file:/path>             list data streams (NTFS ADS)\n\
          \x20 getstream <file:/path> <name>    raw alternate data stream to stdout\n\
          \n\
          write:\n\
-         \x20 put <file:/dest> <hostfile>      write a host file\n\
-         \x20 import-tree <file:/dest> <dir>   copy a host directory tree\n\
-         \x20 mkdir <file:/path> [--mode 755]  create a directory\n\
+         \x20 put <file:/dest> <hostfile>      copy host file -> image:/dest\n\
+         \x20 put <file> <hostfile> <dest>     same, destination as separate arg (order: hostfile, then image-dest)\n\
+         \x20 import-tree <file:/dest> <dir>   copy a host directory tree (creates dest if missing; --overwrite/--skip-existing)\n\
+         \x20 mkdir <file:/path> [-p|--parents] [--mode 755]  create a directory\n\
          \x20 rm <file:/path>                  remove a file or empty directory\n\
          \x20 link <file:/src> <dst>           create a hard link\n\
          \x20 rename <file:/src> <dst>         rename or move a file/directory\n\
@@ -71,7 +76,7 @@ fn usage() -> ExitCode {
          \x20   --force                           overwrite existing filesystem/data\n\
          \n\
          options:\n\
-         \x20 --json           machine readable output (ls/stat/xattr/fsinfo)\n\
+         \x20 --json           machine readable output (read/inspection commands)\n\
          \x20 --version        print the version\n\
          \x20 --format F       force image format\n\
          \x20 --partition N    operate inside partition N\n\
@@ -82,7 +87,8 @@ fn usage() -> ExitCode {
          \x20 --xattr NAME=VALUE  set an xattr on put (repeatable)\n\
          \x20 --preserve-xattr copy the source file's host xattrs on put\n\
          \x20 --no-xattr-note  do not warn when put drops host xattrs\n\
-         \x20 --backup         create image.bak before the first write\n\
+         \x20 --backup         create image.bak before first write (reuses existing image.bak)\n\
+         \x20 --backup-strict  refuse to write if image.bak already exists\n\
          \x20 --replay-journal replay committed jbd2 blocks\n\
          \x20 --force-replay   replay even if journal checksums fail\n\
          \x20 --allow-backing  open qcow2 backing files (confined to image directory)\n"
@@ -118,6 +124,20 @@ fn resolve(target: &str, rest: &[String]) -> (String, Vec<String>) {
     (img, v)
 }
 
+fn norm_guest_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(c),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 /// `put` / `import-tree`: the embedded path is the destination in the image,
 /// so `image:/dest hostfile` has one trailing argument.
 fn resolve_put(target: &str, rest: &[String]) -> std::result::Result<(String, String, String), String> {
@@ -125,13 +145,13 @@ fn resolve_put(target: &str, rest: &[String]) -> std::result::Result<(String, St
     match embedded {
         Some(p) => {
             if rest.len() != 1 {
-                return Err("give either image:/dest src or image src dest".to_string());
+                return Err("give either `<image> <hostfile> <image-dest>` or `<image>:/<image-dest> <hostfile>`".to_string());
             }
             Ok((img, rest[0].clone(), p))
         }
         None => {
             if rest.len() != 2 {
-                return Err("give either image:/dest src or image src dest".to_string());
+                return Err("give either `<image> <hostfile> <image-dest>` or `<image>:/<image-dest> <hostfile>`".to_string());
             }
             Ok((img, rest[0].clone(), rest[1].clone()))
         }
@@ -171,8 +191,10 @@ fn open_fs(
     force: bool,
     write: bool,
     allow_backing: bool,
+    backup: bool,
+    backup_strict: bool,
 ) -> std::result::Result<fs::FsKind, String> {
-    let dev = match format::open_ext_opts(file, fmt, write || replay || force, allow_backing) {
+    let raw_dev = match format::open_ext_opts(file, fmt, write || replay || force, allow_backing) {
         Ok(d) => d,
         Err(e) if !write && (replay || force) => {
             // Replay/force imply a writable open, which read-only wrappers
@@ -190,6 +212,29 @@ fn open_fs(
             return Err(e.to_string());
         }
         Err(e) => return Err(e.to_string()),
+    };
+    // --backup on CLI write commands: a bare --backup creates image.bak the
+    // first time and reuses it on later commands (so repeated commands do not
+    // fail); --backup-strict preserves the library's refuse-if-exists policy.
+    let dev: Arc<dyn qemu_fs::BlockDevice> = if write && backup {
+        let bak = format!("{file}.bak");
+        if backup_strict {
+            if std::path::Path::new(&bak).exists() {
+                return Err(format!(
+                    "backup file {bak} already exists; move it away or omit --backup-strict"
+                ));
+            }
+            Arc::new(BackupDevice::new(raw_dev, std::path::PathBuf::from(file)))
+        } else if std::path::Path::new(&bak).exists() {
+            eprintln!(
+                "qemu-fs: note: backup {bak} already exists; keeping it (use --backup-strict to refuse instead)"
+            );
+            raw_dev
+        } else {
+            Arc::new(BackupDevice::new(raw_dev, std::path::PathBuf::from(file)))
+        }
+    } else {
+        raw_dev
     };
     let opts = qemu_fs::fs::ext::OpenOptions {
         replay_journal: replay,
@@ -283,25 +328,46 @@ fn open_fs(
             format!("logical volume {}/{}: {e}", vol.vg, vol.name)
         });
     }
-    let root: Arc<dyn qemu_fs::BlockDevice> = match part {
-        Some(n) => {
-            let parts = partition::parse(&dev);
-            match parts.into_iter().find(|p| p.index == n) {
-                Some(p) => Arc::new(SubDevice::new(dev.clone(), p.start, p.length, "partition")),
-                None => return Err(format!("partition {n} not found")),
+    if let Some(n) = part {
+        let parts = partition::parse(&dev);
+        match parts.into_iter().find(|p| p.index == n) {
+            Some(p) => {
+                let root: Arc<dyn qemu_fs::BlockDevice> =
+                    Arc::new(SubDevice::new(dev.clone(), p.start, p.length, "partition"));
+                return fs::detect_with(root, opts)
+                    .map_err(|e| format!("partition {n}: {e}"));
+            }
+            None => {
+                return Err(format!(
+                    "partition {n} not found; partitions are numbered from 1 (run: qemu-fs partitions {file})"
+                ))
             }
         }
-        None => dev.clone(),
-    };
-    if let Ok(f) = fs::detect_with(root, opts) {
-        return Ok(f);
     }
+    // Multiple filesystems: never silently pick the first partition.
+    let mut found_parts = Vec::new();
     for p in partition::parse(&dev) {
         let sub: Arc<dyn qemu_fs::BlockDevice> =
             Arc::new(SubDevice::new(dev.clone(), p.start, p.length, "partition"));
         if let Ok(f) = fs::detect_with(sub, opts) {
-            return Ok(f);
+            found_parts.push((p.index, f));
         }
+    }
+    if found_parts.len() > 1 {
+        let list = found_parts
+            .iter()
+            .map(|(idx, k)| format!("partition {idx}: {}", k.kind()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "multiple filesystems found ({list}); pass --partition N to choose one explicitly"
+        ));
+    }
+    if let Some((_, f)) = found_parts.pop() {
+        return Ok(f);
+    }
+    if let Ok(f) = fs::detect_with(dev.clone(), opts) {
+        return Ok(f);
     }
     let super_parts = android_super::scan(&dev, None).map_err(|e| e.to_string())?;
     if !super_parts.is_empty() {
@@ -396,17 +462,19 @@ fn entry_json(e: &fs::UnifiedEntry) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"inode\":{},\"inode64\":{},\"nlink\":{},\"mtime\":{},\"link_target\":{}}}",
+        "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"mode_str\":{},\"inode\":{},\"inode64\":{},\"nlink\":{},\"mtime\":{},\"mtime_unix\":{},\"link_target\":{}}}",
         js(&e.name),
         js(&e.path),
         e.is_dir,
         e.is_symlink,
         e.size,
         e.mode,
+        js(&format!("{:04o}", e.mode & 0o7777)),
         e.inode,
         e.inode64,
         nlink,
         js(&fmt_ts(e.mtime)),
+        e.mtime,
         link
     )
 }
@@ -618,6 +686,13 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut no_follow = false;
     let mut backup = false;
+    let mut backup_strict = false;
+    let mut parents = false;
+    let mut allow_symlinks = false;
+    let mut allow_absolute_symlinks = false;
+    let mut overwrite = false;
+    let mut preserve_meta = true;
+    let mut skip_existing = false;
     let mut pos: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -639,8 +714,18 @@ fn main() -> ExitCode {
                 i += 2;
             }
             "--partition" if i + 1 < args.len() => {
-                part = args[i + 1].parse().ok();
-                i += 2;
+                let v = &args[i + 1];
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => {
+                        part = Some(n);
+                        i += 2;
+                    }
+                    _ => {
+                        return arg_error(&format!(
+                            "invalid --partition value {v:?} (expected a positive integer)"
+                        ))
+                    }
+                }
             }
             "--lv" if i + 1 < args.len() => {
                 lv_arg = Some(args[i + 1].clone());
@@ -726,9 +811,51 @@ fn main() -> ExitCode {
                 backup = true;
                 i += 1;
             }
-            "--depth" if i + 1 < args.len() => {
-                depth = args[i + 1].parse().unwrap_or(2);
-                i += 2;
+            "--backup-strict" => {
+                backup = true;
+                backup_strict = true;
+                i += 1;
+            }
+            "-p" | "--parents" => {
+                parents = true;
+                i += 1;
+            }
+            "--allow-symlinks" => {
+                allow_symlinks = true;
+                i += 1;
+            }
+            "--allow-absolute-symlinks" => {
+                allow_symlinks = true;
+                allow_absolute_symlinks = true;
+                i += 1;
+            }
+            "--overwrite" => {
+                overwrite = true;
+                i += 1;
+            }
+            "--skip-existing" => {
+                skip_existing = true;
+                i += 1;
+            }
+            "--no-preserve" => {
+                preserve_meta = false;
+                i += 1;
+            }
+            "--depth" => {
+                let Some(v) = args.get(i + 1) else {
+                    return arg_error("--depth requires a value");
+                };
+                match v.parse::<usize>() {
+                    Ok(n) => {
+                        depth = n;
+                        i += 2;
+                    }
+                    Err(_) => {
+                        return arg_error(&format!(
+                            "invalid --depth value {v:?} (expected an integer 1..32)"
+                        ))
+                    }
+                }
             }
             a => {
                 pos.push(a.to_string());
@@ -739,6 +866,25 @@ fn main() -> ExitCode {
     if pos.is_empty() {
         return usage();
     }
+    if skip_existing && cmd != "import-tree" {
+        return arg_error("--skip-existing is only supported by import-tree");
+    }
+    if overwrite && !matches!(cmd, "extract" | "import-tree") {
+        return arg_error(&format!("--overwrite is not supported by `{cmd}`"));
+    }
+    if cmd == "import-tree" && overwrite && skip_existing {
+        return arg_error("--overwrite and --skip-existing are mutually exclusive");
+    }
+    if cmd == "walk" && !(1..=32).contains(&depth) {
+        return arg_error(&format!("--depth must be between 1 and 32 (got {depth})"));
+    }
+    if json && !matches!(cmd, "info" | "partitions" | "lvs" | "superls"
+        | "probe" | "ls" | "walk" | "fsinfo" | "stat" | "xattr" | "streams")
+    {
+        return arg_error(&format!(
+            "--json is not supported by `{cmd}` (supported: fsinfo, info, ls, lvs, partitions, probe, stat, streams, superls, walk, xattr)"
+        ));
+    }
     let target = pos[0].clone();
     let rest: Vec<String> = pos[1..].to_vec();
 
@@ -746,8 +892,23 @@ fn main() -> ExitCode {
         match cmd {
             "probe" => {
                 let (file, _) = split_target(&target);
-                for r in format::probe(&file).map_err(|e| e.to_string())? {
-                    println!("{}\tconfidence={}", r.format, r.confidence);
+                let found = format::probe(&file).map_err(|e| e.to_string())?;
+                if json {
+                    let rows: Vec<String> = found
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{{\"format\":{},\"confidence\":{}}}",
+                                js(r.format),
+                                r.confidence
+                            )
+                        })
+                        .collect();
+                    println!("[{}]", rows.join(","));
+                } else {
+                    for r in found {
+                        println!("{}\tconfidence={}", r.format, r.confidence);
+                    }
                 }
             }
             "info" => {
@@ -838,6 +999,8 @@ fn main() -> ExitCode {
                         })
                         .collect();
                     println!("[{}]", rows.join(","));
+                } else if vols.is_empty() {
+                    println!("no LVM2 logical volumes found");
                 } else {
                     for v in &vols {
                         print!(
@@ -907,7 +1070,7 @@ fn main() -> ExitCode {
                     return Err(format!("{cmd} needs a path inside the image"));
                 }
                 let path = paths.first().cloned().unwrap_or_else(|| "/".to_string());
-                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, false, allow_backing)?;
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, false, allow_backing, false, false)?;
                 match cmd {
                     "fsinfo" => {
                         if json {
@@ -943,6 +1106,8 @@ fn main() -> ExitCode {
                         if json {
                             let rows: Vec<String> = entries.iter().map(entry_json).collect();
                             println!("[{}]", rows.join(","));
+                        } else if entries.is_empty() {
+                            println!("(empty)");
                         } else {
                             for e in entries {
                                 println!(
@@ -962,27 +1127,48 @@ fn main() -> ExitCode {
                         }
                     }
                     "walk" => {
-                        for e in fsk.walk(&path, depth).map_err(|e| e.to_string())? {
-                            if json {
-                                println!("{}", entry_json(&e));
-                            } else {
+                        let entries = fsk.walk(&path, depth).map_err(|e| e.to_string())?;
+                        let root_depth = path.split('/').filter(|x| !x.is_empty()).count();
+                        let truncated = entries.iter().any(|e| {
+                            e.is_dir
+                                && e.path.split('/').filter(|x| !x.is_empty()).count()
+                                    .saturating_sub(root_depth)
+                                    >= depth
+                                && fsk.list(&e.path).map(|v| !v.is_empty()).unwrap_or(false)
+                        });
+                        if json {
+                            for e in &entries {
+                                println!("{}", entry_json(e));
+                            }
+                        } else {
+                            for e in &entries {
                                 println!("{}", e.path);
                             }
+                        }
+                        if truncated {
+                            eprintln!(
+                                "qemu-fs: note: depth limit {depth} reached; pass --depth N (max 32) to list deeper directories"
+                            );
                         }
                     }
                     "stat" => {
                         let e = fsk
                             .stat_follow(&path, !no_follow)
                             .map_err(|x| x.to_string())?;
-                        let mut names = fsk.list_xattr(&path).unwrap_or_default();
+                        let skipped_xattr = no_follow && e.is_symlink;
+                        let supports_xattr = fsk.supports("xattr");
+                        let mut names = if supports_xattr && !skipped_xattr {
+                            fsk.list_xattr(&path).map_err(|x| x.to_string())?
+                        } else {
+                            Vec::new()
+                        };
                         names.sort();
+                        let mut xa = Vec::new();
+                        for n in &names {
+                            let v = fsk.get_xattr(&path, n).map_err(|x| x.to_string())?;
+                            xa.push(format!("{}:{}", js(n), xattr_json(&v)));
+                        }
                         if json {
-                            let mut xa = Vec::new();
-                            for n in &names {
-                                if let Ok(v) = fsk.get_xattr(&path, n) {
-                                    xa.push(format!("{}:{}", js(n), xattr_json(&v)));
-                                }
-                            }
                             let nlink = match e.nlink {
                                 Some(n) => n.to_string(),
                                 None => "null".to_string(),
@@ -992,19 +1178,22 @@ fn main() -> ExitCode {
                                 None => "null".to_string(),
                             };
                             println!(
-                                "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"inode\":{},\"inode64\":{},\"nlink\":{},\"mtime\":{},\"link_target\":{},\"xattr_supported\":{},\"xattrs\":{{{}}}}}",
+                                "{{\"name\":{},\"path\":{},\"is_dir\":{},\"is_symlink\":{},\"size\":{},\"mode\":{},\"mode_str\":{},\"inode\":{},\"inode64\":{},\"nlink\":{},\"mtime\":{},\"mtime_unix\":{},\"link_target\":{},\"xattr_supported\":{},\"xattr_note\":{},\"xattrs\":{{{}}}}}",
                                 js(&e.name),
                                 js(&e.path),
                                 e.is_dir,
                                 e.is_symlink,
                                 e.size,
                                 e.mode,
+                                js(&format!("{:04o}", e.mode & 0o7777)),
                                 e.inode,
                                 e.inode64,
                                 nlink,
                                 js(&fmt_ts(e.mtime)),
+                                e.mtime,
                                 link,
-                                fsk.list_xattr(&path).is_ok(),
+                                supports_xattr,
+                                if skipped_xattr { js("symlink not followed") } else { "null".to_string() },
                                 xa.join(",")
                             );
                         } else {
@@ -1030,48 +1219,45 @@ fn main() -> ExitCode {
                             if let Some(t) = e.link_target {
                                 println!("link:  -> {t}");
                             }
-                            if fsk.list_xattr(&path).is_err() {
+                            if skipped_xattr {
+                                println!("xattr: n/a (symlink not followed; omit --no-follow to read the target)");
+                            } else if !supports_xattr {
                                 println!("xattr: n/a (filesystem has no extended attributes)");
                             } else if names.is_empty() {
-                                println!("xattr: none");
+                                println!("xattr: none on this inode");
                             } else {
                                 for n in &names {
-                                    if let Ok(v) = fsk.get_xattr(&path, n) {
-                                        show_xattr(n, &v);
-                                    }
+                                    let v = fsk.get_xattr(&path, n).map_err(|x| x.to_string())?;
+                                    show_xattr(n, &v);
                                 }
                             }
                         }
                     }
                     "xattr" => {
                         fsk.stat_follow(&path, true).map_err(|e| e.to_string())?;
-                        match fsk.list_xattr(&path) {
-                        Ok(names) => {
-                            if json {
-                                let mut xa = Vec::new();
-                                for n in &names {
-                                    if let Ok(v) = fsk.get_xattr(&path, n) {
-                                        xa.push(format!("{}:{}", js(n), xattr_json(&v)));
-                                    }
-                                }
-                                println!("{{{}}}", xa.join(","));
-                            } else if names.is_empty() {
-                                println!("{path}: no extended attributes");
-                            } else {
-                                for n in names {
-                                    if let Ok(v) = fsk.get_xattr(&path, &n) {
-                                        show_xattr(&n, &v);
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => {
+                        if !fsk.supports("xattr") {
                             if json {
                                 println!("{{}}");
                             } else {
                                 println!("{path}: filesystem has no extended attributes");
                             }
+                            return Ok(());
                         }
+                        let names = fsk.list_xattr(&path).map_err(|e| e.to_string())?;
+                        if json {
+                            let mut xa = Vec::new();
+                            for n in &names {
+                                let v = fsk.get_xattr(&path, n).map_err(|x| x.to_string())?;
+                                xa.push(format!("{}:{}", js(n), xattr_json(&v)));
+                            }
+                            println!("{{{}}}", xa.join(","));
+                        } else if names.is_empty() {
+                            println!("{path}: no extended attributes on this inode");
+                        } else {
+                            for n in names {
+                                let v = fsk.get_xattr(&path, &n).map_err(|e| e.to_string())?;
+                                show_xattr(&n, &v);
+                            }
                         }
                     }
                     "getxattr" => {
@@ -1141,13 +1327,44 @@ fn main() -> ExitCode {
                 if paths.is_empty() && cmd != "import-tree" {
                     return Err(format!("{cmd} needs a path inside the image"));
                 }
-                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, true, allow_backing)?;
+                let mut pre_put_file = None;
+                if cmd == "put" {
+                    let (src, dest_raw) = (&paths[0], &paths[1]);
+                    if !dest_raw.starts_with('/') && std::path::Path::new(dest_raw).exists() {
+                        return Err(format!(
+                            "put: destination {dest_raw:?} is an existing host path; put copies FROM the host INTO the image.\n  usage: qemu-fs put <image> <hostfile> <image-dest>\n     or: qemu-fs put <image>:/<image-dest> <hostfile>"
+                        ));
+                    }
+                    let md = std::fs::metadata(src)
+                        .map_err(|e| format!("put: cannot read host file {src:?}: {e}"))?;
+                    if md.is_dir() {
+                        return Err(format!("put: host source {src:?} is a directory"));
+                    }
+                    pre_put_file = Some(
+                        std::fs::File::open(src)
+                            .map_err(|e| format!("put: cannot read host file {src:?}: {e}"))?,
+                    );
+                }
+                if cmd == "import-tree" {
+                    let src = &paths[0];
+                    let md = std::fs::metadata(src)
+                        .map_err(|e| format!("import-tree: cannot read source directory {src:?}: {e}"))?;
+                    if !md.is_dir() {
+                        return Err(format!("import-tree: source {src:?} is not a directory"));
+                    }
+                }
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, true, allow_backing, backup, backup_strict)?;
                 match cmd {
                     "mkdir" => {
-                        fsk.mkdir(&paths[0]).map_err(|e| e.to_string())?;
-                        if let Some(m) = mode_arg {
-                            fsk.set_meta(&paths[0], Some(m), None)
+                        if parents {
+                            fsk.mkdir_all(&paths[0], mode_arg, None)
                                 .map_err(|e| e.to_string())?;
+                        } else {
+                            fsk.mkdir(&paths[0]).map_err(|e| e.to_string())?;
+                            if let Some(m) = mode_arg {
+                                fsk.set_meta(&paths[0], Some(m), None)
+                                    .map_err(|e| e.to_string())?;
+                            }
                         }
                         println!("created {}", paths[0]);
                     }
@@ -1254,9 +1471,10 @@ fn main() -> ExitCode {
                     }
                     "put" => {
                         use std::io::Read as _;
-                        let (src, dest) = (&paths[0], &paths[1]);
-                        let mut srcf = std::fs::File::open(src)
-                            .map_err(|e| format!("cannot read {src}: {e}"))?;
+                        let (src, dest_raw) = (&paths[0], &paths[1]);
+                        let dest_norm = norm_guest_path(dest_raw);
+                        let dest = dest_norm.as_str();
+                        let mut srcf = pre_put_file.unwrap();
                         let mut st = fsk.begin_write(dest, None, None).map_err(|e| e.to_string())?;
                         let mut buf = vec![0u8; 1 << 20];
                         loop {
@@ -1291,24 +1509,37 @@ fn main() -> ExitCode {
                                 host.join(", ")
                             );
                         }
-                        println!("wrote {src} to {dest}");
+                        println!("copied host {src} -> image:{dest} (image {file})");
                     }
                     _ => {
                         let (src, dest) = (&paths[0], &paths[1]);
-                        let base = if dest == "/" { "" } else { dest.as_str() };
+                        let dest_norm = norm_guest_path(dest);
+                        let base = if dest_norm == "/" { "" } else { dest_norm.as_str() };
                         let n = fsk
-                            .import_tree_to(std::path::Path::new(src), base)
+                            .import_tree_to_opts(std::path::Path::new(src), base, overwrite, skip_existing)
                             .map_err(|e| e.to_string())?;
-                        println!("imported {n} files/symlinks from {src} into {dest}");
+                        println!("imported {n} files/symlinks from {src} into {dest_norm}");
                     }
                 }
             }
             "extract" => {
-                let (file, paths) = resolve(&target, &rest);
-                let dest = paths.get(1).ok_or("extract needs a host directory".to_string())?;
-                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, false, allow_backing)?;
+                let (file, embedded) = split_target(&target);
+                if embedded.is_some() {
+                    return Err("extract writes the whole tree; give <image> <host-dir>".to_string());
+                }
+                if rest.len() != 1 {
+                    return Err("extract needs exactly <image> <host-dir>".to_string());
+                }
+                let dest = &rest[0];
+                let fsk = open_fs(&file, fmt.as_deref(), part, lv_arg.as_deref(), super_part.as_deref(), super_slot, replay, force, false, allow_backing, false, false)?;
                 let n = fsk
-                    .extract(std::path::Path::new(dest))
+                    .extract_with(
+                        std::path::Path::new(dest),
+                        overwrite,
+                        allow_symlinks,
+                        allow_absolute_symlinks,
+                        preserve_meta,
+                    )
                     .map_err(|e| e.to_string())?;
                 println!("extracted {n} entries to {dest}");
             }
@@ -1365,8 +1596,21 @@ fn main() -> ExitCode {
                         );
                     }
                 }
-                let dev: Arc<dyn qemu_fs::BlockDevice> = if backup {
-                    Arc::new(qemu_fs::io::BackupDevice::new(dev, std::path::PathBuf::from(path)))
+                let mut use_backup = backup;
+                let bak = format!("{path}.bak");
+                if use_backup && std::path::Path::new(&bak).exists() {
+                    if backup_strict {
+                        return Err(format!(
+                            "backup file {bak} already exists; move it away or omit --backup-strict"
+                        ));
+                    }
+                    eprintln!(
+                        "qemu-fs: note: backup {bak} already exists; keeping it (use --backup-strict to refuse instead)"
+                    );
+                    use_backup = false;
+                }
+                let dev: Arc<dyn qemu_fs::BlockDevice> = if use_backup {
+                    Arc::new(BackupDevice::new(dev, std::path::PathBuf::from(path)))
                 } else {
                     dev
                 };
