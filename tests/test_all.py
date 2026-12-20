@@ -1938,6 +1938,246 @@ def t_stream_read():
                 os.remove(f)
 
 
+def t_stream_write():
+    """Streaming write API: fs.open(path, "wb").write(chunk) on ext4, FAT32 and
+    NTFS, including large multi-chunk payloads, overwrites, resident NTFS
+    files, abort/drop cleanup, CLI put, and fsck cleanliness on ext4."""
+    print("stream write")
+    import tempfile
+    td = tempfile.mkdtemp(prefix="qfs_stream_write_")
+    ext = os.path.join(td, "ext.img")
+    fat = os.path.join(td, "fat.img")
+    ntfs = os.path.join(td, "ntfs.img")
+    try:
+        def feed(f, data, sizes):
+            off = 0
+            i = 0
+            while off < len(data):
+                n = sizes[i % len(sizes)]
+                i += 1
+                chunk = data[off:off + n]
+                got = f.write(chunk)
+                check("stream write returns count", got == len(chunk),
+                      f"{got} vs {len(chunk)}")
+                if got != len(chunk):
+                    return
+                off += len(chunk)
+
+        # ---- ext4 ----
+        q.mkfs(ext, "ext4", size=64 << 20, label="STREAM")
+        fs = q.open(ext, writable=True).filesystem()
+        payload = pattern((4 << 20) + 12345, b"STREAMWR")
+        with fs.open("/big.bin", "wb") as f:
+            check("stream write wb repr", "wb" in repr(f), repr(f))
+            feed(f, payload, [1, 2, 3, 4095, 4096, 4097, 65536, 300000, 1 << 20])
+            check("stream write tell", f.tell() == len(payload), str(f.tell()))
+            check("stream write size", f.size == len(payload), str(f.size))
+        check("stream write ext bytes", fs.read_file("/big.bin") == payload)
+        check("stream write ext stat", fs.stat("/big.bin").size == len(payload))
+        with fs.open("/big.bin") as f:
+            check("stream write ext reader", f.read(32) == payload[:32])
+        # bytes-like inputs (bytearray/memoryview) and large single write calls
+        with fs.open("/views.bin", "wb") as f:
+            arr = bytearray(b"bytearray-data")
+            check("stream write bytearray", f.write(arr) == len(arr))
+            mv = memoryview(b"-mv")
+            check("stream write memoryview", f.write(mv) == len(mv))
+            check("stream write big memoryview", f.write(memoryview(payload)) == len(payload))
+            try:
+                f.chunks(4096)
+                ro_ok = False
+            except RuntimeError:
+                ro_ok = True
+            check("stream write chunks rejected", ro_ok)
+        check("stream write views bytes",
+              fs.read_file("/views.bin") == b"bytearray-data-mv" + payload)
+        # legacy positional follow flag still accepted
+        with fs.open("/big.bin", False) as f:
+            check("stream open legacy positional follow", f.read(16) == payload[:16])
+        # overwrite larger file with a smaller one; old blocks must be freed
+        with fs.open("/big.bin", "wb") as f:
+            f.write(b"smaller")
+        check("stream write ext overwrite", fs.read_file("/big.bin") == b"smaller")
+        # empty file
+        with fs.open("/empty.bin", "wb"):
+            pass
+        check("stream write ext empty", fs.read_file("/empty.bin") == b"")
+        # context-manager exception aborts and leaves the truncated file empty
+        aborted = False
+        try:
+            with fs.open("/abort.bin", "wb") as f:
+                f.write(b"x" * (2 << 20) + b"tail")
+                raise ValueError("abort")
+        except ValueError:
+            aborted = True
+        check("stream write exit propagates", aborted)
+        check("stream write abort leaves empty", fs.read_file("/abort.bin") == b"")
+        # dropping an open writer without close also aborts
+        f = fs.open("/drop.bin", "wb")
+        f.write(b"z" * (2 << 20))
+        del f
+        gc.collect()
+        check("stream write drop aborts", fs.read_file("/drop.bin") == b"")
+        # file-like misuse errors
+        wr = fs.open("/mode.bin", "wb")
+        check("stream write on wb", wr.write(b"mode") == 4)
+        try:
+            wr.read(1)
+            ro_ok = False
+        except RuntimeError:
+            ro_ok = True
+        check("stream write read rejected", ro_ok)
+        wr.close()
+        check("stream write close commit", fs.read_file("/mode.bin") == b"mode")
+        rd = fs.open("/mode.bin")
+        try:
+            rd.write(b"x")
+            ro_ok = False
+        except RuntimeError:
+            ro_ok = True
+        check("stream read write rejected", ro_ok)
+        try:
+            fs.open("/mode.bin", "ab")
+            ro_ok = False
+        except ValueError:
+            ro_ok = True
+        check("stream unsupported mode rejected", ro_ok)
+        fs = None
+        gc.collect()
+        # CLI put paths (separate handle: reopen afterwards)
+        src = os.path.join(td, "cli_src.bin")
+        with open(src, "wb") as f:
+            f.write(payload)
+        try:
+            import qemu_fs_cli.cli as climod
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()):
+                climod.main(["put", ext, src, "/cli.bin"])
+            fs = q.open(ext).filesystem()
+            check("stream cli put", fs.read_file("/cli.bin") == payload)
+            fs = None
+            gc.collect()
+        except ImportError:
+            pass
+        binp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "target", "release", "qemu-fs")
+        if os.path.exists(binp):
+            ext_rust = os.path.join(td, "ext_rust.img")
+            q.mkfs(ext_rust, "ext4", size=64 << 20, label="STRUST")
+            rc, out = _run([binp, "put", ext_rust + ":/binary.bin", src], rc=True)
+            fs = q.open(ext_rust).filesystem()
+            check("stream rust cli put", rc == 0 and fs.read_file("/binary.bin") == payload,
+                  out[-160:])
+            fs = None
+            gc.collect()
+        # mode/mtime can still be applied after streaming
+        fs = q.open(ext, writable=True).filesystem()
+        with fs.open("/meta.bin", "wb") as f:
+            f.write(b"meta")
+        fs.set_meta("/meta.bin", mode=0o600, mtime=1700000000)
+        st = fs.stat("/meta.bin")
+        check("stream write meta", (st.mode & 0o7777) == 0o600 and
+              st.mtime == "2023-11-14 22:13:20 UTC",
+              f"{st.mode:o} {st.mtime}")
+        fs = None
+        gc.collect()
+        if _which("e2fsck"):
+            rc, out = _run(["e2fsck", "-fn", ext], rc=True)
+            check("stream write ext fsck clean", rc == 0, out[-220:])
+
+        # ---- FAT32 ----
+        q.mkfs(fat, "fat32", size=64 << 20, label="SFAT")
+        ffs = q.open(fat, writable=True).filesystem()
+        fpay = pattern((3 << 20) + 777, b"FATSTREAM")
+        with ffs.open("/f.bin", "wb") as f:
+            feed(f, fpay, [7, 511, 512, 513, 7777, 65537, 1 << 20])
+        check("stream write fat bytes", ffs.read_file("/f.bin") == fpay)
+        with ffs.open("/f.bin", "wb") as f:
+            f.write(b"fat")
+        check("stream write fat overwrite", ffs.read_file("/f.bin") == b"fat")
+        with ffs.open("/fempty.bin", "wb"):
+            pass
+        check("stream write fat empty", ffs.read_file("/fempty.bin") == b"")
+        try:
+            with ffs.open("/fabort.bin", "wb") as f:
+                f.write(b"q" * (1 << 20) + b"tail")
+                raise ValueError("abort")
+        except ValueError:
+            pass
+        check("stream write fat abort", ffs.read_file("/fabort.bin") == b"")
+        # long name and subdirectory
+        ffs.mkdir("/sub")
+        with ffs.open("/sub/streamed long file name.bin", "wb") as f:
+            f.write(b"subdir")
+        check("stream write fat subdir", ffs.read_file("/sub/streamed long file name.bin") == b"subdir")
+        ffs = None
+        gc.collect()
+
+        # ---- NTFS ----
+        if os.path.exists(os.path.join(IMG, "ntfs.img")):
+            shutil.copyfile(os.path.join(IMG, "ntfs.img"), ntfs)
+            nfs = q.open(ntfs, writable=True).filesystem()
+            # resident sizes: empty, 1 byte, exactly 700, and 701 (spills out)
+            for name, data in (("nempty.bin", b""), ("n1.bin", b"x"),
+                               ("n700.bin", pattern(700, b"N700")),
+                               ("n701.bin", pattern(701, b"N701"))):
+                with nfs.open("/" + name, "wb") as f:
+                    feed(f, data, [1, 13, 100, 1000])
+                check("stream write ntfs resident " + name,
+                      nfs.read_file("/" + name) == data)
+            npay = pattern((2 << 20) + 1234, b"NTFSSTREAM")
+            with nfs.open("/nbig.bin", "wb") as f:
+                feed(f, npay, [1, 4095, 4096, 4097, 33333, 1 << 20])
+            check("stream write ntfs bytes", nfs.read_file("/nbig.bin") == npay)
+            check("stream write ntfs stat", nfs.stat("/nbig.bin").size == len(npay))
+            # hard link: overwriting through one name keeps both links and refreshes keys
+            nfs.link("/nbig.bin", "/nbig_link.bin")
+            npay2 = pattern((1 << 20) + 99, b"NTFSNEW")
+            with nfs.open("/nbig.bin", "wb") as f:
+                feed(f, npay2, [4097, 100000])
+            check("stream write ntfs overwrite", nfs.read_file("/nbig.bin") == npay2)
+            check("stream write ntfs hardlink reads", nfs.read_file("/nbig_link.bin") == npay2)
+            nfs.link("/nbig.bin", "/nbig_link2.bin")
+            npay3 = b"tiny"
+            with nfs.open("/nbig.bin", "wb") as f:
+                f.write(npay3)
+            check("stream write ntfs shrink both links",
+                  nfs.read_file("/nbig_link2.bin") == npay3 and
+                  nfs.stat("/nbig.bin").size == len(npay3))
+            # 700 bytes with two hard links do not fit in the 1 KiB MFT record
+            # as a resident $DATA attribute; finish must fall back to nonresident
+            with nfs.open("/n700hl.bin", "wb"):
+                pass
+            nfs.link("/n700hl.bin", "/n700hl2.bin")
+            hlpay = pattern(700, b"N700HL")
+            with nfs.open("/n700hl.bin", "wb") as f:
+                feed(f, hlpay, [333])
+            check("stream write ntfs 700 fallback original",
+                  nfs.read_file("/n700hl.bin") == hlpay)
+            check("stream write ntfs 700 fallback link",
+                  nfs.read_file("/n700hl2.bin") == hlpay and
+                  nfs.stat("/n700hl2.bin").size == 700)
+            try:
+                with nfs.open("/nabort.bin", "wb") as f:
+                    f.write(b"w" * (2 << 20) + b"end")
+                    raise ValueError("abort")
+            except ValueError:
+                pass
+            check("stream write ntfs abort", nfs.read_file("/nabort.bin") == b"")
+            nfs = None
+            gc.collect()
+            # reopen from a fresh handle: directory index and MFT must be valid
+            nfs2 = q.open(ntfs, writable=True).filesystem()
+            check("stream write ntfs reopen", nfs2.read_file("/nbig_link.bin") == b"tiny")
+            check("stream write ntfs reopen resident", nfs2.read_file("/n701.bin") == pattern(701, b"N701"))
+            nfs2 = None
+            gc.collect()
+        else:
+            print("  SKIP stream write ntfs (no ntfs.img)")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def t_squashfs():
     """SquashFS 4.0 read-only: all four compressors, fragments/no fragments,
     300-entry directory, long names, sparse blocks, hard/symbolic links."""
@@ -6704,6 +6944,7 @@ def main():
     run(t_ext4_xattr_lifecycle)
     run(t_ext4_xattr_backup_sb)
     run(t_stream_read)
+    run(t_stream_write)
     run(t_open_memory)
     run(t_squashfs)
     run(t_squashfs_xattr)

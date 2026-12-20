@@ -27,6 +27,53 @@ pub enum FsKind {
     Exfat(exfat::Exfat),
 }
 
+/// Internal state of an in-progress streaming write.
+pub(crate) enum StreamState {
+    Ext(ext_write::ExtStream),
+    Fat(fat::FatStream),
+    Ntfs(ntfs::NtfsStream),
+}
+
+/// Guard for an in-progress streaming write. Feed bounded chunks with
+/// [`WriteStream::write`] and commit with [`WriteStream::finish`]; dropping the
+/// guard without finishing aborts the write and frees newly allocated blocks.
+pub struct WriteStream<'a> {
+    fs: &'a FsKind,
+    state: Option<StreamState>,
+}
+
+impl<'a> WriteStream<'a> {
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        let st = self
+            .state
+            .as_mut()
+            .ok_or_else(|| Error::new("streaming write: already closed"))?;
+        self.fs.write_chunk(st, data)
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        let st = self
+            .state
+            .take()
+            .ok_or_else(|| Error::new("streaming write: already closed"))?;
+        self.fs.finish_write(st)
+    }
+
+    pub fn abort(mut self) {
+        if let Some(st) = self.state.take() {
+            self.fs.abort_write(st);
+        }
+    }
+}
+
+impl Drop for WriteStream<'_> {
+    fn drop(&mut self) {
+        if let Some(st) = self.state.take() {
+            self.fs.abort_write(st);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct UnifiedEntry {
     pub name: String,
@@ -350,17 +397,21 @@ impl ExtractDir {
         ))
     }
 
-    fn create_file(
+    fn create_file<F>(
         &self,
         name: &str,
         path: &std::path::Path,
-        data: &[u8],
+        total: usize,
         overwrite: bool,
         mode: u32,
         mtime: Option<u64>,
-    ) -> Result<()> {
+        fill: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut std::fs::File, &mut usize) -> std::io::Result<()>,
+    {
         let c = extract_cstring(name)?;
-        use std::io::Write;
+        use std::io::Write as _;
         if !overwrite {
             let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
                 | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -386,35 +437,23 @@ impl ExtractDir {
             }
             let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
             let mut written = 0usize;
-            while written < data.len() {
-                match f.write(&data[written..]) {
-                    Ok(0) => {
-                        let e = std::io::Error::from(std::io::ErrorKind::WriteZero);
-                        drop(f);
-                        return Err(self.cleanup_error(
-                            c.as_c_str(), path, "write", written, data.len(), &e, "",
-                        ));
-                    }
-                    Ok(n) => written += n,
-                    Err(e) => {
-                        drop(f);
-                        return Err(self.cleanup_error(
-                            c.as_c_str(), path, "write", written, data.len(), &e, "",
-                        ));
-                    }
-                }
+            if let Err(e) = fill(&mut f, &mut written) {
+                drop(f);
+                return Err(self.cleanup_error(
+                    c.as_c_str(), path, "write", written, total, &e, "",
+                ));
             }
             if let Err(e) = f.flush() {
                 drop(f);
                 return Err(self.cleanup_error(
-                    c.as_c_str(), path, "flush", written, data.len(), &e, "",
+                    c.as_c_str(), path, "flush", written, total, &e, "",
                 ));
             }
             if unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) } != 0 {
                 let e = std::io::Error::last_os_error();
                 drop(f);
                 return Err(self.cleanup_error(
-                    c.as_c_str(), path, "fchmod", written, data.len(), &e, "",
+                    c.as_c_str(), path, "fchmod", written, total, &e, "",
                 ));
             }
             if let Some(t) = mtime {
@@ -426,7 +465,7 @@ impl ExtractDir {
                     let e = std::io::Error::last_os_error();
                     drop(f);
                     return Err(self.cleanup_error(
-                        c.as_c_str(), path, "futimens", written, data.len(), &e, "",
+                        c.as_c_str(), path, "futimens", written, total, &e, "",
                     ));
                 }
             }
@@ -475,24 +514,14 @@ impl ExtractDir {
         let mut written = 0usize;
         let fail = |written: usize, e: &dyn std::fmt::Display, action: &str| {
             let err = self.cleanup_error(
-                tmp_c.as_c_str(), path, action, written, data.len(), e,
+                tmp_c.as_c_str(), path, action, written, total, e,
                 "; original target left untouched",
             );
             Error::new(err.msg)
         };
-        while written < data.len() {
-            match f.write(&data[written..]) {
-                Ok(0) => {
-                    let e = std::io::Error::from(std::io::ErrorKind::WriteZero);
-                    drop(f);
-                    return Err(fail(written, &e, "write"));
-                }
-                Ok(n) => written += n,
-                Err(e) => {
-                    drop(f);
-                    return Err(fail(written, &e, "write"));
-                }
-            }
+        if let Err(e) = fill(&mut f, &mut written) {
+            drop(f);
+            return Err(fail(written, &e, "write"));
         }
         if let Err(e) = f.flush() {
             drop(f);
@@ -522,7 +551,7 @@ impl ExtractDir {
         if unsafe { libc::renameat(self.fd, tmp_c.as_ptr(), self.fd, c.as_ptr()) } != 0 {
             let e = std::io::Error::last_os_error();
             return Err(self.cleanup_error(
-                tmp_c.as_c_str(), path, "rename", written, data.len(), &e,
+                tmp_c.as_c_str(), path, "rename", written, total, &e,
                 "; original target left untouched",
             ));
         }
@@ -623,15 +652,19 @@ impl ExtractDir {
         self.child_path(name, path)
     }
 
-    fn create_file(
+    fn create_file<F>(
         &self,
         name: &str,
         path: &std::path::Path,
-        data: &[u8],
+        _total: usize,
         overwrite: bool,
         _mode: u32,
         _mtime: Option<u64>,
-    ) -> Result<()> {
+        fill: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut std::fs::File, &mut usize) -> std::io::Result<()>,
+    {
         let p = self.path.join(name);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true);
@@ -643,8 +676,8 @@ impl ExtractDir {
         let mut f = opts.open(&p).map_err(|e| {
             Error::new(format!("extract: cannot create {}: {e}", path.display()))
         })?;
-        use std::io::Write;
-        if let Err(e) = f.write_all(data) {
+        let mut written = 0usize;
+        if let Err(e) = fill(&mut f, &mut written) {
             drop(f);
             let _ = std::fs::remove_file(&p);
             return Err(Error::new(format!(
@@ -783,6 +816,26 @@ fn extract_preflight(
     Ok(())
 }
 
+fn write_all_counted(
+    f: &mut std::fs::File,
+    data: &[u8],
+    written: &mut usize,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut off = 0usize;
+    while off < data.len() {
+        match f.write(&data[off..]) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(n) => {
+                off += n;
+                *written += n;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn extract_free_bytes(dest: &std::path::Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
@@ -862,10 +915,37 @@ fn extract_walk(
                                  if e.mtime != 0 { Some(e.mtime) } else { None })?;
             }
         } else {
-            let data = fs.read_file(&e.path)?;
             let mode = if preserve { e.mode as u32 & 0o7777 } else { 0o644 };
             let mtime = if preserve && e.mtime != 0 { Some(e.mtime) } else { None };
-            dir.create_file(&e.name, &target, &data, overwrite, mode, mtime)?;
+            let total_size = e.size as usize;
+            dir.create_file(
+                &e.name,
+                &target,
+                total_size,
+                overwrite,
+                mode,
+                mtime,
+                |out, written| {
+                    let mut off = 0u64;
+                    while off < e.size {
+                        let take = ((e.size - off) as usize).min(1 << 20);
+                        let chunk = fs
+                            .read_range(&e.path, off, take, false)
+                            .map_err(|err| {
+                                std::io::Error::new(std::io::ErrorKind::Other, err.to_string())
+                            })?;
+                        if chunk.is_empty() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "short read while extracting file",
+                            ));
+                        }
+                        write_all_counted(out, &chunk, written)?;
+                        off += chunk.len() as u64;
+                    }
+                    Ok(())
+                },
+            )?;
             *n += 1;
         }
     }
@@ -1415,6 +1495,75 @@ impl FsKind {
         }
     }
 
+    /// Begin a streaming write (create or overwrite a regular file). The
+    /// existing file is truncated/created immediately; feed bounded chunks to
+    /// [`WriteStream::write`] and commit with [`WriteStream::finish`]. Dropping
+    /// the guard without finishing aborts the write and frees newly allocated
+    /// blocks while leaving the truncated/empty file in place.
+    pub fn begin_write(
+        &self,
+        path: &str,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> Result<WriteStream<'_>> {
+        let state = self.begin_write_state(path, mode, mtime)?;
+        Ok(WriteStream {
+            fs: self,
+            state: Some(state),
+        })
+    }
+
+    pub(crate) fn begin_write_state(
+        &self,
+        path: &str,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> Result<StreamState> {
+        self.check_name_len(Self::leaf_name(path))?;
+        let real = self.resolve_parent(path)?;
+        match self {
+            FsKind::Fat(f) => Ok(StreamState::Fat(f.stream_begin(&real)?)),
+            FsKind::Ext(e) => Ok(StreamState::Ext(e.stream_begin(&real, mode, mtime)?)),
+            FsKind::Ntfs(n) => Ok(StreamState::Ntfs(n.stream_begin(&real, mtime)?)),
+            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => {
+                Err(Error::new(format!(
+                    "{}: filesystem is read-only",
+                    self.kind()
+                )))
+            }
+        }
+    }
+
+    pub(crate) fn write_chunk(&self, st: &mut StreamState, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match (self, st) {
+            (FsKind::Ext(e), StreamState::Ext(st)) => e.stream_write(st, data),
+            (FsKind::Fat(f), StreamState::Fat(st)) => f.stream_write(st, data),
+            (FsKind::Ntfs(n), StreamState::Ntfs(st)) => n.stream_write(st, data),
+            _ => Err(Error::new("streaming write: state does not match filesystem")),
+        }
+    }
+
+    pub(crate) fn finish_write(&self, st: StreamState) -> Result<()> {
+        match (self, st) {
+            (FsKind::Ext(e), StreamState::Ext(st)) => e.stream_finish(st),
+            (FsKind::Fat(f), StreamState::Fat(st)) => f.stream_finish(st),
+            (FsKind::Ntfs(n), StreamState::Ntfs(st)) => n.stream_finish(st),
+            _ => Err(Error::new("streaming write: state does not match filesystem")),
+        }
+    }
+
+    pub(crate) fn abort_write(&self, st: StreamState) {
+        match (self, st) {
+            (FsKind::Ext(e), StreamState::Ext(st)) => e.stream_abort(st),
+            (FsKind::Fat(f), StreamState::Fat(st)) => f.stream_abort(st),
+            (FsKind::Ntfs(n), StreamState::Ntfs(st)) => n.stream_abort(st),
+            _ => {}
+        }
+    }
+
     /// Create a directory.
     pub fn mkdir(&self, path: &str) -> Result<()> {
         self.mkdir_with(path, None, None)
@@ -1705,8 +1854,18 @@ impl FsKind {
                     // children changed the directory times; restore the source
                     fs.set_meta(&path, mode, mtime)?;
                 } else if md.is_file() {
-                    let data = std::fs::read(ent.path())?;
-                    fs.create_with(&path, &data, mode, mtime)?;
+                    use std::io::Read as _;
+                    let mut srcf = std::fs::File::open(ent.path())?;
+                    let mut st = fs.begin_write(&path, mode, mtime)?;
+                    let mut buf = vec![0u8; 1 << 20];
+                    loop {
+                        let got = srcf.read(&mut buf)?;
+                        if got == 0 {
+                            break;
+                        }
+                        st.write(&buf[..got])?;
+                    }
+                    st.finish()?;
                     *n += 1;
                 }
             }

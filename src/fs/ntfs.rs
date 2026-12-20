@@ -3932,3 +3932,256 @@ fn lznt1_decompress(src: &[u8], max_out: usize) -> Vec<u8> {
     out
 }
 
+/// Incremental writer for one NTFS default `$DATA` stream. Files up to the
+/// 700-byte resident threshold stay resident; larger files allocate, write and
+/// chain clusters in bounded chunks, then replace the `$DATA` attribute and
+/// update metadata/directory index keys on finish.
+pub struct NtfsStream {
+    number: u64,
+    pending: Vec<u8>,
+    runs: Vec<(u64, u64)>, // (lcn, cluster count)
+    clusters: Vec<u64>,
+    size: u64,
+    mtime: Option<u32>,
+    failed: bool,
+}
+
+const NTFS_STREAM_FLUSH: usize = 1 << 20;
+
+impl Ntfs {
+    pub fn stream_begin(&self, path: &str, mtime: Option<u32>) -> Result<NtfsStream> {
+        self.create_file_with(path, &[], mtime)?;
+        let rec = self.resolve_record(path)?;
+        Ok(NtfsStream {
+            number: rec.number,
+            pending: Vec::new(),
+            runs: Vec::new(),
+            clusters: Vec::new(),
+            size: 0,
+            mtime,
+            failed: false,
+        })
+    }
+
+    fn ntfs_stream_write_aligned(&self, st: &mut NtfsStream, chunk: &[u8]) -> Result<()> {
+        let cs = self.cluster_size as usize;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if cs == 0 || chunk.len() % cs != 0 {
+            return Err(Error::new("ntfs: internal streaming flush is not cluster aligned"));
+        }
+        let nclusters = (chunk.len() / cs) as u64;
+        let new_clusters = self.alloc_clusters(nclusters)?;
+        for (i, &c) in new_clusters.iter().enumerate() {
+            if let Err(e) = self
+                .dev
+                .write_at(&chunk[i * cs..(i + 1) * cs], self.lcn_to_offset(c))
+            {
+                let _ = self.free_clusters(&new_clusters);
+                return Err(e);
+            }
+        }
+        let mut i = 0usize;
+        while i < new_clusters.len() {
+            let start = new_clusters[i];
+            let mut j = i + 1;
+            while j < new_clusters.len() && new_clusters[j] == new_clusters[j - 1] + 1 {
+                j += 1;
+            }
+            if let Some(last) = st.runs.last_mut() {
+                if last.0 + last.1 == start {
+                    last.1 += (j - i) as u64;
+                } else {
+                    st.runs.push((start, (j - i) as u64));
+                }
+            } else {
+                st.runs.push((start, (j - i) as u64));
+            }
+            i = j;
+        }
+        st.clusters.extend_from_slice(&new_clusters);
+        Ok(())
+    }
+
+    pub fn stream_write(&self, st: &mut NtfsStream, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        st.size = st
+            .size
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::new("ntfs: file size overflow"))?;
+        st.pending.extend_from_slice(data);
+        let cs = self.cluster_size as usize;
+        if cs > 0 && st.pending.len() >= NTFS_STREAM_FLUSH {
+            let n = (st.pending.len() / cs) * cs;
+            if n >= NTFS_STREAM_FLUSH {
+                let rest = st.pending.split_off(n);
+                let chunk = std::mem::replace(&mut st.pending, rest);
+                if let Err(e) = self.ntfs_stream_write_aligned(st, &chunk) {
+                    st.failed = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stream_abort(&self, mut st: NtfsStream) {
+        if !st.clusters.is_empty() {
+            let clusters = std::mem::take(&mut st.clusters);
+            let _ = self.free_clusters(&clusters);
+        }
+        st.runs.clear();
+        st.pending.clear();
+    }
+
+    pub fn stream_finish(&self, mut st: NtfsStream) -> Result<()> {
+        if st.failed {
+            self.stream_abort(st);
+            return Err(Error::new(
+                "ntfs: streaming write failed earlier and was discarded",
+            ));
+        }
+        let cs = self.cluster_size as usize;
+        if st.size > 700 && !st.pending.is_empty() {
+            let n = st.pending.len();
+            let mut chunk = std::mem::take(&mut st.pending);
+            if n % cs != 0 {
+                chunk.resize(n + (cs - n % cs), 0);
+            }
+            if let Err(e) = self.ntfs_stream_write_aligned(&mut st, &chunk) {
+                self.stream_abort(st);
+                return Err(e);
+            }
+        }
+        let raw = match self.read_mft_bytes(st.number) {
+            Ok(r) => r,
+            Err(e) => {
+                self.stream_abort(st);
+                return Err(e);
+            }
+        };
+        let attrs_base = match self.collect_attributes(&raw) {
+            Ok(a) => a,
+            Err(e) => {
+                self.stream_abort(st);
+                return Err(e);
+            }
+        };
+        let (out, links) = if st.size <= 700 {
+            if st.pending.len() as u64 != st.size {
+                self.stream_abort(st);
+                return Err(Error::new("ntfs: internal streaming state mismatch"));
+            }
+            let size = st.size;
+            let mut attrs = attrs_base.clone();
+            let attr = self.resident_attr(ATTR_DATA, &st.pending, None);
+            self.upsert_data_attr(&mut attrs, "", attr);
+            let links = match self.patch_metadata_attrs(
+                &mut attrs,
+                false,
+                Some(size),
+                Some(size),
+                st.mtime.map(unix_to_filetime),
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.stream_abort(st);
+                    return Err(e);
+                }
+            };
+            match self.serialize_record(&raw, &attrs) {
+                Ok(out) => (out, links),
+                Err(_) => {
+                    // Additional $FILE_NAME/hard-link/EA/ADS attributes can
+                    // leave no room for 700 resident bytes; fall back to a
+                    // nonresident $DATA attribute, matching write_stream_data.
+                    let (attr, clusters) =
+                        match self.build_nonresident_blob_attr(ATTR_DATA, None, &st.pending) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.stream_abort(st);
+                                return Err(e);
+                            }
+                        };
+                    st.clusters.extend_from_slice(&clusters);
+                    let alloc = st.clusters.len() as u64 * self.cluster_size as u64;
+                    let mut attrs = attrs_base;
+                    self.upsert_data_attr(&mut attrs, "", attr);
+                    let links = match self.patch_metadata_attrs(
+                        &mut attrs,
+                        false,
+                        Some(size),
+                        Some(alloc),
+                        st.mtime.map(unix_to_filetime),
+                    ) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            self.stream_abort(st);
+                            return Err(e);
+                        }
+                    };
+                    let out = match self.serialize_record(&raw, &attrs) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            self.stream_abort(st);
+                            return Err(e);
+                        }
+                    };
+                    (out, links)
+                }
+            }
+        } else {
+            let runs = st.runs.clone();
+            let alloc = st.clusters.len() as u64 * self.cluster_size as u64;
+            let attr = self.build_nonresident_attr(ATTR_DATA, None, &runs, st.size, 0, 0);
+            let mut attrs = attrs_base;
+            self.upsert_data_attr(&mut attrs, "", attr);
+            let links = match self.patch_metadata_attrs(
+                &mut attrs,
+                false,
+                Some(st.size),
+                Some(alloc),
+                st.mtime.map(unix_to_filetime),
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.stream_abort(st);
+                    return Err(e);
+                }
+            };
+            let out = match self.serialize_record(&raw, &attrs) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.stream_abort(st);
+                    return Err(e);
+                }
+            };
+            (out, links)
+        };
+        if let Err(e) = self.write_record(st.number, &out) {
+            self.stream_abort(st);
+            return Err(e);
+        }
+        let number = st.number;
+        st.clusters.clear();
+        st.runs.clear();
+        let mut first_err: Option<Error> = None;
+        for (p, n, k) in links {
+            if p != 0 && p != number {
+                if let Err(e) = self.replace_dir_entry_key(p, number, &n, &k) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+

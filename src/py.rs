@@ -3,7 +3,7 @@
 
 use crate::android_super;
 use crate::format;
-use crate::fs::{self, ext::OpenOptions as ExtOpenOptions, mkfs as mkfs_impl, FsKind};
+use crate::fs::{self, ext::OpenOptions as ExtOpenOptions, mkfs as mkfs_impl, FsKind, StreamState};
 
 fn qemu_fs_ext_opts(replay: bool, force: bool) -> ExtOpenOptions {
     ExtOpenOptions { replay_journal: replay, force }
@@ -11,9 +11,11 @@ fn qemu_fs_ext_opts(replay: bool, force: bool) -> ExtOpenOptions {
 use crate::io::{self, BackupDevice, BlockDevice, SubDevice};
 use crate::lvm;
 use crate::partition;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{
+    PyByteArray, PyByteArrayMethods, PyBytes, PyBytesMethods, PyDict, PyList, PySlice, PyString,
+};
 use std::sync::Arc;
 
 fn err(e: io::Error) -> PyErr {
@@ -341,18 +343,31 @@ impl SuperPartition {
     }
 }
 
-/// Streaming reader over one file. `read(n)` fetches `n` bytes in 1 MiB
-/// slices, so a 3.9 GB file never has to fit in memory.
+/// Streaming reader or writer over one file. Read mode (`open(path)`) fetches
+/// bytes in 1 MiB slices; write mode (`open(path, "wb")`) accepts bounded
+/// `write()` chunks and commits on `close()`.
 #[pyclass(module = "qemu_fs")]
 pub struct File {
     fs: Arc<FsKind>,
     path: String,
     pos: u64,
     size: u64,
+    writer: Option<StreamState>,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if let Some(st) = self.writer.take() {
+            self.fs.abort_write(st);
+        }
+    }
 }
 
 impl File {
     fn read_chunk(&mut self, want: usize) -> Result<Option<Vec<u8>>, io::Error> {
+        if self.writer.is_some() {
+            return Err(io::Error::new("file is open for writing"));
+        }
         if want == 0 || self.pos >= self.size {
             return Ok(None);
         }
@@ -364,6 +379,44 @@ impl File {
         }
         self.pos += data.len() as u64;
         Ok(Some(data))
+    }
+
+    fn abort_writer(&mut self) {
+        if let Some(st) = self.writer.take() {
+            self.fs.abort_write(st);
+        }
+        self.pos = 0;
+        self.size = 0;
+    }
+
+    /// Feed a slice that contains no Python allocations; produces no PyO3
+    /// error object while a borrowed bytearray slice is alive.
+    fn write_slice_raw(&mut self, data: &[u8]) -> std::result::Result<u64, io::Error> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        for chunk in data.chunks(1 << 20) {
+            let res = {
+                let st = self.writer.as_mut().unwrap();
+                self.fs.write_chunk(st, chunk)
+            };
+            if let Err(e) = res {
+                return Err(e);
+            }
+            self.pos += chunk.len() as u64;
+            self.size = self.pos;
+        }
+        Ok(data.len() as u64)
+    }
+
+    fn finish_write_io(&mut self, res: std::result::Result<u64, io::Error>) -> PyResult<u64> {
+        match res {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                self.abort_writer();
+                Err(err(e))
+            }
+        }
     }
 }
 
@@ -389,6 +442,9 @@ impl File {
     /// re-creates the memory problem the streaming API exists to avoid).
     #[pyo3(signature = (size=1048576))]
     fn read(&mut self, size: i64) -> PyResult<Vec<u8>> {
+        if self.writer.is_some() {
+            return Err(PyRuntimeError::new_err("file is open for writing"));
+        }
         let remaining = self.size.saturating_sub(self.pos) as usize;
         let want = if size < 0 { remaining } else { (size as usize).min(remaining) };
         let mut out = Vec::with_capacity(want.min(8 << 20));
@@ -409,18 +465,113 @@ impl File {
 
     /// Iterate the file from the current offset in `chunk_size` blocks.
     #[pyo3(signature = (chunk_size=1048576))]
-    fn chunks(&self, chunk_size: usize) -> FileChunks {
-        FileChunks {
+    fn chunks(&self, chunk_size: usize) -> PyResult<FileChunks> {
+        if self.writer.is_some() {
+            return Err(PyRuntimeError::new_err("file is open for writing"));
+        }
+        Ok(FileChunks {
             fs: self.fs.clone(),
             path: self.path.clone(),
             pos: self.pos,
             size: self.size,
             chunk: chunk_size.max(1),
+        })
+    }
+
+    /// Write bytes-like data to a file opened with mode `"wb"`; returns the
+    /// number of bytes accepted. The input is consumed in 1 MiB slices (without
+    /// copying a whole bytes/bytearray/memoryview), so peak memory stays about
+    /// one caller chunk plus the filesystem's 1 MiB flush buffer. The
+    /// inode/directory entry is committed on `close()` (or leaving a `with`
+    /// block). If the file was opened for reading this raises RuntimeError.
+    fn write(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<u64> {
+        if self.writer.is_none() {
+            return Err(PyRuntimeError::new_err("file is not open for writing"));
         }
+        if data.is_instance_of::<PyString>() {
+            return Err(PyRuntimeError::new_err(
+                "data must be bytes, not str; encode it first, e.g. text.encode('utf-8')",
+            ));
+        }
+        // bytes: immutable, zero-copy for the whole write.
+        if let Ok(b) = data.downcast::<PyBytes>() {
+            let res = self.write_slice_raw(b.as_bytes());
+            return self.finish_write_io(res);
+        }
+        // bytearray: borrow the buffer only for pure-Rust chunks; no Python
+        // API calls (even raising an exception) happen while the slice lives.
+        if let Ok(ba) = data.downcast::<PyByteArray>() {
+            let res = {
+                let slice = unsafe { ba.as_bytes() };
+                self.write_slice_raw(slice)
+            };
+            return self.finish_write_io(res);
+        }
+        // Other bytes-like objects / sequences (e.g. memoryview): slice via
+        // Python so each temporary conversion is at most 1 MiB. Fall back to
+        // the old whole-object extraction if the object is not sliceable.
+        let len = match data.len() {
+            Ok(n) => n,
+            Err(_) => {
+                let _ = PyErr::take(py);
+                let bytes = bytes_arg(data)?;
+                let res = self.write_slice_raw(&bytes);
+                return self.finish_write_io(res);
+            }
+        };
+        let mut total = 0u64;
+        let mut start = 0usize;
+        while start < len {
+            let end = (start + (1 << 20)).min(len);
+            let slice = PySlice::new(py, start as isize, end as isize, 1);
+            let piece = match data.get_item(&slice) {
+                Ok(p) => p,
+                Err(_) if total == 0 => {
+                    // Not sliceable: preserve whole-object bytes_arg error text.
+                    let _ = PyErr::take(py);
+                    let bytes = bytes_arg(data)?;
+                    let res = self.write_slice_raw(&bytes);
+                    return self.finish_write_io(res);
+                }
+                Err(_) => {
+                    self.abort_writer();
+                    return Err(PyRuntimeError::new_err(format!(
+                        "cannot slice data at byte offset {start}"
+                    )));
+                }
+            };
+            let bytes = match bytes_arg(&piece) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.abort_writer();
+                    return Err(e);
+                }
+            };
+            let res = self.write_slice_raw(&bytes);
+            if let Err(e) = res {
+                self.abort_writer();
+                return Err(err(e));
+            }
+            total += bytes.len() as u64;
+            start = end;
+        }
+        Ok(total)
+    }
+
+    /// No-op hook for file-like compatibility; writes are committed by
+    /// `close()`/context exit.
+    fn flush(&mut self) -> PyResult<()> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
+        Ok(())
     }
 
     #[pyo3(signature = (offset, whence=0))]
     fn seek(&mut self, offset: i64, whence: u8) -> PyResult<u64> {
+        if self.writer.is_some() {
+            return Err(PyRuntimeError::new_err("cannot seek a file open for writing"));
+        }
         let base = match whence {
             0 => 0i64,
             1 => self.pos as i64,
@@ -456,17 +607,34 @@ impl File {
         _t: Option<&Bound<'_, PyAny>>,
         _v: Option<&Bound<'_, PyAny>>,
         _tb: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
+    ) -> PyResult<bool> {
+        if let Some(st) = self.writer.take() {
+            if _t.is_some() {
+                self.fs.abort_write(st);
+            } else {
+                self.fs.finish_write(st).map_err(err)?;
+            }
+        }
         self.pos = self.size;
-        false
+        Ok(false)
     }
 
-    fn close(&mut self) {
-        self.pos = self.size;
+    fn close(&mut self) -> PyResult<()> {
+        if let Some(st) = self.writer.take() {
+            self.fs.finish_write(st).map_err(err)?;
+            self.size = self.pos;
+        } else {
+            self.pos = self.size;
+        }
+        Ok(())
     }
 
     fn __repr__(&self) -> String {
-        format!("<File {:?} pos={} size={}>", self.path, self.pos, self.size)
+        if self.writer.is_some() {
+            format!("<File {:?} mode='wb' pos={}>", self.path, self.pos)
+        } else {
+            format!("<File {:?} pos={} size={}>", self.path, self.pos, self.size)
+        }
     }
 }
 
@@ -568,10 +736,47 @@ impl Filesystem {
         self.fs.read_range(path, offset, length, follow).map_err(err)
     }
 
-    /// Open a file as a streaming reader: `read(n)` never holds more than the
-    /// requested bytes, `chunks(n)` walks the file chunk by chunk.
-    #[pyo3(signature = (path, follow=true))]
-    fn open(&self, path: &str, follow: bool) -> PyResult<File> {
+    /// Open a file as a streaming reader (`mode="r"`/`"rb"` or omitted) or
+    /// streaming writer (`mode="wb"`/`"w"`). The legacy positional bool
+    /// `open(path, False)` still means `follow=False`. Readers use `read(n)` /
+    /// `chunks(n)`; writers use `write(data)` and commit on `close()`.
+    #[pyo3(signature = (path, mode=None, follow=true))]
+    fn open(
+        &self,
+        path: &str,
+        mode: Option<&Bound<'_, PyAny>>,
+        mut follow: bool,
+    ) -> PyResult<File> {
+        let mut write_mode = false;
+        if let Some(m) = mode {
+            if let Ok(b) = m.extract::<bool>() {
+                follow = b;
+            } else if let Ok(s) = m.extract::<String>() {
+                match s.as_str() {
+                    "r" | "rb" => {}
+                    "w" | "wb" => write_mode = true,
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported mode {s:?}; use \"rb\" or \"wb\""
+                        )))
+                    }
+                }
+            } else {
+                return Err(PyValueError::new_err(
+                    "mode must be \"rb\", \"wb\", or a bool (legacy follow flag)",
+                ));
+            }
+        }
+        if write_mode {
+            let st = self.fs.begin_write_state(path, None, None).map_err(err)?;
+            return Ok(File {
+                fs: self.fs.clone(),
+                path: path.to_string(),
+                pos: 0,
+                size: 0,
+                writer: Some(st),
+            });
+        }
         let real = self.fs.resolve(path, follow).map_err(err)?;
         let st = self.fs.stat(&real).map_err(err)?;
         if st.is_dir {
@@ -582,16 +787,17 @@ impl Filesystem {
             path: real,
             pos: 0,
             size: st.size,
+            writer: None,
         })
     }
 
     /// Iterate a file in `chunk_size` blocks; equivalent to `open(path).chunks()`.
     #[pyo3(signature = (path, chunk_size=1048576, follow=true))]
     fn stream(&self, path: &str, chunk_size: usize, follow: bool) -> PyResult<FileChunks> {
-        let f = self.open(path, follow)?;
+        let f = self.open(path, None, follow)?;
         Ok(FileChunks {
-            fs: f.fs,
-            path: f.path,
+            fs: f.fs.clone(),
+            path: f.path.clone(),
             pos: f.pos,
             size: f.size,
             chunk: chunk_size.max(1),

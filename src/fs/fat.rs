@@ -1145,3 +1145,160 @@ impl Fat {
         Ok(())
     }
 }
+
+/// Incremental writer for one FAT file. The directory entry is created (or
+/// truncated to zero) at begin; clusters are allocated and chained as data
+/// arrives, and the entry is updated with the final chain and size on finish.
+pub struct FatStream {
+    dir_cluster: u32,
+    name: String,
+    first: Option<u32>,
+    last: Option<u32>,
+    pending: Vec<u8>,
+    size: u64,
+    failed: bool,
+}
+
+const FAT_STREAM_FLUSH: usize = 1 << 20;
+
+impl Fat {
+    pub fn stream_begin(&self, path: &str) -> Result<FatStream> {
+        if !self.writable() {
+            return Err(Error::new("fat: image is read-only"));
+        }
+        let (parent, name) = Self::split_parent(path);
+        if name.is_empty() {
+            return Err(Error::new("fat: bad file name"));
+        }
+        let (pcluster, _psize, pdir) = self.resolve(&parent)?;
+        if !pdir {
+            return Err(Error::new(format!("fat: {parent} is not a directory")));
+        }
+        let pdir = if self.fat_bits == 32 && parent == "/" {
+            self.root_cluster
+        } else {
+            pcluster
+        };
+        let existing = self.list_dir_raw(pdir, 0)?;
+        if let Some(e) = existing
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&name))
+        {
+            if e.is_dir {
+                return Err(Error::new(format!("fat: {path} is a directory")));
+            }
+            // Truncate immediately, like opening a host file with "wb".
+            self.update_entry(pdir, &name, 0, 0)?;
+            if e.start_cluster >= 2 {
+                self.free_chain(e.start_cluster)?;
+            }
+        } else {
+            self.insert_entry(pdir, &name, 0x20, 0, 0)?;
+        }
+        Ok(FatStream {
+            dir_cluster: pdir,
+            name,
+            first: None,
+            last: None,
+            pending: Vec::new(),
+            size: 0,
+            failed: false,
+        })
+    }
+
+    fn fat_stream_abort_new(&self, st: &mut FatStream) {
+        if let Some(first) = st.first.take() {
+            let _ = self.free_chain(first);
+        }
+        st.last = None;
+    }
+
+    fn fat_stream_write_aligned(&self, st: &mut FatStream, chunk: &[u8]) -> Result<()> {
+        let cs = self.cluster_size as usize;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if cs == 0 || chunk.len() % cs != 0 {
+            return Err(Error::new("fat: internal streaming flush is not cluster aligned"));
+        }
+        for slice in chunk.chunks(cs) {
+            let c = self.alloc_cluster()?;
+            if let Some(prev) = st.last {
+                if let Err(e) = self.set_fat_entry(prev, c) {
+                    let _ = self.free_chain(c);
+                    self.fat_stream_abort_new(st);
+                    return Err(e);
+                }
+            } else {
+                st.first = Some(c);
+            }
+            st.last = Some(c);
+            if let Err(e) = self.dev.write_at(slice, self.cluster_offset(c)) {
+                self.fat_stream_abort_new(st);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stream_write(&self, st: &mut FatStream, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let new_size = st
+            .size
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::new("fat: file size overflow"))?;
+        if new_size > u32::MAX as u64 {
+            return Err(Error::new("fat: file exceeds the 4 GiB - 1 byte size limit"));
+        }
+        st.size = new_size;
+        st.pending.extend_from_slice(data);
+        let cs = self.cluster_size as usize;
+        if cs > 0 && st.pending.len() >= FAT_STREAM_FLUSH {
+            let n = (st.pending.len() / cs) * cs;
+            if n >= FAT_STREAM_FLUSH {
+                let rest = st.pending.split_off(n);
+                let chunk = std::mem::replace(&mut st.pending, rest);
+                if let Err(e) = self.fat_stream_write_aligned(st, &chunk) {
+                    st.failed = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stream_abort(&self, mut st: FatStream) {
+        self.fat_stream_abort_new(&mut st);
+    }
+
+    pub fn stream_finish(&self, mut st: FatStream) -> Result<()> {
+        if st.failed {
+            self.fat_stream_abort_new(&mut st);
+            return Err(Error::new(
+                "fat: streaming write failed earlier and was discarded",
+            ));
+        }
+        let cs = self.cluster_size as usize;
+        if !st.pending.is_empty() {
+            let n = st.pending.len();
+            let mut chunk = std::mem::take(&mut st.pending);
+            if n % cs != 0 {
+                chunk.resize(n + (cs - n % cs), 0);
+            }
+            if let Err(e) = self.fat_stream_write_aligned(&mut st, &chunk) {
+                self.fat_stream_abort_new(&mut st);
+                return Err(e);
+            }
+        }
+        let first = st.first.unwrap_or(0);
+        if let Err(e) = self.update_entry(st.dir_cluster, &st.name, first, st.size as u32) {
+            self.fat_stream_abort_new(&mut st);
+            return Err(e);
+        }
+        st.first = None;
+        st.last = None;
+        Ok(())
+    }
+}

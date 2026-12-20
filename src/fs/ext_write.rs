@@ -864,101 +864,135 @@ impl Ext {
 
     /// `runs` are (logical block, physical block, length); logical holes are
     /// represented by gaps between the logical starts of adjacent runs.
-    fn set_extents(&self, ino: u32, inode: &mut [u8], runs: &[(u64, u64, u64)], size: u64, blocks512: u64) -> Result<()> {
+    ///
+    /// Returns the extent-tree metadata blocks newly allocated here so callers
+    /// can release them if a later step (such as writing the inode) fails.
+    fn set_extents(
+        &self,
+        ino: u32,
+        inode: &mut [u8],
+        runs: &[(u64, u64, u64)],
+        size: u64,
+        blocks512: u64,
+    ) -> Result<Vec<u64>> {
         let bs = self.block_size as usize;
         let per = (bs - 12) / 12;
+        // `ee_len` stores initialized extents as 1..=32768; larger values are
+        // interpreted by ext4 as unwritten extents and corrupt the file. Keep
+        // one canonical normalized run list for both inline and indexed roots.
+        let mut norm: Vec<(u64, u64, u64)> = Vec::with_capacity(runs.len());
+        for &(logical, phys, len) in runs {
+            if len != 0 {
+                push_extent_run(&mut norm, logical, phys, len);
+            }
+        }
+        let runs = norm.as_slice();
         let mut meta = 0u64;
+        let mut new_meta: Vec<u64> = Vec::new();
         fn chunks_len(runs: &[(u64, u64, u64)], per: usize) -> usize {
             (runs.len() + per - 1) / per
         }
-        for b in inode[40..100].iter_mut() {
-            *b = 0;
-        }
-        inode[40..42].copy_from_slice(&0xf30au16.to_le_bytes());
-        if runs.len() <= 4 {
-            inode[42..44].copy_from_slice(&(runs.len() as u16).to_le_bytes());
-            inode[44..46].copy_from_slice(&4u16.to_le_bytes());
-            inode[46..48].copy_from_slice(&0u16.to_le_bytes());
-            for (i, (logical, start, len)) in runs.iter().enumerate() {
-                let o = 52 + i * 12;
-                inode[o..o + 4].copy_from_slice(&(*logical as u32).to_le_bytes());
-                inode[o + 4..o + 6].copy_from_slice(&(*len as u16).to_le_bytes());
-                inode[o + 6..o + 8].copy_from_slice(&((*start >> 32) as u16).to_le_bytes());
-                inode[o + 8..o + 12].copy_from_slice(&(*start as u32).to_le_bytes());
+        let built = (|| -> Result<()> {
+            for b in inode[40..100].iter_mut() {
+                *b = 0;
             }
-        } else {
-            // Leaves carry up to `per` extents; the root holds 4 index entries, so
-            // 4 leaves can hang straight off it (depth 1). Beyond that one index
-            // block is inserted (depth 2). eh_depth = depth of the subtree below.
-            let chunks: Vec<&[(u64, u64, u64)]> = runs.chunks(per).collect();
-            let leaf_blocks = self.alloc_blocks(chunks.len() as u64)?;
-            let mut leaves: Vec<(u32, u64)> = Vec::new();
-            for (li, chunk) in chunks.iter().enumerate() {
-                let mut blk = vec![0u8; bs];
-                blk[0..2].copy_from_slice(&0xf30au16.to_le_bytes());
-                blk[2..4].copy_from_slice(&(chunk.len() as u16).to_le_bytes());
-                blk[4..6].copy_from_slice(&(per as u16).to_le_bytes());
-                blk[6..8].copy_from_slice(&0u16.to_le_bytes());
-                let first = chunk[0].0;
-                for (i, (logical, start, len)) in chunk.iter().enumerate() {
-                    let o = 12 + i * 12;
-                    blk[o..o + 4].copy_from_slice(&(*logical as u32).to_le_bytes());
-                    blk[o + 4..o + 6].copy_from_slice(&(*len as u16).to_le_bytes());
-                    blk[o + 6..o + 8].copy_from_slice(&((*start >> 32) as u16).to_le_bytes());
-                    blk[o + 8..o + 12].copy_from_slice(&(*start as u32).to_le_bytes());
+            inode[40..42].copy_from_slice(&0xf30au16.to_le_bytes());
+            if runs.len() <= 4 {
+                inode[42..44].copy_from_slice(&(runs.len() as u16).to_le_bytes());
+                inode[44..46].copy_from_slice(&4u16.to_le_bytes());
+                inode[46..48].copy_from_slice(&0u16.to_le_bytes());
+                for (i, (logical, start, len)) in runs.iter().enumerate() {
+                    let o = 52 + i * 12;
+                    inode[o..o + 4].copy_from_slice(&(*logical as u32).to_le_bytes());
+                    inode[o + 4..o + 6].copy_from_slice(&(*len as u16).to_le_bytes());
+                    inode[o + 6..o + 8].copy_from_slice(&((*start >> 32) as u16).to_le_bytes());
+                    inode[o + 8..o + 12].copy_from_slice(&(*start as u32).to_le_bytes());
                 }
-                self.csum_ext_block(ino, rd_le32(inode, 100), &mut blk);
-                self.write_block(leaf_blocks[li], &blk)?;
-                leaves.push((first as u32, leaf_blocks[li]));
-            }
-            let mut ptrs: Vec<(u32, u64)> = leaves;
-            let mut depth = 1u16;
-            // keep adding index levels until the root's 4 slots suffice
-            while ptrs.len() > 4 {
-                if depth >= 5 {
-                    return Err(Error::new("ext: file is too fragmented for an extent tree"));
-                }
-                let groups: Vec<&[(u32, u64)]> = ptrs.chunks(per).collect();
-                let blocks = self.alloc_blocks(groups.len() as u64)?;
-                let mut tops: Vec<(u32, u64)> = Vec::new();
-                for (gi, group) in groups.iter().enumerate() {
+            } else {
+                // Leaves carry up to `per` extents; the root holds 4 index entries, so
+                // 4 leaves can hang straight off it (depth 1). Beyond that one index
+                // block is inserted (depth 2). eh_depth = depth of the subtree below.
+                let chunks: Vec<&[(u64, u64, u64)]> = runs.chunks(per).collect();
+                let leaf_blocks = self.alloc_blocks(chunks.len() as u64)?;
+                new_meta.extend_from_slice(&leaf_blocks);
+                let mut leaves: Vec<(u32, u64)> = Vec::new();
+                for (li, chunk) in chunks.iter().enumerate() {
                     let mut blk = vec![0u8; bs];
                     blk[0..2].copy_from_slice(&0xf30au16.to_le_bytes());
-                    blk[2..4].copy_from_slice(&(group.len() as u16).to_le_bytes());
+                    blk[2..4].copy_from_slice(&(chunk.len() as u16).to_le_bytes());
                     blk[4..6].copy_from_slice(&(per as u16).to_le_bytes());
-                    blk[6..8].copy_from_slice(&depth.to_le_bytes());
-                    for (i, (first, child)) in group.iter().enumerate() {
+                    blk[6..8].copy_from_slice(&0u16.to_le_bytes());
+                    let first = chunk[0].0;
+                    for (i, (logical, start, len)) in chunk.iter().enumerate() {
                         let o = 12 + i * 12;
-                        blk[o..o + 4].copy_from_slice(&first.to_le_bytes());
-                        blk[o + 4..o + 8].copy_from_slice(&(*child as u32).to_le_bytes());
-                        blk[o + 8..o + 10].copy_from_slice(&((*child >> 32) as u16).to_le_bytes());
+                        blk[o..o + 4].copy_from_slice(&(*logical as u32).to_le_bytes());
+                        blk[o + 4..o + 6].copy_from_slice(&(*len as u16).to_le_bytes());
+                        blk[o + 6..o + 8].copy_from_slice(&((*start >> 32) as u16).to_le_bytes());
+                        blk[o + 8..o + 12].copy_from_slice(&(*start as u32).to_le_bytes());
                     }
                     self.csum_ext_block(ino, rd_le32(inode, 100), &mut blk);
-                    self.write_block(blocks[gi], &blk)?;
-                    tops.push((group[0].0, blocks[gi]));
+                    self.write_block(leaf_blocks[li], &blk)?;
+                    leaves.push((first as u32, leaf_blocks[li]));
                 }
-                meta += groups.len() as u64;
-                ptrs = tops;
-                depth += 1;
+                let mut ptrs: Vec<(u32, u64)> = leaves;
+                let mut depth = 1u16;
+                // keep adding index levels until the root's 4 slots suffice
+                while ptrs.len() > 4 {
+                    if depth >= 5 {
+                        return Err(Error::new("ext: file is too fragmented for an extent tree"));
+                    }
+                    let groups: Vec<&[(u32, u64)]> = ptrs.chunks(per).collect();
+                    let blocks = self.alloc_blocks(groups.len() as u64)?;
+                    new_meta.extend_from_slice(&blocks);
+                    let mut tops: Vec<(u32, u64)> = Vec::new();
+                    for (gi, group) in groups.iter().enumerate() {
+                        let mut blk = vec![0u8; bs];
+                        blk[0..2].copy_from_slice(&0xf30au16.to_le_bytes());
+                        blk[2..4].copy_from_slice(&(group.len() as u16).to_le_bytes());
+                        blk[4..6].copy_from_slice(&(per as u16).to_le_bytes());
+                        blk[6..8].copy_from_slice(&depth.to_le_bytes());
+                        for (i, (first, child)) in group.iter().enumerate() {
+                            let o = 12 + i * 12;
+                            blk[o..o + 4].copy_from_slice(&first.to_le_bytes());
+                            blk[o + 4..o + 8].copy_from_slice(&(*child as u32).to_le_bytes());
+                            blk[o + 8..o + 10].copy_from_slice(&((*child >> 32) as u16).to_le_bytes());
+                        }
+                        self.csum_ext_block(ino, rd_le32(inode, 100), &mut blk);
+                        self.write_block(blocks[gi], &blk)?;
+                        tops.push((group[0].0, blocks[gi]));
+                    }
+                    meta += groups.len() as u64;
+                    ptrs = tops;
+                    depth += 1;
+                }
+                inode[42..44].copy_from_slice(&(ptrs.len() as u16).to_le_bytes());
+                inode[44..46].copy_from_slice(&4u16.to_le_bytes());
+                inode[46..48].copy_from_slice(&(depth as u16).to_le_bytes());
+                for (i, (first, child)) in ptrs.iter().enumerate() {
+                    let o = 52 + i * 12;
+                    inode[o..o + 4].copy_from_slice(&first.to_le_bytes());
+                    inode[o + 4..o + 8].copy_from_slice(&(*child as u32).to_le_bytes());
+                    inode[o + 8..o + 10].copy_from_slice(&((*child >> 32) as u16).to_le_bytes());
+                }
+                meta += chunks_len(&runs, per) as u64;
             }
-            inode[42..44].copy_from_slice(&(ptrs.len() as u16).to_le_bytes());
-            inode[44..46].copy_from_slice(&4u16.to_le_bytes());
-            inode[46..48].copy_from_slice(&depth.to_le_bytes());
-            for (i, (first, child)) in ptrs.iter().enumerate() {
-                let o = 52 + i * 12;
-                inode[o..o + 4].copy_from_slice(&first.to_le_bytes());
-                inode[o + 4..o + 8].copy_from_slice(&(*child as u32).to_le_bytes());
-                inode[o + 8..o + 10].copy_from_slice(&((*child >> 32) as u16).to_le_bytes());
+            inode[32..36].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+            inode[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+            inode[108..112].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+            let acl_sectors = if rd_le32(inode, 104) != 0 { bs as u64 / 512 } else { 0 };
+            let total = blocks512 + meta * (bs as u64 / 512) + acl_sectors;
+            inode[28..32].copy_from_slice(&(total as u32).to_le_bytes());
+            Ok(())
+        })();
+        match built {
+            Ok(()) => Ok(new_meta),
+            Err(e) => {
+                if !new_meta.is_empty() {
+                    let _ = self.free_blocks(&new_meta);
+                }
+                Err(e)
             }
-            meta += chunks_len(&runs, per) as u64;
         }
-        inode[32..36].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
-        inode[4..8].copy_from_slice(&(size as u32).to_le_bytes());
-        inode[108..112].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
-        let acl_sectors = if rd_le32(inode, 104) != 0 { bs as u64 / 512 } else { 0 };
-        let total = blocks512 + meta * (bs as u64 / 512) + acl_sectors;
-        inode[28..32].copy_from_slice(&(total as u32).to_le_bytes());
-        Ok(())
     }
 
     /// metadata_csum: every extent tree block carries a crc32c tail keyed by
@@ -1021,10 +1055,7 @@ impl Ext {
         let mut runs: Vec<(u64, u64, u64)> = Vec::new(); // (logical, physical, len)
         let mut logical = 0u64;
         for b in &blocks {
-            match runs.last_mut() {
-                Some((l, st, len)) if *l + *len == logical && *st + *len == *b => *len += 1,
-                _ => runs.push((logical, *b, 1)),
-            }
+            push_extent_run(&mut runs, logical, *b, 1);
             logical += 1;
         }
         for (i, b) in blocks.iter().enumerate() {
@@ -1041,8 +1072,9 @@ impl Ext {
         inode[12..16].copy_from_slice(&t.to_le_bytes());
         inode[16..20].copy_from_slice(&t.to_le_bytes());
         let sectors = (nblocks * self.block_size as u64) / 512;
+        let mut new_meta: Vec<u64> = Vec::new();
         let built = (|| -> Result<()> {
-            self.set_extents(ino, inode, &runs, data.len() as u64, sectors)?;
+            new_meta = self.set_extents(ino, inode, &runs, data.len() as u64, sectors)?;
             if inline {
                 // the extent root is already in i_block; drop the xattr payload
                 self.drop_inline_xattr(inode)?;
@@ -1054,9 +1086,18 @@ impl Ext {
         })();
         if let Err(e) = built {
             self.free_blocks(&blocks)?;
+            if !new_meta.is_empty() {
+                let _ = self.free_blocks(&new_meta);
+            }
             return Err(e);
         }
-        self.write_inode(ino, inode)?;
+        if let Err(e) = self.write_inode(ino, inode) {
+            let _ = self.free_blocks(&blocks);
+            if !new_meta.is_empty() {
+                let _ = self.free_blocks(&new_meta);
+            }
+            return Err(e);
+        }
         if !old.is_empty() {
             self.free_blocks(&old)?;
         }
@@ -1808,10 +1849,7 @@ impl Ext {
                 if take == 0 {
                     continue;
                 }
-                match kept.last_mut() {
-                    Some((l, p, c)) if *l + *c == *logical && *p + *c == *phys => *c += take,
-                    _ => kept.push((*logical, *phys, take)),
-                }
+                push_extent_run(&mut kept, *logical, *phys, take);
                 kept_count += take;
             }
             // Zero bytes after new_size inside the final kept block.
@@ -1831,12 +1869,17 @@ impl Ext {
                 }
             }
             let sectors = kept_count * bs / 512;
-            self.set_extents(ino, &mut raw, &kept, new_size, sectors)?;
+            let new_meta = self.set_extents(ino, &mut raw, &kept, new_size, sectors)?;
             let t = now();
             raw[8..12].copy_from_slice(&t.to_le_bytes());
             raw[12..16].copy_from_slice(&t.to_le_bytes());
             raw[16..20].copy_from_slice(&t.to_le_bytes());
-            self.write_inode(ino, &mut raw)?;
+            if let Err(e) = self.write_inode(ino, &mut raw) {
+                if !new_meta.is_empty() {
+                    let _ = self.free_blocks(&new_meta);
+                }
+                return Err(e);
+            }
             let mut kept_set = std::collections::HashSet::new();
             for (_, p, c) in &kept {
                 for k in 0..*c {
@@ -2899,5 +2942,235 @@ impl Ext {
         let incompat = rd_le32(&sb, 0x60) & !0x4;
         sb[0x60..0x64].copy_from_slice(&incompat.to_le_bytes());
         self.save_sb(&mut sb)
+    }
+}
+
+/// Incremental writer for one ext2/3/4 file. Data blocks are allocated and
+/// written in bounded chunks; the inode's extent tree and size are committed
+/// atomically on finish. Dropping an unfinished stream only frees the blocks
+/// allocated so far, leaving the pre-existing file contents (if any) as they
+/// were after `stream_begin` truncated the file to zero.
+pub struct ExtStream {
+    ino: u32,
+    block_size: usize,
+    pending: Vec<u8>,
+    runs: Vec<(u64, u64, u64)>,
+    next_logical: u64,
+    size: u64,
+    mtime: Option<u32>,
+    failed: bool,
+}
+
+const STREAM_FLUSH: usize = 1 << 20;
+
+/// ext4 stores initialized extents as `ee_len` 1..=32768; larger values are
+/// interpreted as unwritten extents. Split runs at that limit and merge only
+/// adjacent runs that stay within it.
+const EXT_MAX_EXTENT_BLOCKS: u64 = 32768;
+
+fn push_extent_run(runs: &mut Vec<(u64, u64, u64)>, mut logical: u64, mut phys: u64, mut len: u64) {
+    while len > 0 {
+        let mut take = len.min(EXT_MAX_EXTENT_BLOCKS);
+        if let Some((l, p, n)) = runs.last_mut() {
+            if *l + *n == logical && *p + *n == phys && *n < EXT_MAX_EXTENT_BLOCKS {
+                take = take.min(EXT_MAX_EXTENT_BLOCKS - *n);
+                *n += take;
+                logical += take;
+                phys += take;
+                len -= take;
+                continue;
+            }
+        }
+        runs.push((logical, phys, take));
+        logical += take;
+        phys += take;
+        len -= take;
+    }
+}
+
+impl Ext {
+    /// Start a streaming overwrite/create. The file is created (or truncated)
+    /// immediately; call `stream_write` with bounded chunks and `stream_finish`
+    /// to commit the extent tree and size.
+    pub fn stream_begin(
+        &self,
+        path: &str,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+    ) -> Result<ExtStream> {
+        self.check_writable()?;
+        self.create_file_with(path, &[], mode, mtime)?;
+        let (parent, name) = Self::split(path);
+        let pino = self.resolve_ino(&parent)?;
+        let ino = self
+            .lookup(pino, &name)?
+            .ok_or_else(|| Error::new(format!("ext: {path} disappeared after create")))?;
+        Ok(ExtStream {
+            ino,
+            block_size: self.block_size as usize,
+            pending: Vec::new(),
+            runs: Vec::new(),
+            next_logical: 0,
+            size: 0,
+            mtime,
+            failed: false,
+        })
+    }
+
+    fn stream_flush_aligned(&self, st: &mut ExtStream, bytes: &[u8]) -> Result<()> {
+        let bs = st.block_size;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() % bs != 0 {
+            return Err(Error::new("ext: internal streaming flush is not block aligned"));
+        }
+        let nblocks = (bytes.len() / bs) as u64;
+        let blocks = self.alloc_blocks(nblocks)?;
+        for (i, b) in blocks.iter().enumerate() {
+            if let Err(e) = self.write_block(*b, &bytes[i * bs..(i + 1) * bs]) {
+                let _ = self.free_blocks(&blocks);
+                return Err(e);
+            }
+        }
+        let mut i = 0usize;
+        while i < blocks.len() {
+            let start = blocks[i];
+            let mut j = i + 1;
+            while j < blocks.len() && blocks[j] == blocks[j - 1] + 1 {
+                j += 1;
+            }
+            push_extent_run(&mut st.runs, st.next_logical, start, (j - i) as u64);
+            st.next_logical += (j - i) as u64;
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Feed bytes to a streaming writer. Memory use stays bounded by the
+    /// chunk size plus one flush buffer (at most a little over 1 MiB).
+    pub fn stream_write(&self, st: &mut ExtStream, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        st.size = st
+            .size
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::new("ext: file size overflow"))?;
+        st.pending.extend_from_slice(data);
+        if st.pending.len() >= STREAM_FLUSH {
+            let n = (st.pending.len() / st.block_size) * st.block_size;
+            if n >= STREAM_FLUSH {
+                let rest = st.pending.split_off(n);
+                let chunk = std::mem::replace(&mut st.pending, rest);
+                if let Err(e) = self.stream_flush_aligned(st, &chunk) {
+                    st.failed = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stream_abort(&self, st: ExtStream) {
+        let mut blocks = Vec::new();
+        for (_, start, len) in st.runs {
+            for k in 0..len {
+                blocks.push(start + k);
+            }
+        }
+        if !blocks.is_empty() {
+            let _ = self.free_blocks(&blocks);
+        }
+    }
+
+    /// Commit a streaming writer: write the final partial block, rebuild the
+    /// extent tree and inode size, and release no data (none was held back).
+    pub fn stream_finish(&self, mut st: ExtStream) -> Result<()> {
+        if st.failed {
+            self.stream_abort(st);
+            return Err(Error::new(
+                "ext: streaming write failed earlier and was discarded",
+            ));
+        }
+        let bs = st.block_size;
+        if !st.pending.is_empty() {
+            let n = st.pending.len();
+            let mut chunk = std::mem::take(&mut st.pending);
+            if n % bs != 0 {
+                chunk.resize(n + (bs - n % bs), 0);
+            }
+            if let Err(e) = self.stream_flush_aligned(&mut st, &chunk) {
+                self.stream_abort(st);
+                return Err(e);
+            }
+        }
+        let total_blocks: u64 = st.runs.iter().map(|r| r.2).sum();
+        let mut inode = match self.inode_raw(st.ino) {
+            Ok(v) => v,
+            Err(e) => {
+                self.stream_abort(st);
+                return Err(e);
+            }
+        };
+        let sectors = total_blocks * (bs as u64) / 512;
+        let new_meta = match self.set_extents(st.ino, &mut inode, &st.runs, st.size, sectors) {
+            Ok(m) => m,
+            Err(e) => {
+                self.stream_abort(st);
+                return Err(e);
+            }
+        };
+        let t = st.mtime.unwrap_or_else(now);
+        inode[8..12].copy_from_slice(&t.to_le_bytes());
+        inode[12..16].copy_from_slice(&t.to_le_bytes());
+        inode[16..20].copy_from_slice(&t.to_le_bytes());
+        if let Err(e) = self.write_inode(st.ino, &mut inode) {
+            self.stream_abort(st);
+            if !new_meta.is_empty() {
+                let _ = self.free_blocks(&new_meta);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{push_extent_run, EXT_MAX_EXTENT_BLOCKS};
+
+    #[test]
+    fn extent_runs_are_split_at_ee_len_limit() {
+        let mut runs = Vec::new();
+        push_extent_run(&mut runs, 0, 100, EXT_MAX_EXTENT_BLOCKS + 5);
+        assert_eq!(
+            runs,
+            vec![
+                (0, 100, EXT_MAX_EXTENT_BLOCKS),
+                (EXT_MAX_EXTENT_BLOCKS, 100 + EXT_MAX_EXTENT_BLOCKS, 5),
+            ]
+        );
+        // A later adjacent allocation must not push the second run over the cap.
+        push_extent_run(&mut runs, EXT_MAX_EXTENT_BLOCKS + 5, 100 + EXT_MAX_EXTENT_BLOCKS + 5, 7);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].2, 12);
+        assert!(runs.iter().all(|r| r.2 <= EXT_MAX_EXTENT_BLOCKS));
+    }
+
+    #[test]
+    fn extent_runs_merge_up_to_limit_only() {
+        let mut runs = Vec::new();
+        push_extent_run(&mut runs, 0, 50, 10);
+        push_extent_run(&mut runs, 10, 60, 5);
+        assert_eq!(runs, vec![(0, 50, 15)]);
+        push_extent_run(&mut runs, 15, 100, 3);
+        assert_eq!(runs, vec![(0, 50, 15), (15, 100, 3)]);
+        let mut big = Vec::new();
+        push_extent_run(&mut big, 0, 0, EXT_MAX_EXTENT_BLOCKS * 2 + 1);
+        assert_eq!(big.len(), 3);
+        assert_eq!(big[0].2, EXT_MAX_EXTENT_BLOCKS);
+        assert_eq!(big[1].2, EXT_MAX_EXTENT_BLOCKS);
+        assert_eq!(big[2], (EXT_MAX_EXTENT_BLOCKS * 2, EXT_MAX_EXTENT_BLOCKS * 2, 1));
     }
 }

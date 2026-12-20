@@ -435,9 +435,15 @@ def _cmd_put(args):
             raise SystemExit("qemu-fs: error: put: give either image:/dest source or image source dest")
         source, dest = rest
     fs = _fs(args, writable=True, backup=args.backup)
-    with open(source, "rb") as f:
-        data = f.read()
-    fs.write_file(_norm(dest), data, mode=args.mode, mtime=args.mtime)
+    dest_path = _norm(dest)
+    with open(source, "rb") as src, fs.open(dest_path, "wb") as dst:
+        while True:
+            chunk = src.read(1 << 20)
+            if not chunk:
+                break
+            dst.write(chunk)
+    if args.mode is not None or args.mtime is not None:
+        fs.set_meta(dest_path, mode=args.mode, mtime=args.mtime)
     host = _host_xattrs(source)
     if args.preserve_xattr:
         for name, value in host:

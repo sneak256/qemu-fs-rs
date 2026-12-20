@@ -1253,9 +1253,23 @@ fn main() -> ExitCode {
                         println!("removed stream {} from {}", paths[1], paths[0]);
                     }
                     "put" => {
+                        use std::io::Read as _;
                         let (src, dest) = (&paths[0], &paths[1]);
-                        let data = std::fs::read(src).map_err(|e| e.to_string())?;
-                        fsk.write_file(dest, &data).map_err(|e| e.to_string())?;
+                        let mut srcf = std::fs::File::open(src)
+                            .map_err(|e| format!("cannot read {src}: {e}"))?;
+                        let mut st = fsk.begin_write(dest, None, None).map_err(|e| e.to_string())?;
+                        let mut buf = vec![0u8; 1 << 20];
+                        loop {
+                            let n = match srcf.read(&mut buf) {
+                                Ok(n) => n,
+                                Err(e) => return Err(format!("cannot read {src}: {e}")),
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            st.write(&buf[..n]).map_err(|e| e.to_string())?;
+                        }
+                        st.finish().map_err(|e| e.to_string())?;
                         if let Some(m) = mode_arg {
                             fsk.set_meta(dest, Some(m), None).map_err(|e| e.to_string())?;
                         }
