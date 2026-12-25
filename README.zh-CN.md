@@ -6,6 +6,8 @@
 
 **磁盘镜像文件系统工具**：直接读写镜像**内部**的文件系统（ext4、FAT、NTFS 可读写，ext4/FAT 可从零格式化，exFAT、EROFS、SquashFS、APFS 只读），同时支持 LVM2 逻辑卷扫描和 Android `super.img` 逻辑分区——支持 qcow2 / raw / vmdk / vhdx 以及 Android sparse 等容器。**不需要 root，不需要 mount，不需要 FUSE，也不需要 qemu-img。**
 
+![qemu-fs 演示](docs/demo.gif)
+
 >>> from qemu_fs import open as qopen
 >>> fs = qopen("sdcard.img").filesystem()
 >>> fs.read_file("/build.prop")[:40]

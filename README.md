@@ -4,6 +4,8 @@
 
 **A disk image filesystem tool** — read and write ext4/FAT/NTFS, format ext4/FAT, and read exFAT/EROFS/SquashFS/APFS *inside* qcow2, raw, vmdk and vhdx images (plus Android sparse images and Android `super.img` logical partitions), with LVM2 logical-volume scanning, from Python or the CLI. No root, no mount, no FUSE, no `qemu-img`.
 
+![qemu-fs demo](docs/demo.gif)
+
 ```python
 >>> from qemu_fs import open as qopen
 >>> fs = qopen("sdcard.img").filesystem()
