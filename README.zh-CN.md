@@ -8,10 +8,12 @@
 
 ![qemu-fs 演示](docs/demo.gif)
 
+```python
 >>> from qemu_fs import open as qopen
 >>> fs = qopen("sdcard.img").filesystem()
 >>> fs.read_file("/build.prop")[:40]
 b'ro.product.model=Pixel'
+```
 
 名字里的 `qemu-` 指的是**能解析 QEMU 生态的镜像格式**，不是 QEMU 的虚拟文件系统。容易混淆的几个东西我都不是：
 
