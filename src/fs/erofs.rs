@@ -8,6 +8,7 @@
 //! misread.
 
 use crate::io::*;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
@@ -89,7 +90,7 @@ pub struct ErofsEntry {
     pub mtime: u64,
     pub link_target: Option<String>,
     /// Full 64-bit node id; `inode` above is only the public 32-bit view.
-    nid: u64,
+    pub(crate) nid: u64,
 }
 
 struct Inode {
@@ -113,18 +114,18 @@ struct Inode {
 }
 
 pub struct Erofs {
-    dev: Arc<dyn BlockDevice>,
+    pub(crate) dev: Arc<dyn BlockDevice>,
     pub block_size: u32,
-    pub blocks: u32,
-    pub meta_blkaddr: u32,
-    pub root_nid: u64,
-    pub build_time: u64,
-    pub build_time_nsec: u32,
+    pub blocks: AtomicU32,
+    pub meta_blkaddr: AtomicU32,
+    pub root_nid: AtomicU64,
+    pub build_time: AtomicU64,
+    pub build_time_nsec: AtomicU32,
     pub volume_name: String,
     pub uuid: [u8; 16],
-    pub feature_incompat: u32,
-    pub feature_compat: u32,
-    zero_padding: bool,
+    pub feature_incompat: AtomicU32,
+    pub feature_compat: AtomicU32,
+    pub(crate) zero_padding: AtomicBool,
 }
 
 impl Erofs {
@@ -191,16 +192,16 @@ impl Erofs {
         Ok(Erofs {
             dev,
             block_size,
-            blocks: rd_le32(&sb, 0x24),
-            meta_blkaddr: rd_le32(&sb, 0x28),
-            root_nid: rd_le16(&sb, 0x0e) as u64,
-            build_time: rd_le64(&sb, 0x18),
-            build_time_nsec: rd_le32(&sb, 0x20),
+            blocks: AtomicU32::new(rd_le32(&sb, 0x24)),
+            meta_blkaddr: AtomicU32::new(rd_le32(&sb, 0x28)),
+            root_nid: AtomicU64::new(rd_le16(&sb, 0x0e) as u64),
+            build_time: AtomicU64::new(rd_le64(&sb, 0x18)),
+            build_time_nsec: AtomicU32::new(rd_le32(&sb, 0x20)),
             volume_name: String::from_utf8_lossy(cstr(&sb[0x40..0x50])).into_owned(),
             uuid,
-            feature_incompat,
-            feature_compat,
-            zero_padding: feature_incompat & FEATURE_INCOMPAT_LZ4_0PADDING != 0,
+            feature_incompat: AtomicU32::new(feature_incompat),
+            feature_compat: AtomicU32::new(feature_compat),
+            zero_padding: AtomicBool::new(feature_incompat & FEATURE_INCOMPAT_LZ4_0PADDING != 0),
         })
     }
 
@@ -210,7 +211,7 @@ impl Erofs {
 
     fn read_inode(&self, nid: u64) -> Result<Inode> {
         // erofs_iloc(): meta_blkaddr block + nid * sizeof(compact inode)
-        let meta_off = (self.meta_blkaddr as u64)
+        let meta_off = (self.meta_blkaddr.load(Ordering::Relaxed) as u64)
             .checked_mul(self.block())
             .ok_or_else(|| Error::new(format!("erofs: nid {nid} overflows the metadata area")))?;
         let off = meta_off
@@ -246,7 +247,7 @@ impl Erofs {
         let mode = rd_le16(&raw, 0x04);
         let (size, mtime) = if version == 0 {
             // erofs_read_inode(): compact inodes inherit the build time.
-            (rd_le32(&raw, 0x08) as u64, self.build_time)
+            (rd_le32(&raw, 0x08) as u64, self.build_time.load(Ordering::Relaxed))
         } else {
             (rd_le64(&raw, 0x08), rd_le64(&raw, 0x20))
         };
@@ -897,7 +898,8 @@ impl Erofs {
             if ent.typ == Z_LCLUSTER_TYPE_PLAIN {
                 self.z_plain_transform(&src, dst, ent.clusterofs as usize, ino)?;
             } else {
-                let src = if self.zero_padding {
+                let zp = self.zero_padding.load(Ordering::Relaxed);
+                let src = if zp {
                     match src.iter().position(|&b| b != 0) {
                         Some(p) => &src[p..],
                         None => {
@@ -910,7 +912,7 @@ impl Erofs {
                 } else {
                     &src[..]
                 };
-                Self::z_lz4_decompress(src, dst, self.zero_padding)?;
+                Self::z_lz4_decompress(src, dst, zp)?;
             }
         }
         Ok(out)
@@ -1235,7 +1237,7 @@ impl Erofs {
     }
 
     fn resolve(&self, path: &str) -> Result<Inode> {
-        let mut ino = self.read_inode(self.root_nid)?;
+        let mut ino = self.read_inode(self.root_nid.load(Ordering::Relaxed))?;
         for part in path.split('/').filter(|s| !s.is_empty()) {
             let ents = self.entries_of(&ino, path)?;
             let e = ents
@@ -1245,6 +1247,10 @@ impl Erofs {
             ino = self.read_inode(e.nid)?;
         }
         Ok(ino)
+    }
+
+    pub(crate) fn nid_has_xattr(&self, nid: u64) -> Result<bool> {
+        Ok(self.read_inode(nid)?.xattr_isize != 0)
     }
 
     pub fn list(&self, path: &str) -> Result<Vec<ErofsEntry>> {
@@ -1304,13 +1310,13 @@ impl Erofs {
         vec![
             ("type".into(), "erofs".into()),
             ("block_size".into(), self.block_size.to_string()),
-            ("blocks".into(), self.blocks.to_string()),
-            ("root_nid".into(), self.root_nid.to_string()),
-            ("build_time".into(), self.build_time.to_string()),
-            ("build_time_nsec".into(), self.build_time_nsec.to_string()),
+            ("blocks".into(), self.blocks.load(Ordering::Relaxed).to_string()),
+            ("root_nid".into(), self.root_nid.load(Ordering::Relaxed).to_string()),
+            ("build_time".into(), self.build_time.load(Ordering::Relaxed).to_string()),
+            ("build_time_nsec".into(), self.build_time_nsec.load(Ordering::Relaxed).to_string()),
             ("volume_name".into(), self.volume_name.clone()),
-            ("feature_incompat".into(), format!("{:#x}", self.feature_incompat)),
-            ("feature_compat".into(), format!("{:#x}", self.feature_compat)),
+            ("feature_incompat".into(), format!("{:#x}", self.feature_incompat.load(Ordering::Relaxed))),
+            ("feature_compat".into(), format!("{:#x}", self.feature_compat.load(Ordering::Relaxed))),
         ]
     }
 }

@@ -21,9 +21,9 @@ import qemu_fs
 
 SUMMARY = (
     "Read, write and format disk images (qcow2, raw, vmdk, vhdx, Android "
-    "sparse) and the ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS filesystems "
-    "inside them (ext4/FAT/NTFS read-write; exFAT/EROFS/SquashFS/APFS "
-    "read-only; mkfs formats ext4/FAT), plus LVM2 logical volumes and "
+    "sparse) and the ext4/FAT/exFAT/NTFS/EROFS/ISO9660/SquashFS/APFS filesystems "
+    "inside them (ext4/FAT/NTFS/EROFS/ISO9660 read-write; exFAT/SquashFS/APFS "
+    "read-only; mkfs formats ext4/FAT/EROFS/ISO9660), plus LVM2 logical volumes and "
     "Android super logical partitions - no root, no mount, no FUSE."
 )
 

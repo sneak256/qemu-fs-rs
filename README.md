@@ -7,7 +7,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**A disk image filesystem tool** — read 13 image formats (raw, qcow2, vmdk, vhdx, Android sparse and more); read and write ext4, FAT and NTFS and create ext4/FAT filesystems inside raw or qcow2 images; read exFAT, EROFS, SquashFS and APFS; scan MBR/GPT partitions, LVM2 logical volumes and Android `super.img` logical partitions. From Python or the CLI — no root, no mount, no FUSE, no `qemu-img`. Writes and formatting target raw/qcow2 images; other container formats are read-only.
+**A disk image filesystem tool** — read 13 image formats (raw, qcow2, vmdk, vhdx, Android sparse and more); read and write ext4, FAT, NTFS, EROFS and ISO 9660 and create ext4/FAT/EROFS/ISO 9660 filesystems inside raw or qcow2 images; read exFAT, SquashFS and APFS; scan MBR/GPT partitions, LVM2 logical volumes and Android `super.img` logical partitions. From Python or the CLI — no root, no mount, no FUSE, no `qemu-img`. Writes and formatting target raw/qcow2 images; other container formats are read-only.
 
 ![qemu-fs demo](docs/demo.gif)
 
@@ -39,12 +39,12 @@ The reference implementation is `qemu-src/` (a `git clone --depth 1` of QEMU mas
 
 - **13 image formats**: raw, qcow2 (v2/v3 — compressed clusters, extended L2, backing chains, snapshot metadata, cluster allocation + refcounts + COW writes), qcow (v1), vmdk (monolithicSparse / streamOptimized / flat), vdi, vpc (VHD fixed/dynamic), qed, bochs, cloop, dmg (UDIF), parallels, vhdx, android_sparse (read-only)
 - **Partition tables**: MBR (including extended partition chains), GPT (type names, partition names, GUIDs)
-- **Filesystem read**: FAT12/16/32, exFAT (multi-segment UTF-16 names, upcase table, FAT chains and NoFatChain, ValidDataLength; read-only), ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks, `user./trusted./security.` xattr tables; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks), APFS (unencrypted volumes: directories, symlinks, xattrs, sparse/fragmented extents, multi-volume containers, volume groups with 64-bit system-volume inodes, sealed volumes, decmpfs compression; read-only)
-- **Filesystem write**: FAT, ext4 and NTFS create file, mkdir, overwrite, delete and rename; ext4 adds sparse truncate/extend, chmod/set_meta and directory rename with `..`/parent link-count updates; NTFS adds sparse truncate/extend, hard links, Windows symlink reparse points, `$STANDARD_INFORMATION`/`$FILE_NAME` mtime updates, alternate data streams (read/write/truncate/delete) and extended attributes (`$EA_INFORMATION`/`$EA`, resident or non-resident); `fs.open(path, "wb")` streams large files in bounded chunks; `import_tree` / `extract` and both CLIs stream regular files in 1 MiB chunks, preserving mode, mtime and symlinks on ext4 (mtime and symlinks on NTFS) — no root, no FUSE
+- **Filesystem read**: FAT12/16/32, exFAT (multi-segment UTF-16 names, upcase table, FAT chains and NoFatChain, ValidDataLength; read-only), ext2/3/4 (extent trees + triple indirect blocks + inline_data), NTFS (MFT + runlists + directory B+ trees + LZNT1 + ADS + reparse points), SquashFS 4.0 (gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks, `user./trusted./security.` xattr tables; read-only), EROFS (flat/inline/chunk, compact/extended inodes, LZ4 full/compact indexes, symlinks), ISO 9660 (Rock Ridge names/modes/timestamps/symlinks and Joliet Unicode names), APFS (unencrypted volumes: directories, symlinks, xattrs, sparse/fragmented extents, multi-volume containers, volume groups with 64-bit system-volume inodes, sealed volumes, decmpfs compression; read-only)
+- **Filesystem write**: FAT, ext4, NTFS, EROFS and ISO 9660 create file, mkdir, overwrite, delete, rename, truncate, chmod/set_meta and symlink (where listed in the matrix); ext4 adds sparse truncate/extend and directory rename with `..`/parent link-count updates; NTFS adds sparse truncate/extend, hard links, Windows symlink reparse points, `$STANDARD_INFORMATION`/`$FILE_NAME` mtime updates, alternate data streams (read/write/truncate/delete) and extended attributes (`$EA_INFORMATION`/`$EA`, resident or non-resident); EROFS and ISO 9660 use a whole-image rebuild writer that reads the tree into memory, applies the change, and writes a fresh uncompressed image (64-byte extended inodes for EROFS; Rock Ridge + Joliet descriptors for ISO 9660) — compressed/chunk EROFS and bootable/UDF ISO metadata are not preserved across a rewrite; `fs.open(path, "wb")` streams large files in bounded chunks; `import_tree` / `extract` and both CLIs stream regular files in 1 MiB chunks, preserving mode, mtime and symlinks on ext4 (mtime and symlinks on NTFS) — no root, no FUSE
 - **Android sparse & super**: read Android sparse images (RAW/FILL/DONT_CARE/CRC32 chunks, expanded lazily without allocating the whole image) and their raw payloads; parse Android `super.img` LP metadata (v10.0–10.2, primary/backup geometry and metadata slots, `_a`/`_b` slot suffixes, linear and zero extents, groups and block devices) and expose each logical partition as a read-only `BlockDevice` with its inner filesystem detected automatically — no `simg2img` / `lpunpack` needed (`Image.super_partitions()` / `SuperPartition`)
 - **LVM2 logical volumes**: scan raw PVs and MBR/GPT partitions for LVM2 labels/MDA metadata (including wrapped metadata), resolve VG/PV ids across disks, read linear and single-stripe segments, and report thin/striped/RAID volumes as unavailable with a reason. Logical volumes are read-only (`Image.logical_volumes()` / `LvmVolume`)
 - **Write protection**: writable opens use `flock` to keep out concurrent qemu-fs processes and `fcntl(F_GETLK)` to detect QEMU / qemu-img write locks; `backup=True` creates a sparse, atomic `.bak` on first write; journal replay on a read-only image happens on a temporary copy
-- **Native Python API**; **format ext4 / FAT12 / FAT16 / FAT32 from scratch**. The CLI is a separate distribution, [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
+- **Native Python API**; **format ext4 / FAT12 / FAT16 / FAT32 / EROFS / ISO 9660 from scratch**. The CLI is a separate distribution, [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
 - **Rust core, no extra runtime dependencies**: Rust with PyO3 bindings; xz/lzma and zstd use statically linked C codec libraries (`lzma-sys`, `zstd-sys`)
 
 ## Installation
@@ -167,7 +167,7 @@ Write-protection behaviour:
 
 ## Formatting
 
-Create a filesystem from scratch without `mke2fs` / `mkfs.fat`, writing image blocks directly. New files are supported for raw only; existing raw/qcow2 can also be formatted in place.
+Create a filesystem from scratch without `mke2fs` / `mkfs.fat` / `mkisofs`, writing image blocks directly. New files are supported for raw only; existing raw/qcow2 can also be formatted in place.
 
 ```python
 import qemu_fs
@@ -181,12 +181,14 @@ img = qemu_fs.open("disk.qcow2", writable=True, backup=True)
 fs = img.format_fs("fat32", label="DATA", force=True)
 ```
 
-`ext4` uses 4096-byte blocks, extents, filetype, large_file and ext_attr / extra_isize (256-byte inodes with `i_extra_isize=32` to carry xattrs); it does not create a journal, lost+found or metadata_csum, so the write path needs no journal replay and the existing `ext4` writer can maintain it directly. All three target formats zero the first 4 KiB of the image before writing their own structures, to avoid leaving the previous filesystem's superblock signature behind (ext4/EROFS live at 1024, FAT/NTFS/MBR at 0) — otherwise FAT32's 32 reserved sectors would not touch 1024, `detect` would keep recognising the new volume as the old ext4/EROFS, and writes would land in the old structures. `fat` picks FAT12/16/32 from the image size by default, or takes `fat_bits=12/16/32` explicitly. Formatting is destructive: with an existing filesystem, partition table, or non-zero data at the start of a raw image, it refuses without `force=True`.
+`ext4` uses 4096-byte blocks, extents, filetype, large_file and ext_attr / extra_isize (256-byte inodes with `i_extra_isize=32` to carry xattrs); it does not create a journal, lost+found or metadata_csum, so the write path needs no journal replay and the existing `ext4` writer can maintain it directly. `erofs` creates a 4 KiB-block uncompressed flat-plain EROFS volume (or keeps the existing block size when rewriting an existing image); `iso` / `iso9660` creates a 2048-byte-sector ISO 9660 volume with Rock Ridge and Joliet descriptors. Formatting zeros the first 4 KiB of the image before writing structures (ext4/EROFS live at 1024, FAT/NTFS/MBR at 0) so an old ext4/EROFS superblock cannot survive a FAT32 reformat. `fat` picks FAT12/16/32 from the image size by default, or takes `fat_bits=12/16/32` explicitly. Formatting is destructive: with an existing filesystem, partition table, or non-zero data at the start of a raw image, it refuses without `force=True`.
 
 ```bash
 qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs mkfs disk.raw fat32 --size 64M --label DATA
 qemu-fs mkfs disk.img ext4 --force --label NEW
+qemu-fs mkfs rootfs.erofs erofs --size 64M --label ROOT
+qemu-fs mkfs install.iso iso --size 64M --label INSTALL
 ```
 
 ## API
@@ -311,7 +313,7 @@ Open the printed URL from another machine on the LAN. It supports directory list
 | parallels | ✅ | ✅ | ✅ | v2/v3 header | differencing images unsupported |
 | android_sparse | ✅ | ✅ total/chunks | ✅ | RAW / FILL / DONT_CARE / CRC32 chunks, lazy virtual expansion | read-only wrapper; payload may be a raw supported filesystem, an MBR/GPT-partitioned filesystem, or raw Android super LP metadata (not nested disk-image wrappers such as qcow2) |
 
-Partitions/filesystems: MBR, GPT, FAT12/16/32, exFAT (read-only), ext2/3/4, NTFS, EROFS, SquashFS, APFS (read-only), plus LVM2 PV scanning (raw disks and MBR/GPT partitions; Linux LVM type `e6d6d379-...`) and Android super LP metadata (raw or Android sparse; logical partitions mapped through linear/zero extents, read-only). LVM2 supports linear and single-stripe segments (`striped` with `stripe_count=1`); thin, striped/RAID with stripe_count > 1 and missing PVs are listed with `available=False` and a reason.
+Partitions/filesystems: MBR, GPT, FAT12/16/32, exFAT (read-only), ext2/3/4, NTFS, EROFS, ISO 9660, SquashFS, APFS (read-only), plus LVM2 PV scanning (raw disks and MBR/GPT partitions; Linux LVM type `e6d6d379-...`) and Android super LP metadata (raw or Android sparse; logical partitions mapped through linear/zero extents, read-only). LVM2 supports linear and single-stripe segments (`striped` with `stripe_count=1`); thin, striped/RAID with stripe_count > 1 and missing PVs are listed with `available=False` and a reason.
 
 Filesystem read/write matrix:
 
@@ -321,7 +323,8 @@ Filesystem read/write matrix:
 | exFAT | ✅ | ❌ | ❌ | ❌ | ❌ | read-only; FAT chains and NoFatChain, upcase-table lookup, UTF-16 long names, timestamps, ValidDataLength; no write support |
 | ext2/3/4 | ✅ | ✅ | ✅ | ✅ | ✅ | needs metadata_csum; extent trees up to depth 5; htree directories rewritten as linear on write; dirty volumes get jbd2 replay first; mode/mtime preserved; xattr list/get/set/remove (including external blocks); hard links; sparse truncate/extend, chmod/set_meta, POSIX directory/file rename |
 | NTFS | ✅ | ✅ | ✅ | ✅ | ✅ | MFT/runlist/`$Bitmap` writes; sparse truncate/extend (resident ↔ non-resident, zero-fill, tail zeroing); hard links with per-link delete/rename/case-only rename; symlink reparse points (`IO_REPARSE_TAG_SYMLINK`, followed in path resolution, exposed via `stat`/`readlink`); mtime updates on `$STANDARD_INFORMATION` and all `$FILE_NAME` attributes; alternate data streams (read/write/truncate/delete, resident or non-resident); EAs in `$EA_INFORMATION`/`$EA` (resident or non-resident, 64 KiB total, ASCII names); directory index uses volume `$UpCase` collation everywhere (resident root inserts, first INDX spill, rebuild, lookup), `$INDEX_ROOT` block size (4 KiB blocks on 64 KiB clusters), `$MFTMirr` sync; delete/rename/build allocation bounds and limits below apply |
-| EROFS | ✅ | ❌ | ❌ | ❌ | ❌ | flat/inline/chunk, compact/extended inodes, LZ4 compression; read-only |
+| EROFS | ✅ | ✅ | ✅ | ✅ | ✅ | read: flat/inline/chunk, compact/extended inodes, LZ4 compression; write: whole-image rebuild as uncompressed flat-plain (64-byte extended inodes), create/mkdir/remove/rename/truncate/chmod/mtime/symlink; images with xattrs or special inode types are refused on rebuild; hard links unsupported |
+| ISO 9660 | ✅ | ✅ | ✅ | ✅ | ✅ | Rock Ridge (names, modes, mtime, symlinks) + Joliet Unicode names; write: whole-image rebuild on 2048-byte sectors, create/mkdir/remove/rename/truncate/chmod/mtime/symlink; multi-extent/interleaved existing files refused; El Torito/UDF/isohybrid metadata is not preserved on rewrite; no hard links/xattrs |
 | SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd, fragments, sparse blocks, symlinks; read-only; full xattr table + xattr-id parsing (basic/extended inodes, OOL values) for `listxattr`/`getxattr` |
 | APFS | ✅ | ❌ | ❌ | ❌ | ❌ | unencrypted volumes; multiple volumes mounted under `/`, sealed volumes (hashed/header-less catalog + file-extent tree + integrity metadata), symlinks, xattrs (inline + data stream), sparse/fragmented extents, decmpfs compression (zlib, plain, LZVN/LZFSE, LZBITMAP); read-only; encrypted volumes are listed but unavailable; Fusion and snapshots unsupported |
 
@@ -335,7 +338,7 @@ qemu-fs-rs/
 │   ├── partition.rs     # MBR / GPT
 │   ├── lvm.rs           # LVM2 PV/MDA/CRC + text metadata scan and LV mapping
 │   ├── android_super.rs # Android super LP geometry/metadata/extents + partition devices
-│   ├── fs/              # fat.rs, exfat.rs, ext.rs, ext_write.rs, erofs.rs, squashfs.rs, ntfs.rs, apfs.rs, mkfs.rs, mod.rs
+│   ├── fs/              # fat.rs, exfat.rs, ext.rs, ext_write.rs, erofs.rs, erofs_write.rs, iso9660.rs, squashfs.rs, ntfs.rs, apfs.rs, mkfs.rs, mod.rs
 │   ├── py.rs            # PyO3 bindings
 │   ├── bin/qemu-fs.rs   # cargo CLI, same subcommands as the wheel CLI (driven directly by t_cli_bin)
 │   └── lib.rs
@@ -355,7 +358,7 @@ Every layer is a `BlockDevice`, so they stack arbitrarily: `qcow2 → partition 
 ```bash
 python3 tests/make_images.py     # ext4 via mkfs.ext4 + debugfs; NTFS needs mkntfs/ntfscp; exFAT needs mkfs.exfat (EXFAT_TOOLS); SquashFS xattr needs mksquashfs (SQUASHFS_TOOLS); LVM fixtures are pure Python (APFS images are generated on the fly by tests/make_apfs.py)
 python3 tests/make_android.py    # pure Python: Android sparse/super fixtures
-python3 tests/test_all.py        # 1522 passed, 0 failed in the 1.10.1 verification environment (5 SKIPs: ntfs 64k without mkntfs and 4 ntfs-3g tool checks; fsck.fat, mkfs.exfat and mksquashfs checks are optional when present)
+python3 tests/test_all.py        # 1574 passed, 0 failed in the 1.11.0 verification environment (5 SKIPs: ntfs 64k without mkntfs and 4 ntfs-3g tool checks; fsck.fat, mkfs.exfat and mksquashfs checks are optional when present; the optional pycdlib cross-check runs when installed)
 ```
 
 Coverage includes all image formats and filesystems, partition tables, write round-trips, journal replay, Android sparse/super, LVM2, both CLIs, Python exception/import-tree regressions, fuzzing and cross-checks with `e2fsck`/`fsck.fat`/ntfs-3g. See [CHANGELOG.md](CHANGELOG.md) and [tests/test_all.py](tests/test_all.py) for the complete per-version list.
@@ -381,7 +384,8 @@ Write paths are cross-checked with external tools: `fsck.fat -n`, `e2fsck -fn`, 
 ## Known limitations
 
 - **Writes are not crash-consistent**: no journal or write-ordering barriers; use `backup=True` or your own copy before modifying an image.
-- **Read-only formats**: exFAT, EROFS, SquashFS, APFS, Android sparse/super and LVM2 logical volumes are read-only. Writes and formatting target raw/qcow2 images only; formatting (`mkfs`) supports ext4 and FAT only (NTFS has no formatter).
+- **Read-only formats**: exFAT, SquashFS, APFS, Android sparse/super and LVM2 logical volumes are read-only. Writes and formatting target raw/qcow2 images only; formatting (`mkfs`) supports ext4, FAT, EROFS and ISO 9660 only (NTFS has no formatter).
+- **EROFS / ISO 9660 writers rebuild the whole image**: every mutation loads the full tree and data into memory, applies the change, and rewrites the image in place; writes are not atomic and the full image size is allocated in memory. EROFS rewrite outputs uncompressed flat-plain inodes and refuses images with xattrs or unsupported inode types; ISO rewrite outputs a fresh Rock Ridge + Joliet ISO 9660 filesystem and drops El Torito boot catalogs, UDF, isohybrid MBRs and other non-ISO9660 extensions. See [docs/limitations.md](docs/limitations.md).
 - **qcow2 limits**: refcount tables do not grow; snapshot deletion/rollback is not supported; do not write the same image concurrently with QEMU.
 - **Large files**: use `open()`/`stream()` instead of `read_file()` (which materialises the whole file and refuses files over 1 GiB on some filesystems).
 - **Verification scope**: parsers bounds-check malformed images, but the library does not provide `qemu-img check`-grade integrity checking; writes are validated with external tools and round-trip tests.

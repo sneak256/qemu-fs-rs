@@ -3,10 +3,12 @@
 
 pub mod apfs;
 pub mod erofs;
+pub mod erofs_write;
 pub mod exfat;
 pub mod ext;
 pub mod ext_write;
 pub mod fat;
+pub mod iso9660;
 pub mod mkfs;
 pub mod ntfs;
 pub mod squashfs;
@@ -22,6 +24,7 @@ pub enum FsKind {
     Ext(ext::Ext),
     Ntfs(ntfs::Ntfs),
     Erofs(erofs::Erofs),
+    Iso(iso9660::Iso),
     Squashfs(squashfs::Squashfs),
     Apfs(apfs::Apfs),
     Exfat(exfat::Exfat),
@@ -32,6 +35,18 @@ pub(crate) enum StreamState {
     Ext(ext_write::ExtStream),
     Fat(fat::FatStream),
     Ntfs(ntfs::NtfsStream),
+    Erofs {
+        path: String,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+        data: Vec<u8>,
+    },
+    Iso {
+        path: String,
+        mode: Option<u16>,
+        mtime: Option<u32>,
+        data: Vec<u8>,
+    },
 }
 
 /// Guard for an in-progress streaming write. Feed bounded chunks with
@@ -163,12 +178,20 @@ pub fn detect_with(dev: Arc<dyn BlockDevice>, opts: ext::OpenOptions) -> Result<
         Ok(_) => {}
         Err(e) => note(e),
     }
+    // ISO 9660: volume descriptor at sector 16 (offset 32768), "CD001" at +1.
+    match read_vec(&*dev, 16 * 2048, 6) {
+        Ok(v) if &v[1..6] == b"CD001" => {
+            return Ok(FsKind::Iso(iso9660::Iso::open(dev)?));
+        }
+        Ok(_) => {}
+        Err(e) => note(e),
+    }
     match read_vec(&*dev, 0, 512) {
         Ok(b) if mbr_fat_ok(&b) => return Ok(FsKind::Fat(fat::Fat::open(dev)?)),
         Ok(_) => {}
         Err(e) => note(e),
     }
-    let list = "FAT12/16/32, exFAT, ext2/3/4, NTFS, EROFS, SquashFS, APFS";
+    let list = "FAT12/16/32, exFAT, ext2/3/4, NTFS, EROFS, SquashFS, APFS, ISO 9660";
     match probe_err {
         Some(e) => Err(Error::new(format!(
             "no supported filesystem found (probed for {list}); first probe failed: {e}"
@@ -971,6 +994,7 @@ impl FsKind {
             }
             FsKind::Ntfs(_) => "ntfs",
             FsKind::Erofs(_) => "erofs",
+            FsKind::Iso(_) => "iso9660",
             FsKind::Squashfs(_) => "squashfs",
             FsKind::Apfs(_) => "apfs",
             FsKind::Exfat(_) => "exfat",
@@ -983,6 +1007,7 @@ impl FsKind {
             FsKind::Ext(e) => e.info(),
             FsKind::Ntfs(n) => n.info(),
             FsKind::Erofs(e) => e.info(),
+            FsKind::Iso(i) => i.info(),
             FsKind::Squashfs(e) => e.info(),
             FsKind::Apfs(a) => a.info(),
             FsKind::Exfat(e) => e.info(),
@@ -1055,6 +1080,23 @@ impl FsKind {
                 Ok(v)
             }
             FsKind::Erofs(e) => Ok(e
+                .list(p)?
+                .into_iter()
+                .map(|x| UnifiedEntry {
+                    path: x.path,
+                    name: x.name,
+                    is_dir: x.is_dir,
+                    is_symlink: x.is_symlink,
+                    size: x.size,
+                    mode: x.mode,
+                    inode: x.inode,
+                    inode64: x.inode as u64,
+                    mtime: x.mtime,
+                    link_target: x.link_target,
+                    nlink: None,
+                })
+                .collect()),
+            FsKind::Iso(i) => Ok(i
                 .list(p)?
                 .into_iter()
                 .map(|x| UnifiedEntry {
@@ -1174,6 +1216,7 @@ impl FsKind {
             FsKind::Ext(e) => e.read_range(&real, offset, length),
             FsKind::Ntfs(n) => n.read_range(&real, offset, length),
             FsKind::Erofs(e) => e.read_range(&real, offset, length),
+            FsKind::Iso(i) => i.read_range(&real, offset, length),
             FsKind::Squashfs(e) => e.read_range(&real, offset, length),
             FsKind::Apfs(a) => a.read_range(&real, offset, length),
             FsKind::Exfat(e) => e.read_range(&real, offset, length),
@@ -1187,6 +1230,7 @@ impl FsKind {
             FsKind::Ext(e) => e.read_file(&real),
             FsKind::Ntfs(n) => n.read_file(&real),
             FsKind::Erofs(e) => e.read_file(&real),
+            FsKind::Iso(i) => i.read_file(&real),
             FsKind::Squashfs(e) => e.read_file(&real),
             FsKind::Apfs(a) => a.read_file(&real),
             FsKind::Exfat(e) => e.read_file(&real),
@@ -1283,6 +1327,7 @@ impl FsKind {
             // FAT has no symbolic links: reparse points do not exist there
             FsKind::Fat(_) => Ok(None),
             FsKind::Erofs(e) => Ok(e.stat(path)?.link_target.clone()),
+            FsKind::Iso(i) => Ok(i.stat(path)?.link_target.clone()),
             FsKind::Squashfs(e) => Ok(e.stat_entry(path)?.link_target.clone()),
             FsKind::Apfs(a) => Ok(a.stat_entry(path)?.link_target.clone()),
             FsKind::Exfat(_) => Ok(None),
@@ -1368,6 +1413,22 @@ impl FsKind {
                     nlink: None,
                 })
             }
+            FsKind::Iso(i) => {
+                let x = i.stat(path)?;
+                Ok(UnifiedEntry {
+                    name: x.name,
+                    path: x.path,
+                    is_dir: x.is_dir,
+                    is_symlink: x.is_symlink,
+                    size: x.size,
+                    mode: x.mode,
+                    inode: x.inode,
+                    inode64: x.inode as u64,
+                    mtime: x.mtime,
+                    link_target: x.link_target,
+                    nlink: None,
+                })
+            }
             FsKind::Squashfs(e) => e.stat_entry(path),
             FsKind::Apfs(a) => a.stat_entry(path),
             FsKind::Exfat(e) => e.stat_entry(path),
@@ -1379,7 +1440,8 @@ impl FsKind {
             FsKind::Fat(f) => f.writable(),
             FsKind::Ext(e) => e.writable(),
             FsKind::Ntfs(n) => n.writable(),
-            FsKind::Erofs(_) => false,
+            FsKind::Erofs(e) => e.is_writable(),
+            FsKind::Iso(i) => i.is_writable(),
             FsKind::Squashfs(_) => false,
             FsKind::Apfs(_) => false,
             FsKind::Exfat(_) => false,
@@ -1412,9 +1474,15 @@ impl FsKind {
                 ("xattr", true), ("link", true),
             ],
             FsKind::Erofs(_) => vec![
-                ("read", true), ("write", false), ("create", false), ("mkdir", false),
-                ("remove", false), ("symlink", false), ("chmod", false),
-                ("mtime", false), ("rename", false), ("truncate", false),
+                ("read", true), ("write", true), ("create", true), ("mkdir", true),
+                ("remove", true), ("symlink", true), ("chmod", true),
+                ("mtime", true), ("rename", true), ("truncate", true),
+                ("xattr", false), ("link", false),
+            ],
+            FsKind::Iso(_) => vec![
+                ("read", true), ("write", true), ("create", true), ("mkdir", true),
+                ("remove", true), ("symlink", true), ("chmod", true),
+                ("mtime", true), ("rename", true), ("truncate", true),
                 ("xattr", false), ("link", false),
             ],
             FsKind::Squashfs(_) => vec![
@@ -1494,7 +1562,9 @@ impl FsKind {
             FsKind::Fat(f) => f.create_file(&real, data),
             FsKind::Ext(e) => e.create_file_with(&real, data, mode, mtime),
             FsKind::Ntfs(n) => n.create_file_with(&real, data, mtime),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+            FsKind::Erofs(e) => e.create_file_with(&real, data, mode, mtime),
+            FsKind::Iso(i) => i.create_file_with(&real, data, mode, mtime),
+            FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1531,7 +1601,28 @@ impl FsKind {
             FsKind::Fat(f) => Ok(StreamState::Fat(f.stream_begin(&real)?)),
             FsKind::Ext(e) => Ok(StreamState::Ext(e.stream_begin(&real, mode, mtime)?)),
             FsKind::Ntfs(n) => Ok(StreamState::Ntfs(n.stream_begin(&real, mtime)?)),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => {
+            FsKind::Erofs(e) => {
+                // EROFS writes are whole-image rebuilds; create the empty file
+                // now so abort semantics match ext4/FAT/NTFS, then commit the
+                // buffered content on finish().
+                e.create_file_with(&real, &[], mode, mtime)?;
+                Ok(StreamState::Erofs {
+                    path: real,
+                    mode,
+                    mtime,
+                    data: Vec::new(),
+                })
+            }
+            FsKind::Iso(i) => {
+                i.create_file_with(&real, &[], mode, mtime)?;
+                Ok(StreamState::Iso {
+                    path: real,
+                    mode,
+                    mtime,
+                    data: Vec::new(),
+                })
+            }
+            FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => {
                 Err(Error::new(format!(
                     "{}: filesystem is read-only",
                     self.kind()
@@ -1548,6 +1639,18 @@ impl FsKind {
             (FsKind::Ext(e), StreamState::Ext(st)) => e.stream_write(st, data),
             (FsKind::Fat(f), StreamState::Fat(st)) => f.stream_write(st, data),
             (FsKind::Ntfs(n), StreamState::Ntfs(st)) => n.stream_write(st, data),
+            (FsKind::Erofs(_), StreamState::Erofs { data: buf, .. }) => {
+                buf.try_reserve(data.len())
+                    .map_err(|_| Error::new("erofs: out of memory buffering stream"))?;
+                buf.extend_from_slice(data);
+                Ok(())
+            }
+            (FsKind::Iso(_), StreamState::Iso { data: buf, .. }) => {
+                buf.try_reserve(data.len())
+                    .map_err(|_| Error::new("iso9660: out of memory buffering stream"))?;
+                buf.extend_from_slice(data);
+                Ok(())
+            }
             _ => Err(Error::new("streaming write: state does not match filesystem")),
         }
     }
@@ -1557,6 +1660,12 @@ impl FsKind {
             (FsKind::Ext(e), StreamState::Ext(st)) => e.stream_finish(st),
             (FsKind::Fat(f), StreamState::Fat(st)) => f.stream_finish(st),
             (FsKind::Ntfs(n), StreamState::Ntfs(st)) => n.stream_finish(st),
+            (FsKind::Erofs(e), StreamState::Erofs { path, mode, mtime, data }) => {
+                e.create_file_with(&path, &data, mode, mtime)
+            }
+            (FsKind::Iso(i), StreamState::Iso { path, mode, mtime, data }) => {
+                i.create_file_with(&path, &data, mode, mtime)
+            }
             _ => Err(Error::new("streaming write: state does not match filesystem")),
         }
     }
@@ -1566,6 +1675,11 @@ impl FsKind {
             (FsKind::Ext(e), StreamState::Ext(st)) => e.stream_abort(st),
             (FsKind::Fat(f), StreamState::Fat(st)) => f.stream_abort(st),
             (FsKind::Ntfs(n), StreamState::Ntfs(st)) => n.stream_abort(st),
+            (FsKind::Erofs(_), StreamState::Erofs { .. }) => {
+                // The empty file was created at begin_write; abort keeps it
+                // empty and discards buffered chunks.
+            }
+            (FsKind::Iso(_), StreamState::Iso { .. }) => {}
             _ => {}
         }
     }
@@ -1582,7 +1696,9 @@ impl FsKind {
             FsKind::Fat(f) => f.mkdir(&real),
             FsKind::Ext(e) => e.mkdir_with(&real, mode, mtime),
             FsKind::Ntfs(n) => n.mkdir_with(&real, mtime),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+            FsKind::Erofs(e) => e.mkdir_with(&real, mode, mtime),
+            FsKind::Iso(i) => i.mkdir_with(&real, mode, mtime),
+            FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1647,7 +1763,9 @@ impl FsKind {
                 let real = self.resolve(path, true)?;
                 n.set_meta(&real, mtime)
             }
-            FsKind::Fat(_) | FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Ok(()),
+            FsKind::Erofs(e) => e.set_meta(path, mode, mtime),
+            FsKind::Iso(i) => i.set_meta(path, mode, mtime),
+            FsKind::Fat(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Ok(()),
         }
     }
 
@@ -1666,7 +1784,9 @@ impl FsKind {
             FsKind::Ext(e) => e.symlink_with(&real, target, mode, mtime),
             FsKind::Fat(_) => Err(Error::new("fat: symbolic links are not supported")),
             FsKind::Ntfs(n) => n.symlink_with(&real, target, mtime),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+            FsKind::Erofs(e) => e.symlink_with(&real, target, mode, mtime),
+            FsKind::Iso(i) => i.symlink_with(&real, target, mode, mtime),
+            FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1681,7 +1801,9 @@ impl FsKind {
             FsKind::Fat(f) => f.remove(&real),
             FsKind::Ext(e) => e.remove(&real),
             FsKind::Ntfs(n) => n.remove(&real),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+            FsKind::Erofs(e) => e.remove(&real),
+            FsKind::Iso(i) => i.remove(&real),
+            FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1704,7 +1826,9 @@ impl FsKind {
             FsKind::Ext(e) => e.rename(&sp, &dp),
             FsKind::Ntfs(n) => n.rename(&sp, &dp),
             FsKind::Fat(_) => Err(Error::new("fat: rename is not supported")),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+            FsKind::Erofs(e) => e.rename(&sp, &dp),
+            FsKind::Iso(i) => i.rename(&sp, &dp),
+            FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1716,7 +1840,9 @@ impl FsKind {
         match self {
             FsKind::Ext(e) => e.set_meta(path, Some(mode), None),
             FsKind::Fat(_) | FsKind::Ntfs(_) => Ok(()),
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+            FsKind::Erofs(e) => e.set_meta(path, Some(mode), None),
+            FsKind::Iso(i) => i.set_meta(path, Some(mode), None),
+            FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),
@@ -1732,7 +1858,9 @@ impl FsKind {
                 let real = self.resolve(path, true)?;
                 n.truncate(&real, size)
             }
-            FsKind::Erofs(_) | FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
+            FsKind::Erofs(e) => e.truncate(path, size),
+            FsKind::Iso(i) => i.truncate(path, size),
+            FsKind::Squashfs(_) | FsKind::Apfs(_) | FsKind::Exfat(_) => Err(Error::new(format!(
                 "{}: filesystem is read-only",
                 self.kind()
             ))),

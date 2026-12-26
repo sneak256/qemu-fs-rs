@@ -3736,8 +3736,8 @@ def t_erofs():
     check("erofs multi-block dir", len(many) == 400 and sorted(e.name for e in many)[0] == "f000", len(many))
     check("erofs read-only", fs.writable() is False)
     ecaps = fs.capabilities()
-    check("erofs capability write", ecaps.get("write") is False and
-          ecaps.get("create") is False and ecaps.get("open_writable") is False, str(ecaps))
+    check("erofs capability write", ecaps.get("write") is True and
+          ecaps.get("create") is True and ecaps.get("open_writable") is False, str(ecaps))
     try:
         fs.create("/nope", b"x")
         check("erofs create refused", False, "create succeeded")
@@ -3751,6 +3751,221 @@ def t_erofs():
             check("erofs extract big.bin", f.read() == _erofs_big_bytes())
         link = os.path.join(td, "link")
         check("erofs extract symlink", os.path.islink(link) and os.readlink(link) == "hello.txt")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_erofs_write():
+    """EROFS write path: full file operations with whole-image rebuild."""
+    print("erofs write")
+    td = tempfile.mkdtemp(prefix="qfs_erofs_w_")
+    try:
+        path = os.path.join(td, "erofs.img")
+        q.mkfs(path, "erofs", size=4 << 20, label="ROFS")
+        fs = q.open(path, writable=True).filesystem()
+        check("erofs write kind", fs.kind_name == "erofs", fs.kind_name)
+        check("erofs write writable", fs.writable() is True)
+        caps = fs.capabilities()
+        check("erofs write caps", all(caps.get(op) for op in
+              ("write", "create", "mkdir", "remove", "symlink", "chmod", "mtime", "rename", "truncate"))
+              and not caps.get("xattr") and not caps.get("link"), str(caps))
+        fs.mkdir("/dir")
+        fs.mkdir("/dir/sub")
+        fs.write_file("/hello.txt", b"hello erofs writer\n")
+        big = pattern(9000, b"EROFW")
+        fs.write_file("/dir/big.bin", big)
+        fs.write_file("/empty", b"")
+        fs.write_file("/中文.txt", "你好 EROFS\n".encode("utf-8"))
+        fs.symlink("/link", "hello.txt")
+        fs.set_meta("/hello.txt", 0o640, 1700000000)
+        check("erofs write mode/mtime",
+              fs.stat("/hello.txt").mode & 0o7777 == 0o640 and
+              fs.stat("/hello.txt").mtime_unix == 1700000000,
+              (oct(fs.stat("/hello.txt").mode), fs.stat("/hello.txt").mtime_unix))
+        fs.truncate("/dir/big.bin", 5000)
+        expected_big = big[:5000]
+        fs.write_file("/trunc.txt", b"abcdef")
+        fs.truncate("/trunc.txt", 10)
+        check("erofs truncate grow", fs.read_file("/trunc.txt") == b"abcdef\0\0\0\0")
+        fs.rename("/dir/big.bin", "/dir/renamed.bin")
+        fs.rename("/dir/sub", "/moved")
+        fs.write_file("/dir/over.txt", b"one")
+        fs.write_file("/over_target.txt", b"two")
+        fs.rename("/over_target.txt", "/dir/over.txt")
+        check("erofs rename overwrite", fs.read_file("/dir/over.txt") == b"two")
+        fs.remove("/empty")
+        with fs.open("/stream.bin", "wb") as fh:
+            fh.write(b"A" * 1000)
+            fh.write(b"B" * 3000)
+        wf = fs.open("/abort.bin", "wb")
+        wf.write(b"Z" * 1000)
+        del wf
+        check("erofs abort leaves empty",
+              fs.exists("/abort.bin") and fs.stat("/abort.bin").size == 0)
+        fs.chmod("/hello.txt", 0o600)
+        check("erofs chmod", fs.stat("/hello.txt").mode & 0o7777 == 0o600)
+        del fs
+        fs = q.open(path).filesystem()
+        check("erofs write reopen kind", fs.kind_name == "erofs", fs.kind_name)
+        check("erofs write reopen content", fs.read_file("/hello.txt") == b"hello erofs writer\n")
+        check("erofs write reopen big", fs.read_file("/dir/renamed.bin") == expected_big)
+        check("erofs write unicode", fs.read_file("/中文.txt") == "你好 EROFS\n".encode("utf-8"))
+        check("erofs write link", fs.readlink("/link") == "hello.txt")
+        check("erofs write moved dir", fs.stat("/moved").is_dir)
+        check("erofs write stream", fs.read_file("/stream.bin") == b"A" * 1000 + b"B" * 3000)
+        check("erofs write overwrite", fs.read_file("/dir/over.txt") == b"two")
+        check("erofs write removed", not fs.exists("/empty"))
+        check("erofs write mtime preserved", fs.stat("/hello.txt").mtime_unix == 1700000000,
+              fs.stat("/hello.txt").mtime_unix)
+        check("erofs write read-only handle", fs.writable() is False and fs.capabilities().get("write") is True)
+        try:
+            fs.write_file("/nope", b"x")
+            check("erofs write ro refused", False, "write succeeded")
+        except Exception as exc:
+            check("erofs write ro refused", "read-only" in str(exc), str(exc)[:80])
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t_iso9660():
+    """ISO 9660 read/write: mkfs, full file operations, Rock Ridge + Joliet."""
+    print("iso9660 write")
+    td = tempfile.mkdtemp(prefix="qfs_iso_w_")
+    try:
+        path = os.path.join(td, "test.iso")
+        q.mkfs(path, "iso", size=2 << 20, label="QFSISO")
+        raw = open(path, "rb").read()
+        check("iso mkfs pvd", raw[16 * 2048] == 1 and raw[16 * 2048 + 1:16 * 2048 + 6] == b"CD001")
+        check("iso mkfs joliet svd", raw[17 * 2048] == 2 and raw[17 * 2048 + 1:17 * 2048 + 6] == b"CD001"
+              and raw[17 * 2048 + 88:17 * 2048 + 91] == b"%/E")
+        check("iso mkfs terminator", raw[18 * 2048] == 255)
+        fs = q.open(path, writable=True).filesystem()
+        check("iso kind", fs.kind_name == "iso9660", fs.kind_name)
+        check("iso writable", fs.writable() is True)
+        caps = fs.capabilities()
+        check("iso caps", all(caps.get(op) for op in
+              ("write", "create", "mkdir", "remove", "symlink", "chmod", "mtime", "rename", "truncate"))
+              and not caps.get("xattr") and not caps.get("link"), str(caps))
+        check("iso empty root", fs.ls("/") == [])
+        fs.mkdir("/dir")
+        fs.mkdir("/dir/sub")
+        fs.mkdir("/many")
+        for i in range(55):
+            fs.write_file("/many/file_%02d_with_a_long_name.txt" % i, (b"line %02d\n" % i) * (i + 1))
+        big = pattern(100000, b"ISOBIG")
+        fs.write_file("/dir/sub/big.bin", big)
+        fs.write_file("/hello.txt", b"hello iso writer\n")
+        fs.write_file("/empty", b"")
+        fs.write_file("/中文 名字.txt", "你好 ISO9660\n".encode("utf-8"))
+        fs.symlink("/link", "hello.txt")
+        fs.symlink("/dir/abs-link", "/dir/sub/big.bin")
+        fs.set_meta("/hello.txt", 0o640, 1700000000)
+        check("iso mode/mtime",
+              fs.stat("/hello.txt").mode & 0o7777 == 0o640 and
+              fs.stat("/hello.txt").mtime_unix == 1700000000,
+              (oct(fs.stat("/hello.txt").mode), fs.stat("/hello.txt").mtime_unix))
+        fs.write_file("/trunc.txt", b"abcdef")
+        fs.truncate("/trunc.txt", 10)
+        check("iso truncate grow", fs.read_file("/trunc.txt") == b"abcdef\0\0\0\0")
+        fs.write_file("/del.txt", b"gone")
+        fs.remove("/del.txt")
+        fs.rename("/many/file_00_with_a_long_name.txt", "/many/renamed.txt")
+        fs.write_file("/a.txt", b"one")
+        fs.write_file("/b.txt", b"two")
+        fs.rename("/a.txt", "/b.txt")
+        check("iso rename overwrite", fs.read_file("/b.txt") == b"one")
+        with fs.open("/stream.bin", "wb") as fh:
+            fh.write(b"C" * 1500)
+            fh.write(b"D" * 2500)
+        wf = fs.open("/abort.bin", "wb")
+        wf.write(b"Z" * 500)
+        del wf
+        check("iso abort leaves empty",
+              fs.exists("/abort.bin") and fs.stat("/abort.bin").size == 0)
+        fs.chmod("/hello.txt", 0o600)
+        del fs
+        fs = q.open(path).filesystem()
+        check("iso reopen kind", fs.kind_name == "iso9660", fs.kind_name)
+        check("iso reopen rr", fs.info().get("rock_ridge") == "true", str(fs.info()))
+        check("iso reopen hello", fs.read_file("/hello.txt") == b"hello iso writer\n")
+        check("iso reopen unicode", fs.read_file("/中文 名字.txt") == "你好 ISO9660\n".encode("utf-8"))
+        check("iso reopen big", fs.read_file("/dir/sub/big.bin") == big)
+        check("iso reopen many", len(fs.ls("/many")) == 55 and
+              any(e.name == "renamed.txt" for e in fs.ls("/many")))
+        check("iso reopen link", fs.readlink("/link") == "hello.txt" and
+              fs.readlink("/dir/abs-link") == "/dir/sub/big.bin")
+        check("iso reopen empty", fs.read_file("/empty") == b"")
+        check("iso reopen stream", fs.read_file("/stream.bin") == b"C" * 1500 + b"D" * 2500)
+        check("iso reopen mtime", fs.stat("/hello.txt").mtime_unix == 1700000000,
+              fs.stat("/hello.txt").mtime_unix)
+        check("iso reopened mode", fs.stat("/hello.txt").mode & 0o7777 == 0o600)
+        check("iso ro capabilities", fs.writable() is False and fs.capabilities().get("write") is True)
+        try:
+            fs.write_file("/nope", b"x")
+            check("iso ro refused", False, "write succeeded")
+        except Exception as exc:
+            check("iso ro refused", "read-only" in str(exc), str(exc)[:80])
+        del fs
+
+        # Independent validation with pycdlib when available (not required).
+        try:
+            import pycdlib
+        except Exception:
+            pycdlib = None
+        if pycdlib is not None:
+            iso = pycdlib.PyCdlib()
+            iso.open(path)
+            check("iso pycdlib rr", bool(iso.rock_ridge))
+            check("iso pycdlib joliet", iso.joliet_vd is not None)
+            rr_entries = {}
+            for root, dirs, files in iso.walk(rr_path="/"):
+                for name in list(dirs) + list(files):
+                    p = (root.rstrip("/") + "/" + name) if root != "/" else "/" + name
+                    rr_entries[p] = True
+            check("iso pycdlib tree", "/hello.txt" in rr_entries and "/中文 名字.txt" in rr_entries
+                  and "/dir/abs-link" in rr_entries)
+            out = os.path.join(td, "pycd_big.bin")
+            iso.get_file_from_iso(out, rr_path="/dir/sub/big.bin")
+            check("iso pycdlib big content", open(out, "rb").read() == big)
+            out = os.path.join(td, "pycd_joliet.txt")
+            iso.get_file_from_iso(out, joliet_path="/中文 名字.txt;1")
+            check("iso pycdlib joliet unicode",
+                  open(out, "rb").read() == "你好 ISO9660\n".encode("utf-8"))
+            iso.close()
+
+            # Read and rewrite a pycdlib-generated Rock Ridge + Joliet ISO.
+            ext = os.path.join(td, "external.iso")
+            iso = pycdlib.PyCdlib()
+            iso.new(joliet=3, rock_ridge="1.09", vol_ident="EXT")
+            iso.add_directory(iso_path="/DIR", rr_name="dir", joliet_path="/dir")
+            iso.add_fp(__import__("io").BytesIO(b"external data"), 13, iso_path="/DIR/F.TXT;1",
+                       rr_name="f.txt", joliet_path="/dir/f.txt")
+            iso.add_symlink(symlink_path="/LINK", rr_symlink_name="link", rr_path="/DIR/F.TXT;1",
+                            joliet_path="/link")
+            iso.write(ext)
+            iso.close()
+            fs = q.open(ext, writable=True).filesystem()
+            check("iso external read", fs.read_file("/dir/f.txt") == b"external data" and
+                  fs.readlink("/link") == "/DIR/F.TXT;1")
+            fs.write_file("/added.txt", b"added")
+            del fs
+            fs = q.open(ext).filesystem()
+            check("iso external rewritten", fs.read_file("/added.txt") == b"added")
+            del fs
+            iso = pycdlib.PyCdlib(); iso.open(ext); iso.close()
+
+        # A filesystem written inside a qcow2 container.
+        qcow_src = os.path.join(IMG, "disk.qcow2")
+        if os.path.exists(qcow_src):
+            qcow = os.path.join(td, "iso_in.qcow2")
+            shutil.copyfile(qcow_src, qcow)
+            img = q.open(qcow, writable=True)
+            fs = img.format_fs("iso", label="QCOWISO", force=True)
+            fs.write_file("/in_qcow.txt", b"inside qcow2")
+            del fs; del img
+            fs = q.open(qcow).filesystem()
+            check("iso in qcow2", fs.kind_name == "iso9660" and
+                  fs.read_file("/in_qcow.txt") == b"inside qcow2")
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
@@ -7460,6 +7675,8 @@ def main():
     run(t_probe)
     run(t_ntfs)
     run(t_erofs)
+    run(t_erofs_write)
+    run(t_iso9660)
     run(t_erofs_chunk)
     run(t_writable_guard)
     run(t_qcow2_write)

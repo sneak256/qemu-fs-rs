@@ -42,6 +42,8 @@ pub fn format(dev: &dyn BlockDevice, fstype: &str, opts: &FormatOptions) -> Resu
     }
     match fstype.to_ascii_lowercase().as_str() {
         "ext4" | "ext" => format_ext4(dev, opts),
+        "erofs" => super::erofs_write::format_erofs(dev, opts),
+        "iso" | "iso9660" => super::iso9660::format_iso(dev, opts),
         "fat" => format_fat(dev, opts),
         "fat32" => {
             let mut o = opts.clone();
@@ -59,7 +61,7 @@ pub fn format(dev: &dyn BlockDevice, fstype: &str, opts: &FormatOptions) -> Resu
             format_fat(dev, &o)
         }
         other => Err(Error::new(format!(
-            "mkfs: unknown filesystem {other:?}; supported: ext4, fat, fat12, fat16, fat32"
+            "mkfs: unknown filesystem {other:?}; supported: ext4, erofs, fat, fat12, fat16, fat32, iso9660"
         ))),
     }
 }

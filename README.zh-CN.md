@@ -7,7 +7,7 @@
 
 [English](README.md) | 简体中文
 
-**磁盘镜像文件系统工具**：读取 raw、qcow2、vmdk、vhdx、Android sparse 等 13 种镜像格式；在 raw/qcow2 镜像中读写 ext4、FAT、NTFS，并可从零格式化 ext4/FAT；只读 exFAT、EROFS、SquashFS、APFS；同时支持 MBR/GPT 分区、LVM2 逻辑卷扫描和 Android `super.img` 逻辑分区。提供 Python API 与命令行工具——不需要 root、mount、FUSE，也不需要 qemu-img。写入与格式化仅支持 raw/qcow2，其他容器格式只读。
+**磁盘镜像文件系统工具**：读取 raw、qcow2、vmdk、vhdx、Android sparse 等 13 种镜像格式；在 raw/qcow2 镜像中读写 ext4、FAT、NTFS、EROFS、ISO 9660，并可从零格式化 ext4/FAT/EROFS/ISO 9660；只读 exFAT、SquashFS、APFS；同时支持 MBR/GPT 分区、LVM2 逻辑卷扫描和 Android `super.img` 逻辑分区。提供 Python API 与命令行工具——不需要 root、mount、FUSE，也不需要 qemu-img。写入与格式化仅支持 raw/qcow2，其他容器格式只读。
 
 ![qemu-fs 演示](docs/demo.gif)
 
@@ -39,12 +39,12 @@ b'ro.product.model=Pixel'
 
 - **13 种镜像格式**：raw、qcow2(v2/v3，压缩簇、扩展 L2、backing 链、快照元数据、簇分配 + 引用计数 + COW 写)、qcow(v1)、vmdk(monolithicSparse / streamOptimized / flat)、vdi、vpc(VHD fixed/dynamic)、qed、bochs、cloop、dmg(UDIF)、parallels、vhdx、android_sparse（只读）
 - **分区表**：MBR（含扩展分区链）、GPT（类型名、分区名、GUID）
-- **文件系统读**：FAT12/16/32、exFAT（多段 UTF-16 文件名、upcase 表、FAT 链与 NoFatChain、ValidDataLength，只读）、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、SquashFS 4.0（gzip/xz/lz4/zstd、fragment、稀疏块、符号链接、`user./trusted./security.` xattr 表，只读）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）、APFS（未加密卷：目录、符号链接、xattr、稀疏/多段 extent、多卷容器、带 64 位系统卷 inode 的卷组、sealed 卷、decmpfs 透明压缩；只读）
-- **文件系统写**：FAT、ext4、NTFS 建文件、建目录、覆盖写、删除与重命名；ext4 另支持稀疏截断/扩容、chmod/set_meta、目录跨父级重命名并更新 `..` 与父目录链接数；NTFS 另支持稀疏截断/扩容、硬链接、Windows 符号链接 reparse point、`$STANDARD_INFORMATION`/`$FILE_NAME` mtime 更新、备用数据流（ADS 读写/截断/删除）与扩展属性（`$EA_INFORMATION`/`$EA`，驻留或非驻留）；`fs.open(path, "wb")` 支持分块流式写大文件；`import_tree` / `extract` 与两套 CLI 均按 1 MiB 分块搬运普通文件，ext4 透传权限、mtime 与符号链接，NTFS 透传 mtime 与符号链接，不需要 root、不需要 FUSE
+- **文件系统读**：FAT12/16/32、exFAT（多段 UTF-16 文件名、upcase 表、FAT 链与 NoFatChain、ValidDataLength，只读）、ext2/3/4（extent 树 + 三级间接块 + inline_data）、NTFS（MFT + runlist + 目录 B+ 树 + LZNT1 + ADS + reparse point）、SquashFS 4.0（gzip/xz/lz4/zstd、fragment、稀疏块、符号链接、`user./trusted./security.` xattr 表，只读）、EROFS（flat/inline/chunk、compact/extended inode、LZ4 full/compact 索引、符号链接）、ISO 9660（Rock Ridge 名称/权限/时间戳/符号链接与 Joliet Unicode 名称）、APFS（未加密卷：目录、符号链接、xattr、稀疏/多段 extent、多卷容器、带 64 位系统卷 inode 的卷组、sealed 卷、decmpfs 透明压缩；只读）
+- **文件系统写**：FAT、ext4、NTFS、EROFS、ISO 9660 支持建文件、建目录、覆盖写、删除、重命名、截断、chmod/set_meta 与符号链接（按矩阵标注）；ext4 另支持稀疏截断/扩容、目录跨父级重命名并更新 `..` 与父目录链接数；NTFS 另支持稀疏截断/扩容、硬链接、Windows 符号链接 reparse point、`$STANDARD_INFORMATION`/`$FILE_NAME` mtime 更新、备用数据流（ADS 读写/截断/删除）与扩展属性（`$EA_INFORMATION`/`$EA`，驻留或非驻留）；EROFS 与 ISO 9660 使用整镜像重建写入器：把整棵树读入内存、应用修改后写出全新的未压缩镜像（EROFS 用 64 字节 extended inode；ISO 9660 写 Rock Ridge + Joliet 描述符）——EROFS 的压缩/chunk 布局与 ISO 的启动/UDF 元数据在重写后不会保留；`fs.open(path, "wb")` 支持分块流式写大文件；`import_tree` / `extract` 与两套 CLI 均按 1 MiB 分块搬运普通文件，ext4 透传权限、mtime 与符号链接，NTFS 透传 mtime 与符号链接，不需要 root、不需要 FUSE
 - **Android sparse 与 super**：可读 Android sparse 镜像（RAW/FILL/DONT_CARE/CRC32 chunk，按需虚拟展开，不整盘分配内存）及其 raw 内容；解析 Android `super.img` 的 LP 元数据（v10.0–10.2、主/备份 geometry 与 metadata slot、`_a`/`_b` 槽位后缀、linear/zero extent、group 与 block device），每个逻辑分区都以只读 `BlockDevice` 暴露，并自动探测其中的文件系统——无需先跑 `simg2img` / `lpunpack`（`Image.super_partitions()` / `SuperPartition`）
 - **LVM2 逻辑卷**：从裸 PV 及 MBR/GPT 分区扫描 LVM2 label/MDA 元数据（含环绕 metadata），按 PV UUID 跨盘解析 VG，读取 linear 与单条带（`stripe_count=1`）segment；thin、多条带/RAID 与缺失 PV 会列出但标记 `available=False` 并说明原因。逻辑卷只读（`Image.logical_volumes()` / `LvmVolume`）
 - **写保护**：可写打开用 `flock` 阻止并发 qemu-fs 进程，并用 `fcntl(F_GETLK)` 检测 QEMU / qemu-img 的写锁；`backup=True` 在首次写入时生成稀疏、原子的 `.bak`；只读镜像回放日志自动在临时副本上做
-- **Python 原生 API**；**可从零格式化 ext4 / FAT12 / FAT16 / FAT32**。命令行工具是独立分发包 [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
+- **Python 原生 API**；**可从零格式化 ext4 / FAT12 / FAT16 / FAT32 / EROFS / ISO 9660**。命令行工具是独立分发包 [`qemu-fs-cli`](https://pypi.org/project/qemu-fs-cli/)
 - **Rust 核心，无额外运行时依赖**：Rust + PyO3 绑定；xz/lzma 与 zstd 使用静态链接的 C 编解码库（`lzma-sys`、`zstd-sys`）
 
 ## 安装
@@ -167,7 +167,7 @@ fs.extract("./out", overwrite=True, allow_symlinks=True, preserve=False)
 
 ## 格式化
 
-从零创建文件系统，不依赖 `mke2fs` / `mkfs.fat`，直接写镜像块。新文件只支持 raw；已有 raw/qcow2 也可以原地格式化。
+从零创建文件系统，不依赖 `mke2fs` / `mkfs.fat` / `mkisofs`，直接写镜像块。新文件只支持 raw；已有 raw/qcow2 也可以原地格式化。
 
 ```python
 import qemu_fs
@@ -181,12 +181,14 @@ img = qemu_fs.open("disk.qcow2", writable=True, backup=True)
 fs = img.format_fs("fat32", label="DATA", force=True)
 ```
 
-`ext4` 使用 4096 字节块、extent、filetype、large_file、ext_attr / extra_isize（256 字节 inode、`i_extra_isize=32`，用于承载 xattr），不创建 journal / lost+found / metadata_csum；因此写路径不需要 journal 回放，现有 `ext4` 写入器可以直接维护它。三种目标格式在写自己的结构前都会先清零镜像最前面 4 KiB，避免上一份文件系统的 superblock 签名残留（ext4/EROFS 在 1024，FAT/NTFS/MBR 在 0）——否则 FAT32 的 32 个保留扇区不碰 1024，`detect` 会继续把新卷认成旧的 ext4/EROFS，写入也会落到旧结构里。`fat` 默认按镜像大小选择 FAT12/16/32，也可以显式传 `fat_bits=12/16/32`。格式化是破坏性操作：已有文件系统、分区表、或 raw 开头有非零数据时，不传 `force=True` 会拒绝。
+`ext4` 使用 4096 字节块、extent、filetype、large_file、ext_attr / extra_isize（256 字节 inode、`i_extra_isize=32`，用于承载 xattr），不创建 journal / lost+found / metadata_csum；因此写路径不需要 journal 回放，现有 `ext4` 写入器可以直接维护它。`erofs` 创建 4 KiB 块、未压缩 flat-plain 的 EROFS 卷（重写已有镜像时保持原块大小）；`iso` / `iso9660` 创建 2048 字节扇区、带 Rock Ridge 与 Joliet 描述符的 ISO 9660 卷。格式化会先清零镜像最前面 4 KiB（ext4/EROFS 在 1024，FAT/NTFS/MBR 在 0），避免旧 ext4/EROFS 签名残留。`fat` 默认按镜像大小选择 FAT12/16/32，也可以显式传 `fat_bits=12/16/32`。格式化是破坏性操作：已有文件系统、分区表、或 raw 开头有非零数据时，不传 `force=True` 会拒绝。
 
 ```bash
 qemu-fs mkfs disk.raw ext4 --size 64M --label ROOT
 qemu-fs mkfs disk.raw fat32 --size 64M --label DATA
 qemu-fs mkfs disk.img ext4 --force --label NEW
+qemu-fs mkfs rootfs.erofs erofs --size 64M --label ROOT
+qemu-fs mkfs install.iso iso --size 64M --label INSTALL
 ```
 
 ## API
@@ -311,7 +313,7 @@ python3 examples/qfs_http.py super_sparse.img --super-slot 0
 | parallels | ✅ | ✅ | ✅ | v2/v3 头 | 差异盘不支持 |
 | android_sparse | ✅ | ✅ total/chunks | ✅ | RAW / FILL / DONT_CARE / CRC32 chunk，按需虚拟展开 | 只读封装；内部可以是原始受支持文件系统、带 MBR/GPT 分区的文件系统或原始 Android super LP 元数据（不支持 qcow2 等嵌套磁盘镜像封装） |
 
-分区/文件系统：MBR、GPT、FAT12/16/32、exFAT（只读）、ext2/3/4、NTFS、EROFS、SquashFS、APFS（只读），并支持 LVM2 PV 扫描（裸盘与 MBR/GPT 分区；Linux LVM 类型 GUID `e6d6d379-...`）与 Android super LP 元数据（raw 或 Android sparse；逻辑分区经由 linear/zero extent 只读映射）。LVM2 只映射 linear 与单条带（`stripe_count=1`）segment；thin、`stripe_count>1` 的 striped/RAID 与缺失 PV 会列出并标记 `available=False` 及原因。
+分区/文件系统：MBR、GPT、FAT12/16/32、exFAT（只读）、ext2/3/4、NTFS、EROFS、ISO 9660、SquashFS、APFS（只读），并支持 LVM2 PV 扫描（裸盘与 MBR/GPT 分区；Linux LVM 类型 GUID `e6d6d379-...`）与 Android super LP 元数据（raw 或 Android sparse；逻辑分区经由 linear/zero extent 只读映射）。LVM2 只映射 linear 与单条带（`stripe_count=1`）segment；thin、`stripe_count>1` 的 striped/RAID 与缺失 PV 会列出并标记 `available=False` 及原因。
 
 文件系统读写对照：
 
@@ -321,7 +323,8 @@ python3 examples/qfs_http.py super_sparse.img --super-slot 0
 | exFAT | ✅ | ❌ | ❌ | ❌ | ❌ | 只读；FAT 链与 NoFatChain、upcase 表大小写查找、UTF-16 长文件名、时间戳、ValidDataLength；不支持写入 |
 | ext2/3/4 | ✅ | ✅ | ✅ | ✅ | ✅ | 需 metadata_csum；extent 树 depth 5；htree 目录写入重建为线性；脏卷先做 jbd2 回放；mode/mtime 透传；xattr 可 list/get/set/remove（含外置块）；硬链接；稀疏 truncate/扩容、chmod/set_meta、POSIX 文件/目录 rename |
 | NTFS | ✅ | ✅ | ✅ | ✅ | ✅ | MFT/runlist/`$Bitmap` 写；稀疏截断/扩容（驻留 ↔ 非驻留、补零、尾块清零）；硬链接及按链接项删除/重命名/仅大小写重命名；符号链接 reparse point（`IO_REPARSE_TAG_SYMLINK`，路径解析会跟随，`stat`/`readlink` 可见）；更新 `$STANDARD_INFORMATION` 与全部 `$FILE_NAME` 的 mtime；备用数据流（读写/截断/删除，驻留或非驻留）；EA 写入 `$EA_INFORMATION`/`$EA`（驻留或非驻留，合计 64 KiB，ASCII 名称）；目录索引全程按卷 `$UpCase` 表排序（常驻 `$INDEX_ROOT` 插入、首次 INDX 溢出、重建、查找），索引块大小取自 `$INDEX_ROOT`（64 KiB 簇上的 4 KiB 块），同步 `$MFTMirr`；索引分配上限与其余限制见下文 |
-| EROFS | ✅ | ❌ | ❌ | ❌ | ❌ | flat/inline/chunk、compact/extended inode、LZ4 压缩；只读 |
+| EROFS | ✅ | ✅ | ✅ | ✅ | ✅ | 读：flat/inline/chunk、compact/extended inode、LZ4 压缩；写：整镜像重建为未压缩 flat-plain（64 字节 extended inode），支持建文件/建目录/删除/重命名/截断/chmod/mtime/符号链接；带 xattr 或特殊 inode 类型的镜像拒绝重建；不支持硬链接 |
+| ISO 9660 | ✅ | ✅ | ✅ | ✅ | ✅ | Rock Ridge（名称、权限、mtime、符号链接）+ Joliet Unicode 名称；写：2048 字节扇区整镜像重建，支持建文件/建目录/删除/重命名/截断/chmod/mtime/符号链接；已有 multi-extent/interleaved 文件会拒绝；重写不保留 El Torito/UDF/isohybrid 元数据；不支持硬链接/xattr |
 | SquashFS 4.0 | ✅ | ❌ | ❌ | ❌ | ❌ | gzip/xz/lz4/zstd、fragment、稀疏块、符号链接；只读；完整解析 xattr 表与 xattr-id 表（basic/extended inode、OOL 值），支持 `listxattr`/`getxattr` |
 | APFS | ✅ | ❌ | ❌ | ❌ | ❌ | 未加密卷；多卷挂在 `/` 下、sealed 卷（无节点头 hashed 目录 + file-extent 树 + integrity metadata）、符号链接、xattr（内嵌 + 数据流）、稀疏/多段 extent、decmpfs 压缩（zlib、plain、LZVN/LZFSE、LZBITMAP）；只读；加密卷会列出但不可用；不支持 Fusion 与快照 |
 
@@ -335,7 +338,7 @@ qemu-fs-rs/
 │   ├── partition.rs     # MBR / GPT
 │   ├── lvm.rs           # LVM2 PV/MDA/CRC + 文本 metadata 扫描与 LV 映射
 │   ├── android_super.rs # Android super LP geometry/metadata/extent 与只读分区设备
-│   ├── fs/              # fat.rs、exfat.rs、ext.rs、ext_write.rs、erofs.rs、squashfs.rs、ntfs.rs、apfs.rs、mkfs.rs、mod.rs
+│   ├── fs/              # fat.rs、exfat.rs、ext.rs、ext_write.rs、erofs.rs、erofs_write.rs、iso9660.rs、squashfs.rs、ntfs.rs、apfs.rs、mkfs.rs、mod.rs
 │   ├── py.rs            # PyO3 绑定
 │   ├── bin/qemu-fs.rs   # cargo 版 CLI，与 wheel 版同一套子命令（t_cli_bin 直接测它）
 │   └── lib.rs
@@ -355,7 +358,7 @@ qemu-fs-rs/
 ```bash
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp；exFAT 需 mkfs.exfat（EXFAT_TOOLS）；SquashFS xattr 需 mksquashfs（SQUASHFS_TOOLS）；LVM 夹具为纯 Python 生成
 python3 tests/make_android.py    # 纯 Python 生成 Android sparse/super 夹具
-python3 tests/test_all.py        # 1.10.1 验证环境 1522 passed, 0 failed（5 项 SKIP：缺少 mkntfs 的 ntfs 64k 与 4 项 ntfs-3g 工具检查；fsck.fat/mkfs.exfat/mksquashfs 检查在工具可用时自动追加）
+python3 tests/test_all.py        # 1.11.0 验证环境 1574 passed, 0 failed（5 项 SKIP：缺少 mkntfs 的 ntfs 64k 与 4 项 ntfs-3g 工具检查；fsck.fat/mkfs.exfat/mksquashfs 与可选的 pycdlib 交叉校验在工具可用时自动追加）
 ```
 
 测试覆盖所有镜像格式与文件系统、分区表、写入往返、日志回放、Android sparse/super、LVM2、两套 CLI、Python 异常与 import-tree 回归、模糊测试，以及 `e2fsck`/`fsck.fat`/ntfs-3g 交叉校验；完整逐版本清单见 [CHANGELOG.md](CHANGELOG.md) 与 [tests/test_all.py](tests/test_all.py)。
@@ -381,7 +384,8 @@ python fuzz/atheris_qemu_fs.py fuzz/corpus
 ## 已知限制
 
 - **写入没有崩溃一致性**：没有 journal 或写顺序屏障；修改镜像前请使用 `backup=True` 或自行备份。
-- **只读格式**：exFAT、EROFS、SquashFS、APFS、Android sparse/super 与 LVM2 逻辑卷均为只读。写入和格式化仅支持 raw/qcow2 镜像；格式化（`mkfs`）仅支持 ext4 与 FAT（NTFS 没有格式化实现）。
+- **只读格式**：exFAT、SquashFS、APFS、Android sparse/super 与 LVM2 逻辑卷均为只读。写入和格式化仅支持 raw/qcow2 镜像；格式化（`mkfs`）仅支持 ext4、FAT、EROFS、ISO 9660（NTFS 没有格式化实现）。
+- **EROFS / ISO 9660 写入为整镜像重建**：每次修改都会把整棵树和数据读入内存，应用修改后原地重写整个镜像；并非原子写，内存占用随镜像内容增长。EROFS 重写输出未压缩 flat-plain inode，遇到 xattr 或不支持的 inode 类型会拒绝；ISO 重写输出全新的 Rock Ridge + Joliet ISO 9660 文件系统，不会保留 El Torito 启动目录、UDF、isohybrid MBR 等非 ISO9660 元数据。详见 [docs/limitations.zh-CN.md](docs/limitations.zh-CN.md)。
 - **qcow2 限制**：refcount 表不会扩展；不支持快照删除/回滚；不要与 QEMU 同时写同一镜像。
 - **大文件**：请使用 `open()`/`stream()`，不要用 `read_file()`（会整文件读入内存，部分文件系统对超过 1 GiB 的文件直接报错）。
 - **校验范围**：解析器对损坏镜像做边界检查，但不提供 `qemu-img check` 级别的完整性校验；写入通过外部工具和往返测试验证。

@@ -1,8 +1,8 @@
 [package]
 name = "qemu-fs"
-version = "1.10.1"
+version = "1.11.0"
 edition = "2021"
-description = "Disk image filesystem tool: read 13 image formats and ext4/FAT/NTFS/exFAT/EROFS/SquashFS/APFS filesystems; read/write ext4/FAT/NTFS and format ext4/FAT in raw/qcow2 images; scan LVM2 and Android super logical partitions - no root, no mount, no FUSE"
+description = "Disk image filesystem tool: read 13 image formats and ext4/FAT/NTFS/EROFS/ISO9660/exFAT/SquashFS/APFS filesystems; read/write ext4/FAT/NTFS/EROFS/ISO9660 and format ext4/FAT/EROFS/ISO9660 in raw/qcow2 images; scan LVM2 and Android super logical partitions - no root, no mount, no FUSE"
 documentation = "https://github.com/sneak256/qemu-fs-rs#readme"
 repository = "https://github.com/sneak256/qemu-fs-rs"
 readme = "README.md"

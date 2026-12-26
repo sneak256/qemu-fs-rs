@@ -23,7 +23,7 @@ use std::sync::Arc;
 fn usage() -> ExitCode {
     eprintln!(
         "qemu-fs - read, write and format the filesystems inside disk images\n\
-         (ext4/FAT/exFAT/NTFS/EROFS/SquashFS/APFS in qcow2, raw, vmdk, vhdx, Android sparse; ext4/FAT/NTFS read-write; exFAT/EROFS/SquashFS/APFS read-only; mkfs formats ext4/FAT; LVM2 and Android super partitions; no root, no mount, no FUSE)\n\
+         (ext4/FAT/exFAT/NTFS/EROFS/ISO9660/SquashFS/APFS in qcow2, raw, vmdk, vhdx, Android sparse; ext4/FAT/NTFS/EROFS/ISO9660 read-write; exFAT/SquashFS/APFS read-only; mkfs formats ext4/FAT/EROFS/ISO9660; LVM2 and Android super partitions; no root, no mount, no FUSE)\n\
          \n\
          usage: qemu-fs <command> [args]\n\
          \n\
@@ -68,7 +68,7 @@ fn usage() -> ExitCode {
          \x20 putstream <file:/path> <name> <hostfile>  write a host file to an ADS\n\
          \x20 truncstream <file:/path> <name> <size>  truncate or extend an ADS\n\
          \x20 rmstream <file:/path> <name>     remove a named ADS\n\
-         \x20 mkfs <file> <ext4|fat|fat12|fat16|fat32>  format a raw image\n\
+         \x20 mkfs <file> <ext4|fat|fat12|fat16|fat32|erofs|iso|iso9660>  format a raw image\n\
          \x20   --size N                          size for a new raw image (K/M/G)\n\
          \x20   --label TEXT                      volume label\n\
          \x20   --fat-bits 12|16|32              force FAT type\n\
@@ -1545,7 +1545,7 @@ fn main() -> ExitCode {
             }
             "mkfs" => {
                 if rest.len() < 1 {
-                    return Err("mkfs needs <file> <ext4|fat|fat12|fat16|fat32>".to_string());
+                    return Err("mkfs needs <file> <ext4|fat|fat12|fat16|fat32|erofs|iso|iso9660>".to_string());
                 }
                 let path = &target;
                 let fstype = &rest[0];

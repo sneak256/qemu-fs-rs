@@ -1351,7 +1351,7 @@ impl Image {
         }
     }
 
-    /// Format the whole image as ext4 or FAT. Destructive: an existing
+    /// Format the whole image as ext4, FAT, EROFS or ISO 9660. Destructive: an existing
     /// filesystem or partition table must be acknowledged with force=True.
     #[pyo3(signature = (fstype="ext4", *, label=None, block_size=None, fat_bits=None, force=false))]
     fn format_fs(
