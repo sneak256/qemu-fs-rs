@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "qemu-fs"
 version = "1.10.1"
-description = "Read, write and format disk images (qcow2, raw, vmdk, vhdx, Android sparse), the ext4/FAT/NTFS/exFAT/EROFS/SquashFS/APFS filesystems and Android super logical partitions inside them (exFAT/EROFS/SquashFS/APFS read-only) and LVM2 logical volumes (read-only) - no root, no mount, no FUSE."
+description = "Disk image filesystem tool: read 13 image formats (raw, qcow2, vmdk, vhdx, Android sparse, ...) and ext4/FAT/NTFS/exFAT/EROFS/SquashFS/APFS filesystems; read/write ext4/FAT/NTFS and format ext4/FAT in raw/qcow2 images (other containers and exFAT/EROFS/SquashFS/APFS are read-only); scan LVM2 logical volumes and Android super logical partitions - no root, no mount, no FUSE."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "GPL-2.0-or-later" }
