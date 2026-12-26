@@ -125,7 +125,7 @@ pub struct Entry {
     #[pyo3(get)]
     pub link_target: Option<String>,
     /// Hard link count; `None` when the filesystem does not report one
-    /// (only ext currently does).
+    /// (provided by ext, NTFS and APFS).
     #[pyo3(get)]
     pub nlink: Option<u32>,
 }
@@ -963,7 +963,8 @@ impl Filesystem {
     }
 
     /// Create (or overwrite) a regular file. `mode` is the POSIX permission
-    /// bits to store (e.g. 0o755); only ext currently persists it.
+    /// bits to store (e.g. 0o755); ext, EROFS and ISO 9660 persist it, NTFS
+    /// has no POSIX mode bits, and FAT ignores both mode and mtime.
     #[pyo3(signature = (path, data=None, mode=None, mtime=None))]
     fn create(
         &self,
@@ -997,25 +998,27 @@ impl Filesystem {
     }
 
     /// Rename or move a file/directory. Supports overwrite semantics where
-    /// the filesystem provides them (ext4, NTFS).
+    /// the filesystem provides them (ext4, NTFS, EROFS, ISO 9660).
     fn rename(&self, src: &str, dst: &str) -> PyResult<()> {
         self.fs.rename(src, dst).map_err(err)
     }
 
-    /// Truncate or extend a regular file (ext4 and NTFS; sparse on grow).
+    /// Truncate or extend a regular file (ext4, NTFS, EROFS, ISO 9660;
+    /// sparse on grow for ext4/NTFS).
     fn truncate(&self, path: &str, size: u64) -> PyResult<()> {
         self.fs.truncate(path, size).map_err(err)
     }
 
     /// Set permission bits and/or mtime.  `mode` accepts rwx bits such as
-    /// 0o755 (ext4 only); `mtime` in Unix seconds persists on ext4 and NTFS.
+    /// 0o755 (ext4, EROFS, ISO 9660); `mtime` in Unix seconds persists on
+    /// ext4, NTFS, EROFS and ISO 9660.
     #[pyo3(signature = (path, mode=None, mtime=None))]
     fn set_meta(&self, path: &str, mode: Option<u16>, mtime: Option<u32>) -> PyResult<()> {
         self.fs.set_meta(path, mode, mtime).map_err(err)
     }
 
-    /// Change POSIX permission bits (ext only; a no-op on FAT/NTFS, which
-    /// have no POSIX mode bits).
+    /// Change POSIX permission bits (ext4, EROFS and ISO 9660; a no-op on
+    /// FAT/NTFS, which have no POSIX mode bits).
     fn chmod(&self, path: &str, mode: u16) -> PyResult<()> {
         self.fs.chmod(path, mode).map_err(err)
     }

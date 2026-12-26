@@ -82,6 +82,24 @@ pub fn read_vec(dev: &dyn BlockDevice, offset: u64, len: usize) -> Result<Vec<u8
     Ok(v)
 }
 
+/// Zero-fill a byte range in chunks. Used by whole-image rebuild writers to
+/// scrub deleted data left beyond the new image extent when the underlying
+/// device cannot be shrunk (raw files, qcow2 and other fixed-size containers).
+pub(crate) fn zero_range(dev: &dyn BlockDevice, from: u64, to: u64) -> Result<()> {
+    if from >= to {
+        return Ok(());
+    }
+    const CHUNK: usize = 1 << 20;
+    let zeros = vec![0u8; CHUNK];
+    let mut off = from;
+    while off < to {
+        let n = ((to - off) as usize).min(CHUNK);
+        dev.write_at(&zeros[..n], off)?;
+        off += n as u64;
+    }
+    Ok(())
+}
+
 /// Lazily creates `<path>.bak` on the first write.  Opening an image with
 /// `backup=True` must not copy anything by itself: a sparse 4 GiB disk would
 /// otherwise turn into a dense 4 GiB file before the user asks to modify it.

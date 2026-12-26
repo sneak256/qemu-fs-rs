@@ -370,6 +370,66 @@ impl Qcow2 {
             }
         }
 
+        // Never let allocation hand out clusters that hold qcow2 metadata,
+        // even if a synthetic image's refcount table under-reports them
+        // (tests/images/disk.qcow2 has deliberately minimal refcounts).
+        let mut meta_clusters: Vec<u64> = Vec::new();
+        let mut mark_range = |off: u64, len: u64| {
+            if off == 0 || len == 0 || cluster_size == 0 {
+                return;
+            }
+            let first = off / cluster_size;
+            let last = (off.saturating_add(len - 1)) / cluster_size;
+            if last - first > 1_000_000 {
+                return;
+            }
+            for c in first..=last {
+                if !meta_clusters.contains(&c) {
+                    meta_clusters.push(c);
+                }
+            }
+        };
+        mark_range(0, header_length.max(1) as u64);
+        mark_range(l1_table_offset, l1_size as u64 * 8);
+        mark_range(
+            refcount_table_offset,
+            refcount_table_clusters as u64 * cluster_size,
+        );
+        if refcount_table_clusters > 0
+            && (refcount_table_clusters as u64).saturating_mul(cluster_size) <= 64 << 20
+        {
+            if let Ok(rt) = read_vec(
+                &*dev,
+                refcount_table_offset,
+                (refcount_table_clusters as usize) * (cluster_size as usize),
+            ) {
+                for ent in rt.chunks_exact(8) {
+                    let blk = rd_be64(ent, 0) & L1E_OFFSET_MASK;
+                    if blk != 0 {
+                        mark_range(blk, cluster_size);
+                    }
+                }
+            }
+        }
+        for e in &l1 {
+            if e & L1E_OFFSET_MASK != 0 {
+                mark_range(e & L1E_OFFSET_MASK, cluster_size);
+            }
+        }
+        for snap in &snapshots {
+            mark_range(snap.l1_table_offset, snap.l1_size as u64 * 8);
+            if snap.l1_size > 0 && snap.l1_size < 32 * 1024 * 1024 {
+                if let Ok(sl1) = read_vec(&*dev, snap.l1_table_offset, snap.l1_size as usize * 8) {
+                    for i in 0..snap.l1_size as usize {
+                        let e = rd_be64(&sl1, i * 8);
+                        if e & L1E_OFFSET_MASK != 0 {
+                            mark_range(e & L1E_OFFSET_MASK, cluster_size);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Qcow2 {
             dev,
             version,
@@ -403,7 +463,7 @@ impl Qcow2 {
             rc_entries,
             rc_cache: Mutex::new(HashMap::new()),
             alloc_hint: Mutex::new(0),
-            reserved: Mutex::new(Vec::new()),
+            reserved: Mutex::new(meta_clusters),
         })
     }
 
@@ -762,11 +822,70 @@ impl Qcow2 {
     fn write_cluster_bytes(&self, ci: u64, in_cluster: usize, data: &[u8]) -> Result<()> {
         let cs = self.cluster_size as usize;
         let entry = self.l2_entry_of(ci)?;
+        // Writing a whole cluster of zeros is common (tail scrubbing, sparse
+        // truncation). Store it as a QCOW2 zero cluster instead of allocating
+        // host space or rewriting compressed data.
+        if in_cluster == 0 && data.len() == cs && data.iter().all(|&b| b == 0) {
+            if let Some(e) = entry {
+                if e & OFLAG_ZERO == 0 && e & OFLAG_COMPRESSED == 0 {
+                    let host = e & L2E_OFFSET_MASK;
+                    if host != 0 {
+                        let hc = host / self.cluster_size;
+                        let rc = self.refcount(hc)?;
+                        if rc > 0 {
+                            self.set_refcount(hc, rc - 1, 0)?;
+                        }
+                    }
+                } else if e & OFLAG_COMPRESSED != 0 {
+                    let coffset = e & self.cluster_offset_mask;
+                    let nb_csectors = ((e >> self.csize_shift) & self.csize_mask) + 1;
+                    let csize = nb_csectors * COMPRESSED_SECTOR
+                        - (coffset & (COMPRESSED_SECTOR - 1));
+                    let first = coffset / self.cluster_size;
+                    let last = (coffset + csize - 1) / self.cluster_size;
+                    for hc in first..=last {
+                        if self.reserved.lock().unwrap().contains(&hc) {
+                            continue;
+                        }
+                        let rc = self.refcount(hc)?;
+                        if rc > 0 {
+                            self.set_refcount(hc, rc - 1, 0)?;
+                        }
+                    }
+                }
+            }
+            if entry != Some(OFLAG_ZERO) {
+                self.set_l2_entry(ci, OFLAG_ZERO)?;
+            }
+            return Ok(());
+        }
         if let Some(e) = entry {
             if e & OFLAG_COMPRESSED != 0 {
-                return Err(Error::new(
-                    "qcow2: writing into a compressed cluster is not supported",
-                ));
+                // Copy-on-write into a compressed cluster: inflate the old
+                // cluster, allocate a fresh uncompressed cluster, then release
+                // the host clusters that held the compressed representation.
+                let mut w = vec![0u8; cs];
+                self.read_cluster(ci, &mut w)?;
+                w[in_cluster..in_cluster + data.len()].copy_from_slice(data);
+                let nc = self.alloc_cluster(0)?;
+                self.write_cluster_at(nc * self.cluster_size, &w)?;
+                self.set_l2_entry(ci, nc * self.cluster_size | OFLAG_COPIED)?;
+                let coffset = e & self.cluster_offset_mask;
+                let nb_csectors = ((e >> self.csize_shift) & self.csize_mask) + 1;
+                let csize = nb_csectors * COMPRESSED_SECTOR
+                    - (coffset & (COMPRESSED_SECTOR - 1));
+                let first = coffset / self.cluster_size;
+                let last = (coffset + csize - 1) / self.cluster_size;
+                for hc in first..=last {
+                    if hc == nc || self.reserved.lock().unwrap().contains(&hc) {
+                        continue;
+                    }
+                    let rc = self.refcount(hc)?;
+                    if rc > 0 {
+                        self.set_refcount(hc, rc - 1, 0)?;
+                    }
+                }
+                return Ok(());
             }
         }
         let full = in_cluster == 0 && data.len() == cs;

@@ -122,6 +122,7 @@ fn hotspots(name: &str) -> &'static [(usize, usize)] {
         "fat" => &[(0, 64), (11, 2), (13, 1), (14, 2), (16, 1), (17, 2), (19, 2),
                    (22, 2), (32, 4), (36, 4), (39, 4), (43, 4), (510, 2)],
         "erofs" => &[(0, 64), (1024, 128), (1024 + 4, 4), (1024 + 8, 4)],
+        "iso" => &[(16 * 2048, 190), (16 * 2048 + 128, 4), (21 * 2048, 80)],
         "android-sparse" | "android-sparse-crc" | "erofs-sparse" | "android-super-sparse" => &[(0, 28)],
         "android-super" => &[(4096, 52), (8192, 52), (12288, 256), (12288 + 4096, 256)],
         "squashfs" | "squashfs-nofrag" => &[(0, 96), (32, 8), (64, 32)],
@@ -200,9 +201,49 @@ fn load(path: &str) -> Vec<u8> {
 
 /// Full seeds: a valid image per family. Missing fixtures (sdist installs drop
 /// the big ones) simply shrink the corpus instead of failing the test.
+
+/// Minimal valid ISO 9660 image (PVD + terminator + root directory) for fuzzing.
+fn minimal_iso() -> Vec<u8> {
+    let mut iso = vec![0u8; 32 * 2048];
+    let sec16 = 16 * 2048;
+    iso[sec16] = 1;
+    iso[sec16 + 1..sec16 + 6].copy_from_slice(b"CD001");
+    iso[sec16 + 6] = 1;
+    iso[sec16 + 40..sec16 + 47].copy_from_slice(b"FUZZISO");
+    iso[sec16 + 80..sec16 + 84].copy_from_slice(&32u32.to_le_bytes());
+    iso[sec16 + 84..sec16 + 88].copy_from_slice(&32u32.to_be_bytes());
+    iso[sec16 + 128..sec16 + 130].copy_from_slice(&2048u16.to_le_bytes());
+    iso[sec16 + 130..sec16 + 132].copy_from_slice(&2048u16.to_be_bytes());
+    iso[sec16 + 140..sec16 + 144].copy_from_slice(&19u32.to_le_bytes());
+    iso[sec16 + 148..sec16 + 152].copy_from_slice(&20u32.to_le_bytes());
+    let mut rec = [0u8; 34];
+    rec[0] = 34;
+    rec[2..6].copy_from_slice(&21u32.to_le_bytes());
+    rec[6..10].copy_from_slice(&21u32.to_be_bytes());
+    rec[10..14].copy_from_slice(&2048u32.to_le_bytes());
+    rec[14..18].copy_from_slice(&2048u32.to_be_bytes());
+    rec[18..25].copy_from_slice(&[126, 1, 1, 0, 0, 0, 0]);
+    rec[25] = 2;
+    rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+    rec[30..32].copy_from_slice(&1u16.to_be_bytes());
+    rec[32] = 1;
+    rec[33] = 0;
+    iso[sec16 + 156..sec16 + 190].copy_from_slice(&rec);
+    let sec17 = 17 * 2048;
+    iso[sec17] = 255;
+    iso[sec17 + 1..sec17 + 6].copy_from_slice(b"CD001");
+    iso[sec17 + 6] = 1;
+    let root = 21 * 2048;
+    iso[root..root + 34].copy_from_slice(&rec);
+    let mut dotdot = rec;
+    dotdot[33] = 1;
+    iso[root + 34..root + 68].copy_from_slice(&dotdot);
+    iso
+}
+
 fn seeds() -> Vec<Seed> {
     let base = "tests/images";
-    let mut out = Vec::new();
+    let mut out = vec![Seed { label: "iso", container: Some("raw"), bytes: minimal_iso() }];
     for (file, label, container) in [
         ("disk.qcow2", "qcow2", Some("qcow2")),
         ("disk.qcow", "qcow", Some("qcow")),

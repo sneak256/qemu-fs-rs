@@ -72,7 +72,7 @@ fn usage() -> ExitCode {
          \x20   --size N                          size for a new raw image (K/M/G)\n\
          \x20   --label TEXT                      volume label\n\
          \x20   --fat-bits 12|16|32              force FAT type\n\
-         \x20   --block-size 4096                ext4 block size\n\
+         \x20   --block-size 4096                ext4/erofs block size (4096 only)\n\
          \x20   --force                           overwrite existing filesystem/data\n\
          \n\
          options:\n\

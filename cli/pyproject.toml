@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qemu-fs-cli"
-version = "1.11.0"
+version = "1.11.1"
 description = "Command line front-end for qemu-fs: read 13 image formats (raw, qcow2, vmdk, vhdx, Android sparse, ...) and ext4/FAT/NTFS/EROFS/ISO9660/exFAT/SquashFS/APFS filesystems; read/write ext4/FAT/NTFS/EROFS/ISO9660 and format ext4/FAT/EROFS/ISO9660 in raw/qcow2 images (other containers and exFAT/SquashFS/APFS are read-only); scan LVM2 logical volumes and Android super logical partitions - no root, no mount, no FUSE."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -23,7 +23,7 @@ classifiers = [
   "Operating System :: MacOS",
   "Operating System :: Microsoft :: Windows",
 ]
-dependencies = ["qemu-fs>=1.11.0"]
+dependencies = ["qemu-fs>=1.11.1"]
 
 [project.urls]
 Homepage = "https://github.com/sneak256/qemu-fs-rs"

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.11.1
+
+Patch release fixing all issues confirmed by an independent review of 1.11.0 (no P0 issues were found; one P1, four P2 and ten P3 items). The `v1.11.0` tag and release are unchanged.
+
+- **P1-1 — CLI `mkfs` regains EROFS/ISO**: Python CLI `mkfs` choices, help, summary and `--block-size` help now accept `erofs`, `iso` and `iso9660` (matching `format_fs`), and the Rust CLI `--block-size` help mentions ext4/erofs (4096 only).
+- **P2-1 — ISO SUSP CE parsing**: the continuation-area length is read from the correct offset (`e[20..24]`), external Rock Ridge names are no longer truncated at 179 characters, and malformed CE entries with little/big-endian mismatch, out-of-bounds extents, or an oversized length are rejected with explicit errors.
+- **P2-2 — whole-image rebuild tail and capacity**: ISO and EROFS rebuilds zero-fill the unused tail up to the original device size (deleted/shrunk data no longer remains readable); ISO `mkfs` rejects images too small for the initial volume and `mkfs`/writes keep PVD `volume space size`, `blocks`, and live/reopened `info()` consistent. qcow2 backing stores received a zero-cluster fast path (`OFLAG_ZERO`) and metadata-cluster reservation at open, so tail zeroing is safe and does not trigger compressed-cluster COW corruption.
+- **P2-3 — docs and docstrings**: `src/py.rs` docstrings, README/README.zh-CN and `docs/limitations*.md` now describe EROFS/ISO 9660 write capabilities accurately (including 32-bit uid/gid and mtime_nsec preservation, 4096-byte EROFS write blocks, 2048-byte ISO logical blocks, tail scrubbing, and remaining limits).
+- **P2-4 — installed artifacts**: `qemu-fs` and `qemu-fs-cli` are rebuilt at 1.11.1, with matching `dist/` and `dist-cli/` wheels/sdists, `importlib.metadata` versions, `METADATA`, `RECORD`, and installed `cli.py`.
+- **P3 fixes — EROFS/ISO**: EROFS `mkfs` and rewrite accept only 4096-byte blocks (others fail clearly while remaining readable); EROFS rewrite preserves uid/gid (32-bit extended-inode IDs) and mtime_nsec, setting `feature_compat` `0x2`; ISO read validates PVD logical block size (fields 128–131 LE/BE) and rejects non-2048 values; ISO `strip_version` no longer removes a legitimate trailing dot from Joliet names; Joliet truncation never splits a UTF-16 surrogate pair; ISO SL continuation entries (`flags & 0x01`) no longer contribute path text; `rename(path, path)` is a no-op for both ISO and EROFS.
+- **Tests**: new `t_erofs_iso_regressions` covers all the items above (CLI and Rust-binary `mkfs erofs/iso/iso9660`, malformed CE and PVD block-size errors, non-2048 logical blocks rejected, tiny ISO `mkfs` rejection, Joliet surrogate/trailing-dot cases, SL continue flag, ISO/EROFS rename no-op, uid/gid/mtime_nsec and `feature_compat`, tail scrubbing, capacity/reopen consistency; plus existing `t_erofs_write`, `t_iso9660`, `t_qcow2_write`). `tests/fuzz_malformed.rs` gained an ISO seed, and ISO SL continuation has a Rust unit test. Full verification: `python3 tests/test_all.py` → `1603 passed, 0 failed` (5 SKIPs: `ntfs 64k (no mkntfs)` and 4 ntfs-3g tool checks); `cargo check --offline` clean; `cargo test --release --offline` → 13 unit tests, `fuzz_malformed` and doc-test all pass.
+
 ## 1.11.0
 
 Feature release: writable EROFS and ISO 9660 support. The `v1.10.1` and earlier tags and releases are unchanged.

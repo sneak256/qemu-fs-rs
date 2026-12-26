@@ -26,6 +26,7 @@ const NULL_ADDR: u32 = 0xFFFF_FFFF;
 const FT_REG: u8 = 1;
 const FT_DIR: u8 = 2;
 const FT_SYMLINK: u8 = 7;
+const FEATURE_COMPAT_MTIME: u32 = 0x2;
 
 #[derive(Clone, Debug)]
 enum Kind {
@@ -41,6 +42,9 @@ struct Node {
     kind: Kind,
     mode: u16,
     mtime: u64,
+    uid: u32,
+    gid: u32,
+    mtime_nsec: u32,
     data: Vec<u8>,
     children: BTreeMap<String, Node>,
 }
@@ -52,6 +56,9 @@ impl Node {
             kind: Kind::Dir,
             mode: S_IFDIR | 0o755,
             mtime,
+            uid: 0,
+            gid: 0,
+            mtime_nsec: 0,
             data: Vec::new(),
             children: BTreeMap::new(),
         }
@@ -117,6 +124,9 @@ fn load_node(fs: &Erofs, path: &str, st: &ErofsEntry) -> Result<Node> {
         kind: kind.clone(),
         mode: st.mode,
         mtime: st.mtime,
+        uid: st.uid,
+        gid: st.gid,
+        mtime_nsec: st.mtime_nsec,
         data: Vec::new(),
         children: BTreeMap::new(),
     };
@@ -203,12 +213,16 @@ impl Erofs {
             if dir.children.get(&name).map_or(false, |n| n.is_dir()) {
                 return Err(Error::new(format!("erofs: {path} is a directory")));
             }
-            let existing_mode = dir.children.get(&name).map(|n| n.mode);
+            let existing = dir.children.get(&name).map(|n| (n.mode, n.uid, n.gid));
+            let existing_mode = existing.map(|(m, _, _)| m);
             let node = Node {
                 name: name.clone(),
                 kind: Kind::File,
                 mode: new_file_mode(mode, existing_mode),
                 mtime: mtime.map(|m| m as u64).unwrap_or_else(now_secs),
+                uid: existing.map(|(_, u, _)| u).unwrap_or(0),
+                gid: existing.map(|(_, _, g)| g).unwrap_or(0),
+                mtime_nsec: 0,
                 data: data.to_vec(),
                 children: BTreeMap::new(),
             };
@@ -254,6 +268,9 @@ impl Erofs {
     pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
         let (sparents, sname) = split_parent(src)?;
         let (dparents, dname) = split_parent(dst)?;
+        if sparents == dparents && sname == dname {
+            return Ok(());
+        }
         if dparents.len() >= sparents.len()
             && dparents[..sparents.len()] == sparents[..]
             && dparents.get(sparents.len()).map(|s| *s == sname).unwrap_or(false)
@@ -338,6 +355,9 @@ impl Erofs {
                 kind: Kind::Symlink,
                 mode: S_IFLNK | bits,
                 mtime: mtime.map(|m| m as u64).unwrap_or_else(now_secs),
+                uid: 0,
+                gid: 0,
+                mtime_nsec: 0,
                 data: target.as_bytes().to_vec(),
                 children: BTreeMap::new(),
             };
@@ -377,9 +397,9 @@ impl Erofs {
 
     fn write_tree(&self, root: &Node) -> Result<()> {
         let bs = self.block_size as u64;
-        if bs < 512 || bs % 512 != 0 {
+        if bs != 4096 {
             return Err(Error::new(format!(
-                "erofs: cannot write with unsupported block size {bs}"
+                "erofs: writing images with block size {bs} is unsupported (only 4096-byte blocks can be written)"
             )));
         }
         let buf = encode_erofs(root, bs, self, None)?;
@@ -388,6 +408,12 @@ impl Erofs {
             self.dev.ensure_len(needed)?;
         }
         self.dev.write_at(&buf, 0)?;
+        // Scrub deleted file data left beyond the new image extent; fixed-size
+        // containers cannot be truncated safely.
+        let final_size = self.dev.size().max(needed);
+        if final_size > needed {
+            zero_range(self.dev.as_ref(), needed, final_size)?;
+        }
         // Refresh cached superblock fields exposed through info().
         let sb = &buf[SUPER_OFFSET as usize..SUPER_OFFSET as usize + 128];
         self.blocks.store(rd_le32(sb, 0x24), Ordering::Relaxed);
@@ -396,7 +422,7 @@ impl Erofs {
         self.build_time.store(rd_le64(sb, 0x18), Ordering::Relaxed);
         self.build_time_nsec.store(rd_le32(sb, 0x20), Ordering::Relaxed);
         self.feature_incompat.store(0, Ordering::Relaxed);
-        self.feature_compat.store(0, Ordering::Relaxed);
+        self.feature_compat.store(FEATURE_COMPAT_MTIME, Ordering::Relaxed);
         self.zero_padding.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -542,7 +568,7 @@ fn encode_erofs(
     let sb = &mut buf[SUPER_OFFSET as usize..SUPER_OFFSET as usize + 128];
     wr_le32(sb, 0x00, EROFS_MAGIC);
     wr_le32(sb, 0x04, 0);
-    wr_le32(sb, 0x08, 0); // feature_compat: no checksum / extra fields
+    wr_le32(sb, 0x08, FEATURE_COMPAT_MTIME); // per-inode mtime is present
     sb[0x0c] = bs.trailing_zeros() as u8;
     sb[0x0d] = 0;
     wr_le16(sb, 0x0e, ROOT_NID as u16);
@@ -578,10 +604,10 @@ fn encode_erofs(
         wr_le64(ino, 0x08, size);
         wr_le32(ino, 0x10, f.blkaddr);
         wr_le32(ino, 0x14, f.nid as u32);
-        wr_le32(ino, 0x18, 0);
-        wr_le32(ino, 0x1c, 0);
+        wr_le32(ino, 0x18, f.node.uid);
+        wr_le32(ino, 0x1c, f.node.gid);
         wr_le64(ino, 0x20, f.node.mtime);
-        wr_le32(ino, 0x28, 0);
+        wr_le32(ino, 0x28, f.node.mtime_nsec);
         let nlink = if matches!(f.node.kind, Kind::Dir) {
             2 + f.node.children.values().filter(|c| c.is_dir()).count() as u32
         } else {
@@ -609,11 +635,13 @@ pub(crate) fn format_erofs(dev: &dyn BlockDevice, opts: &FormatOptions) -> Resul
     if !dev.writable() {
         return Err(Error::new("mkfs: image is read-only; open with writable=True"));
     }
-    let bs = if opts.block_size.is_power_of_two() && (512..=65536).contains(&opts.block_size) {
-        opts.block_size as u64
-    } else {
-        4096
-    };
+    if opts.block_size != 0 && opts.block_size != 4096 {
+        return Err(Error::new(format!(
+            "mkfs: EROFS write support requires 4096-byte blocks (got {})",
+            opts.block_size
+        )));
+    }
+    let bs = 4096u64;
     if dev.size() < 2048 || dev.size() < bs {
         return Err(Error::new("mkfs: image is too small for an EROFS filesystem"));
     }
@@ -654,6 +682,10 @@ pub(crate) fn format_erofs(dev: &dyn BlockDevice, opts: &FormatOptions) -> Resul
     let mut buf = buf;
     wr_le32(&mut buf[SUPER_OFFSET as usize..], 0x24, total);
     dev.write_at(&buf, 0)?;
+    let used = buf.len() as u64;
+    if dev.size() > used {
+        zero_range(dev, used, dev.size())?;
+    }
     Ok(())
 }
 

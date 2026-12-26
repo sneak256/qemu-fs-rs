@@ -55,6 +55,7 @@ struct ParsedRr {
 }
 
 fn rd_u32le(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
+fn rd_u32be(b: &[u8]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
@@ -139,13 +140,18 @@ fn su_offset(rec: &[u8]) -> Option<usize> {
     if o < rec.len() { Some(o) } else { None }
 }
 
-fn strip_version(mut s: String) -> String {
+fn strip_version(mut s: String, trim_trailing_dot: bool) -> String {
     if let Some(i) = s.rfind(';') {
         if i + 1 < s.len() && s[i + 1..].bytes().all(|b| b.is_ascii_digit()) {
             s.truncate(i);
         }
     }
-    while s.ends_with('.') { s.pop(); }
+    // Plain ISO 9660 identifiers use a trailing '.' as the extension
+    // separator ("README.;1"); Joliet stores real Unicode names, where a
+    // trailing dot can be part of the name and must be preserved.
+    if trim_trailing_dot {
+        while s.ends_with('.') { s.pop(); }
+    }
     s
 }
 
@@ -166,14 +172,14 @@ fn parse_sl_into(e: &[u8], out: &mut String) {
         let len = e[i + 1] as usize;
         if i + 2 + len > e.len() { break; }
         let data = &e[i + 2..i + 2 + len];
-        if flags & 0x08 != 0 {
+        if flags & 0x01 != 0 {
+            // Continuation component: carries no path text.
+        } else if flags & 0x08 != 0 {
             if !out.starts_with('/') { out.insert(0, '/'); }
         } else if flags & 0x04 != 0 {
             if out.is_empty() || out.ends_with('/') { out.push_str(".."); } else { out.push_str("/.."); }
         } else if flags & 0x02 != 0 {
             if out.is_empty() || out.ends_with('/') { out.push('.'); } else { out.push_str("/."); }
-        } else if flags & 0x01 != 0 {
-            out.push_str(&String::from_utf8_lossy(data));
         } else {
             let c = String::from_utf8_lossy(data);
             if out.is_empty() {
@@ -221,12 +227,32 @@ fn parse_susp_region(region: &[u8], out: &mut ParsedRr, depth: u8, dev: &dyn Blo
                 parse_sl_into(e, cur);
             }
             b"CE" if len >= 28 && depth < 4 => {
-                let bl = rd_u32le(&e[4..8]) as u64;
-                let coff = rd_u32le(&e[12..16]) as u64;
-                let clen = rd_u32le(&e[16..20]) as usize;
-                if clen > 0 && clen <= 1 << 20 {
+                let bl = rd_u32le(&e[4..8]);
+                let bl_be = rd_u32be(&e[8..12]);
+                let coff = rd_u32le(&e[12..16]);
+                let coff_be = rd_u32be(&e[16..20]);
+                let clen = rd_u32le(&e[20..24]);
+                let clen_be = rd_u32be(&e[24..28]);
+                if bl != bl_be || coff != coff_be || clen != clen_be {
+                    return Err(Error::new("iso9660: inconsistent SUSP CE field"));
+                }
+                let clen = clen as usize;
+                if clen > 0 {
+                    if clen > 1 << 20 {
+                        return Err(Error::new("iso9660: SUSP CE continuation area is too large"));
+                    }
+                    let off = (bl as u64)
+                        .checked_mul(SECTOR as u64)
+                        .and_then(|v| v.checked_add(coff as u64))
+                        .ok_or_else(|| Error::new("iso9660: SUSP CE continuation offset overflows"))?;
+                    let end = off
+                        .checked_add(clen as u64)
+                        .ok_or_else(|| Error::new("iso9660: SUSP CE continuation length overflows"))?;
+                    if end > dev.size() {
+                        return Err(Error::new("iso9660: SUSP CE continuation area is outside the image"));
+                    }
                     let mut buf = vec![0u8; clen];
-                    dev.read_at(&mut buf, bl * SECTOR as u64 + coff)?;
+                    dev.read_at(&mut buf, off)?;
                     parse_susp_region(&buf, out, depth + 1, dev)?;
                 }
             }
@@ -263,6 +289,16 @@ impl Iso {
         dev.read_at(&mut sec16, 16 * SECTOR as u64)?;
         if &sec16[1..6] != b"CD001" || sec16[0] != 1 {
             return Err(Error::new("iso9660: missing primary volume descriptor at sector 16"));
+        }
+        let lbs_le = u16::from_le_bytes([sec16[128], sec16[129]]) as u32;
+        let lbs_be = u16::from_be_bytes([sec16[130], sec16[131]]) as u32;
+        if lbs_le != lbs_be {
+            return Err(Error::new("iso9660: inconsistent logical block size field"));
+        }
+        if lbs_le != SECTOR as u32 {
+            return Err(Error::new(format!(
+                "iso9660: unsupported logical block size {lbs_le} (only 2048-byte sectors are supported)"
+            )));
         }
         let volume_id = String::from_utf8_lossy(&sec16[40..72]).trim_end_matches([' ', '\0']).to_string();
         let (pvd_lba, pvd_size) = parse_root_record(&sec16[156..190])?;
@@ -345,9 +381,9 @@ impl Iso {
         let name = if rr_mode && !rr.name.is_empty() {
             String::from_utf8_lossy(&rr.name).to_string()
         } else if joliet_mode {
-            strip_version(decode_ucs2(id))
+            strip_version(decode_ucs2(id), false)
         } else {
-            strip_version(String::from_utf8_lossy(id).to_string())
+            strip_version(String::from_utf8_lossy(id).to_string(), true)
         };
         if name.is_empty() || name.contains('/') {
             return Err(Error::new("iso9660: invalid entry name"));
@@ -624,6 +660,9 @@ impl Iso {
     pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
         let (sparents, sname) = split_parent(src)?;
         let (dparents, dname) = split_parent(dst)?;
+        if sparents == dparents && sname == dname {
+            return Ok(());
+        }
         if dparents.len() >= sparents.len() && dparents[..sparents.len()] == sparents[..]
             && dparents.get(sparents.len()).map(|s| *s == sname).unwrap_or(false) {
             return Err(Error::new(format!("iso9660: cannot move {src} into its own subtree")));
@@ -703,18 +742,26 @@ impl Iso {
     }
 
     fn write_tree(&self, root: &Node) -> Result<()> {
-        let dev_sectors = self.dev.size().div_ceil(SECTOR as u64) as u32;
+        let old_size = self.dev.size();
+        let dev_sectors = old_size.div_ceil(SECTOR as u64) as u32;
         let (buf, root_lba, root_size) = encode_iso(root, &self.volume_id, dev_sectors)?;
-        if self.dev.size() < buf.len() as u64 {
-            self.dev.ensure_len(buf.len() as u64)?;
+        let final_size = (buf.len() as u64).max(old_size);
+        if final_size > old_size {
+            self.dev.ensure_len(final_size)?;
         }
         self.dev.write_at(&buf, 0)?;
+        // Scrub deleted file data left beyond the new image extent (the device
+        // may be a fixed-size container such as qcow2, so zero instead of
+        // relying on truncate).
+        if final_size > buf.len() as u64 {
+            zero_range(self.dev.as_ref(), buf.len() as u64, final_size)?;
+        }
         self.root_lba.store(root_lba, Ordering::Relaxed);
         self.root_size.store(root_size, Ordering::Relaxed);
         self.rr.store(true, Ordering::Relaxed);
         self.joliet.store(false, Ordering::Relaxed);
         self.has_joliet.store(true, Ordering::Relaxed);
-        self.blocks.store((buf.len() / SECTOR) as u32, Ordering::Relaxed);
+        self.blocks.store(final_size.div_ceil(SECTOR as u64) as u32, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -773,10 +820,21 @@ fn make_pvd_name(name: &str, is_dir: bool, used: &mut HashSet<String>) -> String
     format!("{n};1")
 }
 
+fn truncate_utf16(mut units: Vec<u16>, max: usize) -> Vec<u16> {
+    if units.len() > max {
+        units.truncate(max);
+        // Never leave a lone high surrogate after cutting a surrogate pair.
+        if units.last().map_or(false, |&u| (0xD800..=0xDBFF).contains(&u)) {
+            units.pop();
+        }
+    }
+    units
+}
+
 fn make_joliet_name(name: &str, is_dir: bool) -> Vec<u8> {
     let mut units: Vec<u16> = name.encode_utf16().collect();
     let max = if is_dir { 64 } else { 62 };
-    units.truncate(max);
+    units = truncate_utf16(units, max);
     if units.is_empty() { units = "FILE".encode_utf16().collect(); }
     if !is_dir { units.extend(";1".encode_utf16()); }
     let mut out = Vec::with_capacity(units.len() * 2);
@@ -999,7 +1057,7 @@ fn root_record(lba: u32, size: u64, mtime: u64) -> Result<[u8; 34]> {
 fn joliet_pad_id(s: &str, bytes: usize) -> Vec<u8> {
     let mut units: Vec<u16> = s.encode_utf16().collect();
     let cap = bytes / 2;
-    units.truncate(cap);
+    units = truncate_utf16(units, cap);
     let mut out = Vec::with_capacity(bytes);
     for u in units { out.extend_from_slice(&u.to_be_bytes()); }
     out.resize(bytes, 0);
@@ -1231,8 +1289,34 @@ pub(crate) fn format_iso(dev: &dyn BlockDevice, opts: &FormatOptions) -> Result<
     let dev_sectors = dev.size().div_ceil(SECTOR as u64) as u32;
     let (buf, _rl, _rs) = encode_iso(&root, &label, dev_sectors)?;
     if dev.size() < buf.len() as u64 {
-        dev.ensure_len(buf.len() as u64)?;
+        return Err(Error::new(format!(
+            "mkfs: image is too small for an ISO 9660 filesystem (need at least {} bytes)",
+            buf.len()
+        )));
     }
     dev.write_at(&buf, 0)?;
+    let used = buf.len() as u64;
+    if dev.size() > used {
+        zero_range(dev, used, dev.size())?;
+    }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sl_continuation_flag_has_no_path_text() {
+        let mut e = vec![b'S', b'L', 1, 1, 0];
+        // Continuation component (bit 0) carrying placeholder data.
+        e.extend_from_slice(&[0x01, 3, b'a', b'b', b'c']);
+        // A normal component after it.
+        e.extend_from_slice(&[0x00, 6, b't', b'a', b'r', b'g', b'e', b't']);
+        e[2] = e.len() as u8;
+        let mut out = String::new();
+        parse_sl_into(&e, &mut out);
+        assert_eq!(out, "target");
+    }
 }

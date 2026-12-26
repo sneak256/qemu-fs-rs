@@ -91,6 +91,9 @@ pub struct ErofsEntry {
     pub link_target: Option<String>,
     /// Full 64-bit node id; `inode` above is only the public 32-bit view.
     pub(crate) nid: u64,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mtime_nsec: u32,
 }
 
 struct Inode {
@@ -105,6 +108,9 @@ struct Inode {
     chunkformat: u16,
     chunkbits: u32,
     mtime: u64,
+    uid: u32,
+    gid: u32,
+    mtime_nsec: u32,
     z_advise: u16,
     z_algorithm: [u8; 2],
     z_clusterbits: u32,
@@ -245,11 +251,20 @@ impl Erofs {
             12 + 4 * (xattr_icount - 1)
         };
         let mode = rd_le16(&raw, 0x04);
-        let (size, mtime) = if version == 0 {
+        let (size, mtime, mtime_nsec) = if version == 0 {
             // erofs_read_inode(): compact inodes inherit the build time.
-            (rd_le32(&raw, 0x08) as u64, self.build_time.load(Ordering::Relaxed))
+            (
+                rd_le32(&raw, 0x08) as u64,
+                self.build_time.load(Ordering::Relaxed),
+                0,
+            )
         } else {
-            (rd_le64(&raw, 0x08), rd_le64(&raw, 0x20))
+            (rd_le64(&raw, 0x08), rd_le64(&raw, 0x20), rd_le32(&raw, 0x28))
+        };
+        let (uid, gid) = if version == 0 {
+            (rd_le16(&raw, 0x18) as u32, rd_le16(&raw, 0x1a) as u32)
+        } else {
+            (rd_le32(&raw, 0x18), rd_le32(&raw, 0x1c))
         };
         let dev_size = self.dev.size();
         // Chunk-based and compressed files may be logically larger than the
@@ -365,6 +380,9 @@ impl Erofs {
             chunkformat,
             chunkbits,
             mtime,
+            uid,
+            gid,
+            mtime_nsec,
             z_advise,
             z_algorithm,
             z_clusterbits,
@@ -1224,6 +1242,9 @@ impl Erofs {
                     inode: nid as u32,
                     mtime: child.mtime,
                     nid,
+                    uid: child.uid,
+                    gid: child.gid,
+                    mtime_nsec: child.mtime_nsec,
                     link_target: if is_symlink {
                         Some(self.symlink_target(&child)?)
                     } else {
@@ -1271,6 +1292,9 @@ impl Erofs {
             inode: ino.nid as u32,
             mtime: ino.mtime,
             nid: ino.nid,
+            uid: ino.uid,
+            gid: ino.gid,
+            mtime_nsec: ino.mtime_nsec,
             link_target: if t == "symlink" {
                 Some(self.symlink_target(&ino)?)
             } else {

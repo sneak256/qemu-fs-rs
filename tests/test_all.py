@@ -3970,6 +3970,242 @@ def t_iso9660():
         shutil.rmtree(td, ignore_errors=True)
 
 
+
+def t_erofs_iso_regressions():
+    """Regression checks from the independent review of v1.11.0."""
+    print("erofs/iso regressions")
+    td = tempfile.mkdtemp(prefix="qfs_ei_reg_")
+    try:
+        # EROFS: only 4096-byte blocks are writable.
+        ep = os.path.join(td, "blocksize.img")
+        try:
+            q.mkfs(ep, "erofs", size=1 << 20, block_size=2048)
+            check("erofs non-4096 mkfs rejected", False, "mkfs succeeded")
+        except Exception as exc:
+            check("erofs non-4096 mkfs rejected", "4096" in str(exc), str(exc)[:120])
+
+        # EROFS: unused tail is scrubbed, live info blocks stay device-sized,
+        # rename(path, path) is a no-op on directories.
+        ep = os.path.join(td, "tail.img")
+        q.mkfs(ep, "erofs", size=16 << 20, label="ROFS")
+        fs = q.open(ep, writable=True).filesystem()
+        check("erofs initial blocks", int(fs.info()["blocks"]) == 4096, fs.info().get("blocks"))
+        fs.mkdir("/d")
+        fs.write_file("/d/f", b"x")
+        try:
+            fs.rename("/d", "/d")
+            check("erofs rename same dir noop", fs.exists("/d/f"))
+        except Exception as exc:
+            check("erofs rename same dir noop", False, str(exc)[:120])
+        marker = b"PAYLOADMARKER_0123456789_ABCDEF"
+        fs.write_file("/big.bin", marker * 80000)
+        check("erofs big written", fs.read_file("/big.bin") == marker * 80000)
+        fs.remove("/big.bin")
+        check("erofs blocks stay device-sized after remove",
+              int(fs.info()["blocks"]) == 4096, fs.info().get("blocks"))
+        del fs
+        raw = open(ep, "rb").read()
+        check("erofs deleted data scrubbed", marker not in raw and len(raw) == 16 << 20,
+              (marker in raw, len(raw)))
+        fs = q.open(ep).filesystem()
+        check("erofs reopen blocks", int(fs.info()["blocks"]) == 4096, fs.info().get("blocks"))
+        check("erofs tail remove persisted", fs.exists("/d/f") and not fs.exists("/big.bin"))
+        del fs
+
+        # EROFS: uid/gid and mtime_nsec survive a rebuild.
+        ep = os.path.join(td, "meta.img")
+        q.mkfs(ep, "erofs", size=1 << 20, label="META")
+        with open(ep, "r+b") as fh:
+            fh.seek(1152 + 0x18)
+            fh.write(struct.pack("<II", 123456, 789012))
+            fh.seek(1152 + 0x28)
+            fh.write(struct.pack("<I", 999))
+        fs = q.open(ep, writable=True).filesystem()
+        fs.write_file("/a.txt", b"a")
+        del fs
+        raw = open(ep, "rb").read()
+        uid, gid = struct.unpack_from("<II", raw, 1152 + 0x18)
+        nsec = struct.unpack_from("<I", raw, 1152 + 0x28)[0]
+        compat = struct.unpack_from("<I", raw, 1024 + 0x08)[0]
+        check("erofs uid/gid/nsec preserved", (uid, gid, nsec) == (123456, 789012, 999),
+              (uid, gid, nsec))
+        check("erofs mtime compat flag set", compat & 0x2 == 0x2, hex(compat))
+
+        # ISO: tail scrub, PVD capacity, live/reopen info blocks, rename no-op.
+        ip = os.path.join(td, "tail.iso")
+        q.mkfs(ip, "iso", size=4 << 20, label="TAILISO")
+        fs = q.open(ip, writable=True).filesystem()
+        fs.mkdir("/d")
+        fs.write_file("/d/f", b"x")
+        try:
+            fs.rename("/d", "/d")
+            check("iso rename same dir noop", fs.exists("/d/f"))
+        except Exception as exc:
+            check("iso rename same dir noop", False, str(exc)[:120])
+        fs.write_file("/big.bin", marker * 10000)
+        fs.remove("/big.bin")
+        check("iso blocks stay device-sized after remove",
+              int(fs.info()["blocks"]) == 2048, fs.info().get("blocks"))
+        del fs
+        raw = open(ip, "rb").read()
+        check("iso deleted data scrubbed", marker not in raw and len(raw) == 4 << 20,
+              (marker in raw, len(raw)))
+        pvd_l = struct.unpack_from("<I", raw, 16 * 2048 + 80)[0]
+        pvd_b = struct.unpack_from(">I", raw, 16 * 2048 + 84)[0]
+        check("iso pvd volume space matches device", pvd_l == pvd_b == 2048, (pvd_l, pvd_b))
+        fs = q.open(ip).filesystem()
+        check("iso reopen blocks", int(fs.info()["blocks"]) == 2048, fs.info().get("blocks"))
+        del fs
+
+        # ISO: reject mkfs on an image too small for the initial volume.
+        tiny = os.path.join(td, "tiny.img")
+        open(tiny, "wb").write(b"\0" * 1024)
+        try:
+            q.mkfs(tiny, "iso", force=True)
+            check("iso tiny mkfs rejected", False, "mkfs succeeded")
+        except Exception as exc:
+            check("iso tiny mkfs rejected", "too small" in str(exc), str(exc)[:120])
+
+        # ISO: Joliet surrogate pair is never split at the 62-unit limit.
+        jp = os.path.join(td, "joliet.iso")
+        q.mkfs(jp, "iso", size=2 << 20, label="JOLIET")
+        fs = q.open(jp, writable=True).filesystem()
+        long_name = "a" * 61 + "😀"
+        fs.write_file("/" + long_name, b"surrogate")
+        del fs
+        raw = open(jp, "rb").read()
+        check("iso joliet no lone high surrogate",
+              struct.pack(">H", 0xD83D) not in raw,
+              raw.find(struct.pack(">H", 0xD83D)))
+
+        # CLI mkfs must accept erofs/iso/iso9660.
+        env = os.environ.copy()
+        cli_dir = os.path.abspath(os.path.join(HERE, "..", "cli"))
+        env["PYTHONPATH"] = cli_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        for fstype, ext_name, kind in (("erofs", "cli.erofs", "erofs"),
+                                       ("iso", "cli.iso", "iso9660"),
+                                       ("iso9660", "cli2.iso", "iso9660")):
+            target = os.path.join(td, ext_name)
+            proc = subprocess.run([sys.executable, "-m", "qemu_fs_cli", "mkfs", target, fstype,
+                                   "--size", "4M"], capture_output=True, text=True, env=env)
+            ok = proc.returncode == 0
+            if ok:
+                try:
+                    ok = q.open(target).filesystem().kind_name == kind
+                except Exception:
+                    ok = False
+            check("cli mkfs %s" % fstype, ok, (proc.returncode, (proc.stdout + proc.stderr)[:120]))
+
+        binp = os.path.abspath(os.path.join(HERE, "..", "target", "release", "qemu-fs"))
+        if os.path.exists(binp):
+            for fstype, ext_name, kind in (("erofs", "bin.erofs", "erofs"),
+                                           ("iso", "bin.iso", "iso9660")):
+                target = os.path.join(td, ext_name)
+                proc = subprocess.run([binp, "mkfs", target, fstype, "--size", "4M"],
+                                      capture_output=True, text=True)
+                ok = proc.returncode == 0
+                if ok:
+                    try:
+                        ok = q.open(target).filesystem().kind_name == kind
+                    except Exception:
+                        ok = False
+                check("bin mkfs %s" % fstype, ok,
+                      (proc.returncode, (proc.stdout + proc.stderr)[:120]))
+
+        # External ISO edge cases via pycdlib.
+        try:
+            import pycdlib
+        except Exception:
+            pycdlib = None
+        if pycdlib is not None:
+            # Rock Ridge continuation area (CE): 180-char rr name.
+            ce_path = os.path.join(td, "ce.iso")
+            rr_long = "n" * 180
+            iso = pycdlib.PyCdlib()
+            iso.new(rock_ridge="1.09", joliet=3, vol_ident="CEISO")
+            iso.add_fp(__import__("io").BytesIO(b"ce payload"), 10,
+                       iso_path="/LONG.TXT;1", rr_name=rr_long, joliet_path="/long.txt")
+            iso.write(ce_path)
+            iso.close()
+            fs = q.open(ce_path).filesystem()
+            names = [e.name for e in fs.ls("/")]
+            check("iso CE name read", rr_long in names and fs.read_file("/" + rr_long) == b"ce payload",
+                  (len(names[0]) if names else 0, names[:2]))
+            del fs
+
+            # Malformed CE: inconsistent endian copies and out-of-bounds
+            # continuation areas must raise a clear error, never corrupt data.
+            ce_raw = bytearray(open(ce_path, "rb").read())
+            ce_idx = ce_raw.find(b"CE\x1c\x01")
+            check("iso CE record present", ce_idx > 0, ce_idx)
+            if ce_idx > 0:
+                bad = bytearray(ce_raw)
+                bad[ce_idx + 27] ^= 1  # BE length no longer matches LE length
+                bad_path = os.path.join(td, "ce_mismatch.iso")
+                open(bad_path, "wb").write(bad)
+                try:
+                    q.open(bad_path).filesystem().ls("/")
+                    check("iso CE endian mismatch rejected", False, "listed")
+                except Exception as exc:
+                    check("iso CE endian mismatch rejected",
+                          "SUSP CE" in str(exc) or "inconsistent" in str(exc), str(exc)[:100])
+                bad = bytearray(ce_raw)
+                bad[ce_idx + 4:ce_idx + 8] = struct.pack("<I", 0x00ffffff)
+                bad[ce_idx + 8:ce_idx + 12] = struct.pack(">I", 0x00ffffff)
+                bad_path = os.path.join(td, "ce_oob.iso")
+                open(bad_path, "wb").write(bad)
+                try:
+                    q.open(bad_path).filesystem().ls("/")
+                    check("iso CE out-of-bounds rejected", False, "listed")
+                except Exception as exc:
+                    check("iso CE out-of-bounds rejected",
+                          "SUSP CE" in str(exc) or "outside" in str(exc), str(exc)[:100])
+
+            # Inconsistent PVD logical block size (LE != BE) rejected.
+            normal = os.path.join(td, "lbs.iso")
+            q.mkfs(normal, "iso", size=1 << 20)
+            raw_n = bytearray(open(normal, "rb").read())
+            raw_n[16 * 2048 + 131] ^= 1
+            open(normal, "wb").write(raw_n)
+            try:
+                q.open(normal).filesystem().ls("/")
+                check("iso logical block endian mismatch rejected", False, "opened")
+            except Exception as exc:
+                check("iso logical block endian mismatch rejected",
+                      "logical block size" in str(exc), str(exc)[:100])
+
+            # Non-2048 logical block size must be rejected clearly (or not misread).
+            b512 = os.path.join(td, "b512.iso")
+            iso = pycdlib.PyCdlib()
+            iso.new(interchange_level=3, log_block_size=512, vol_ident="B512")
+            iso.add_fp(__import__("io").BytesIO(b"x"), 1, iso_path="/A.TXT;1")
+            iso.write(b512)
+            iso.close()
+            try:
+                fs = q.open(b512).filesystem()
+                got = fs.ls("/")
+                check("iso non-2048 logical block rejected", False, "opened, entries=%r" % (got,))
+            except Exception as exc:
+                msg = str(exc)
+                check("iso non-2048 logical block rejected",
+                      "logical block size" in msg or "not recognized" in msg or "unsupported" in msg.lower(),
+                      msg[:140])
+
+            # Joliet trailing dot is a legal name, not an ISO version suffix.
+            dot_path = os.path.join(td, "dot.iso")
+            iso = pycdlib.PyCdlib()
+            iso.new(joliet=3, vol_ident="DOTISO")
+            iso.add_fp(__import__("io").BytesIO(b"dot"), 3, iso_path="/FILE.;1", joliet_path="/file.")
+            iso.write(dot_path)
+            iso.close()
+            fs = q.open(dot_path).filesystem()
+            names = [e.name for e in fs.ls("/")]
+            check("iso joliet trailing dot preserved", "file." in names, names)
+            del fs
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def t_erofs_chunk():
     """Chunk-based inodes map each chunk through the metadata index table."""
     print("erofs chunk")
@@ -7677,6 +7913,7 @@ def main():
     run(t_erofs)
     run(t_erofs_write)
     run(t_iso9660)
+    run(t_erofs_iso_regressions)
     run(t_erofs_chunk)
     run(t_writable_guard)
     run(t_qcow2_write)
