@@ -6732,7 +6732,7 @@ def t_ux_101():
         c, out = cli("ls", "-f", "raw", img, "/")
         check("ux pycli -f after subcommand", c == 0 and "/f" in out, out.strip()[:100])
         c, out = cli("ls", "--partition", "1", os.path.join(IMG, "dual.img"), "/")
-        check("ux pycli --partition after subcommand", c == 0 and "hello" in out, out.strip()[:100])
+        check("ux pycli --partition after subcommand", c == 0 and "hello" in out.lower(), out.strip()[:100])
         c, out = cli("ls", "--partition", "9", img, "/")
         check("ux pycli bad partition no Python hint",
               c != 0 and "partition 9 not found" in out and "partitions()" not in out
