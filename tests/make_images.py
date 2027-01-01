@@ -559,6 +559,25 @@ def make_mbr(ext_img):
     w("mbr_ext4.img", bytes(img))
 
 
+def make_dual(fat_img, ext_img):
+    """MBR with partition 1 = FAT32 and partition 2 = ext4 (both with /hello.txt)."""
+    fat = open(fat_img, "rb").read()
+    ext = open(ext_img, "rb").read()
+    start1 = 2048
+    count1 = (len(fat) + 511) // 512
+    start2 = ((start1 + count1 + 2047) // 2048) * 2048
+    count2 = (len(ext) + 511) // 512
+    img = bytearray((start2 + count2) * 512)
+    img[510:512] = b"\x55\xaa"
+    for slot, ptype, start, count in ((0, 0x0C, start1, count1), (1, 0x83, start2, count2)):
+        e = 446 + slot * 16
+        img[e + 4] = ptype
+        struct.pack_into("<II", img, e + 8, start, count)
+    img[start1 * 512:start1 * 512 + len(fat)] = fat
+    img[start2 * 512:start2 * 512 + len(ext)] = ext
+    w("dual.img", bytes(img))
+
+
 def make_gpt(ext_img):
     ext = open(ext_img, "rb").read()
     start = 2048
@@ -771,6 +790,7 @@ def main():
         f.write(big)
     ext = make_ext4(root, "ext4.img", 16)
     make_mbr(ext)
+    make_dual(os.path.join(OUT, "fat32.img"), ext)
     make_gpt(ext)
     make_ntfs()
     make_ext4_inline()
@@ -781,6 +801,8 @@ def main():
     make_ext4_sparse()
     from make_lvm import make_lvm_images
     make_lvm_images(OUT)
+    from make_qcow2_variants import main as make_qcow2_variants
+    make_qcow2_variants()
     print("done ->", OUT)
 
 def make_ext4_inline():
