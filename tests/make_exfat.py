@@ -110,7 +110,7 @@ def build(out, content_dir=None):
         base = os.path.join(td, "base.img")
         with open(base, "wb") as f:
             f.truncate(4 << 20)
-        subprocess.run([mk, "-F", "-q", "-L", "TESTVOL", "-c", "4K", base],
+        subprocess.run([mk, "-f", "-q", "-L", "TESTVOL", "-c", "4K", base],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         img = bytearray(open(base, "rb").read())
 
