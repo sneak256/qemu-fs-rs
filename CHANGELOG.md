@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- **External-tool cross-checks**: new `tests/test_external.py` verifies a freshly created qcow2 after formatting and writing ext4 with `qemu-img check`/`qemu-img info`, an ERoFS image created and modified by qemu-fs with `fsck.erofs`, and an ISO 9660 image created and modified by qemu-fs with `xorriso`. Passing `--require-tools` makes missing tools fail instead of skipping.
-- **Project templates and docs**: added `CONTRIBUTING.md`, `SECURITY.md`, issue forms, PR template, Dependabot config, and updated test/architecture documentation.
+- **GitHub Actions CI**: `.github/workflows/ci.yml` runs on pushes, tags, pull requests and manual dispatch. It installs real external tools (`qemu-img`, `fsck.erofs`, `xorriso`, `e2fsck`, `fsck.fat`, `ntfs-3g`, `mkfs.exfat`, `mksquashfs`), builds fixtures, runs `cargo check --all-targets --locked`, `cargo test --release --locked`, builds the Rust CLI and the wheel + `qemu-fs-cli`, then runs `tests/test_all.py` and `tests/test_external.py --require-tools`.
+- **External-tool cross-checks**: new `tests/test_external.py` verifies a freshly created qcow2 after formatting and writing ext4 with `qemu-img check`/`qemu-img info`, an ERoFS image created and modified by qemu-fs with `fsck.erofs`, and an ISO 9660 image created and modified by qemu-fs with `xorriso`. CI requires all three tools, so absence fails instead of skipping.
+- **Project templates and docs**: added `CONTRIBUTING.md`, `SECURITY.md`, issue forms, PR template, Dependabot config, CI badge in both READMEs, and updated test/architecture documentation.
 
 ## 1.11.1
 

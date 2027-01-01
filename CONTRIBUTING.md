@@ -54,9 +54,9 @@ python3 tests/test_external.py --require-tools
 ```
 
 `tests/test_external.py` checks qcow2 + ext4 writes with `qemu-img check`,
-EROFS writes with `fsck.erofs`, and ISO 9660 writes with `xorriso`. Pass
-`--require-tools` in CI or whenever a missing external tool should fail instead
-of silently skipping.
+EROFS writes with `fsck.erofs`, and ISO 9660 writes with `xorriso`. CI runs the
+same commands with `--require-tools`, so a missing external tool fails the job
+instead of silently skipping it.
 
 Optional format checks use tools that may not be installed everywhere:
 `fsck.fat`, `e2fsck`, `mkntfs`/`ntfscp`/`ntfsfix`/`ntfsls`/`ntfscat`/`ntfsinfo`,

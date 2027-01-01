@@ -2,6 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/qemu-fs)](https://pypi.org/project/qemu-fs/)
 [![GitHub release](https://img.shields.io/github/v/release/sneak256/qemu-fs-rs)](https://github.com/sneak256/qemu-fs-rs/releases)
+[![CI](https://github.com/sneak256/qemu-fs-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/sneak256/qemu-fs-rs/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/pypi/pyversions/qemu-fs)](https://pypi.org/project/qemu-fs/)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
@@ -348,7 +349,7 @@ qemu-fs-rs/
 │   ├── make_images.py, make_qcow2.py, make_qcow2_variants.py, make_android.py
 │   ├── test_all.py      # end-to-end Python tests (with optional e2fsck/fsck.fat/ntfs-3g/pycdlib cross-checks)
 │   └── test_external.py # qemu-img, fsck.erofs and xorriso cross-checks (required in CI)
-├── .github/             # issue forms, PR template, Dependabot
+├── .github/             # CI workflow, issue forms, PR template, Dependabot
 ├── CONTRIBUTING.md, SECURITY.md
 ├── examples/            # demo.py, qfs_http.py (read-only HTTP file browser)
 └── docs/qemu-mapping.md
@@ -365,7 +366,7 @@ python3 tests/test_all.py        # 1603 passed, 0 failed in the 1.11.1 verificat
 python3 tests/test_external.py --require-tools   # qemu-img check/info on qcow2+ext4, fsck.erofs on EROFS, xorriso on ISO 9660
 ```
 
-Coverage includes all image formats and filesystems, partition tables, write round-trips, journal replay, Android sparse/super, LVM2, both CLIs, Python exception/import-tree regressions, fuzzing and cross-checks with `e2fsck`/`fsck.fat`/ntfs-3g/`pycdlib`, plus `qemu-img`/`fsck.erofs`/`xorriso` in `test_external.py`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the local setup, [CHANGELOG.md](CHANGELOG.md) and [tests/test_all.py](tests/test_all.py) for the complete per-version list.
+Coverage includes all image formats and filesystems, partition tables, write round-trips, journal replay, Android sparse/super, LVM2, both CLIs, Python exception/import-tree regressions, fuzzing and cross-checks with `e2fsck`/`fsck.fat`/ntfs-3g/`pycdlib`, plus `qemu-img`/`fsck.erofs`/`xorriso` in `test_external.py`. GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) installs those real tools, builds the wheel and both CLIs, and runs the same commands on every push and pull request. See [CONTRIBUTING.md](CONTRIBUTING.md) for the local setup, [CHANGELOG.md](CHANGELOG.md) and [tests/test_all.py](tests/test_all.py) for the complete per-version list.
 
 Robustness: the repo ships three layers of fuzzing, all demanding that "a malformed image may only raise — never panic, read out of bounds, or allocate huge memory".
 

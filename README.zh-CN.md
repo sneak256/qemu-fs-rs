@@ -2,6 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/qemu-fs)](https://pypi.org/project/qemu-fs/)
 [![GitHub release](https://img.shields.io/github/v/release/sneak256/qemu-fs-rs)](https://github.com/sneak256/qemu-fs-rs/releases)
+[![CI](https://github.com/sneak256/qemu-fs-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/sneak256/qemu-fs-rs/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/pypi/pyversions/qemu-fs)](https://pypi.org/project/qemu-fs/)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
@@ -348,7 +349,7 @@ qemu-fs-rs/
 │   ├── make_images.py、make_qcow2.py、make_qcow2_variants.py、make_android.py
 │   ├── test_all.py      # Python 端到端测试（可选 e2fsck/fsck.fat/ntfs-3g/pycdlib 交叉校验）
 │   └── test_external.py # qemu-img、fsck.erofs、xorriso 交叉校验（CI 中强制要求）
-├── .github/             # issue 表单、PR 模板、Dependabot
+├── .github/             # CI workflow、issue 表单、PR 模板、Dependabot
 ├── CONTRIBUTING.md、SECURITY.md
 ├── examples/            # demo.py、qfs_http.py（只读 HTTP 文件浏览）
 └── docs/qemu-mapping.md
@@ -365,7 +366,7 @@ python3 tests/test_all.py        # 1.11.1 验证环境 1603 passed, 0 failed（5
 python3 tests/test_external.py --require-tools   # 用 qemu-img check/info 检查 qcow2+ext4、fsck.erofs 检查 EROFS、xorriso 检查 ISO 9660
 ```
 
-测试覆盖所有镜像格式与文件系统、分区表、写入往返、日志回放、Android sparse/super、LVM2、两套 CLI、Python 异常与 import-tree 回归、模糊测试，以及 `e2fsck`/`fsck.fat`/ntfs-3g/`pycdlib` 交叉校验；`test_external.py` 另用 `qemu-img`/`fsck.erofs`/`xorriso` 做真实工具交叉验证。本地开发环境见 [CONTRIBUTING.md](CONTRIBUTING.md)，完整逐版本清单见 [CHANGELOG.md](CHANGELOG.md) 与 [tests/test_all.py](tests/test_all.py)。
+测试覆盖所有镜像格式与文件系统、分区表、写入往返、日志回放、Android sparse/super、LVM2、两套 CLI、Python 异常与 import-tree 回归、模糊测试，以及 `e2fsck`/`fsck.fat`/ntfs-3g/`pycdlib` 交叉校验；`test_external.py` 另用 `qemu-img`/`fsck.erofs`/`xorriso` 做真实工具交叉验证。GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）会在每次 push 和 pull request 时安装这些真实工具、构建 wheel 与两套 CLI 并运行同一组命令。本地开发环境见 [CONTRIBUTING.md](CONTRIBUTING.md)，完整逐版本清单见 [CHANGELOG.md](CHANGELOG.md) 与 [tests/test_all.py](tests/test_all.py)。
 
 健壮性：仓库自带三层模糊测试，全部要求“损坏镜像只能报错，不能 panic/越界/超大分配”。
 
