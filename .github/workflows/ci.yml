@@ -51,14 +51,6 @@ jobs:
       - name: Rust check
         run: cargo check --all-targets --locked
 
-      - name: Build test fixtures
-        run: |
-          python3 tests/make_images.py
-          python3 tests/make_android.py
-
-      - name: Rust tests (unit, fuzz, doc)
-        run: cargo test --release --locked
-
       - name: Build Rust CLI binary
         run: cargo build --release --locked --bin qemu-fs
 
@@ -68,6 +60,14 @@ jobs:
           python -m pip install target/wheels/*.whl
           python -m pip install --no-deps ./cli
           python -c "import qemu_fs, importlib.metadata as im; print('qemu_fs', qemu_fs.version(), 'dist', im.version('qemu-fs'), 'cli', im.version('qemu-fs-cli'))"
+
+      - name: Build test fixtures
+        run: |
+          python3 tests/make_images.py
+          python3 tests/make_android.py
+
+      - name: Rust tests (unit, fuzz, doc)
+        run: cargo test --release --locked
 
       - name: Python end-to-end tests
         run: python3 tests/test_all.py
