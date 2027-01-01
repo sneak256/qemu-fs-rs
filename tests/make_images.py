@@ -832,12 +832,16 @@ def make_ntfs_extras():
     print("ntfs ads ->", ads)
     # 2) a stream flagged compressed, holding one stored (0x8000) chunk; the
     #    compressor itself is out of scope, this exercises the read path
+    import gc
     import qemu_fs as q
     comp = os.path.join(OUT, "ntfs_compressed.img")
     shutil.copyfile(base, comp)
-    fs = q.open(comp).filesystem()
+    img = q.open(comp, writable=True)
+    fs = img.filesystem()
     src_data = (b"hello compressed world. " * 150)[:3000]
     fs.create("/comp.bin", src_data)
+    del fs, img
+    gc.collect()
     blob = bytearray(open(comp, "rb").read())
     mft_lcn = struct.unpack_from("<Q", blob, 0x30)[0]
     bps = struct.unpack_from("<H", blob, 0x0B)[0]
