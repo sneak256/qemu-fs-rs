@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest a new format, write capability, API, or CLI improvement
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what currently blocks you?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the API, CLI, or format behavior you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Disk image container format
+        - Filesystem read/write
+        - Partition / LVM / Android super
+        - CLI
+        - Python API
+        - Documentation / packaging / CI
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints
+      options:
+        - label: This must work without root, mount, FUSE, or qemu-img
+        - label: I can help test with real images

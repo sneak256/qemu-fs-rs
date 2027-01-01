@@ -346,7 +346,10 @@ qemu-fs-rs/
 ├── cli/                 # separate qemu-fs-cli distribution: pyproject.toml, qemu_fs_cli/cli.py
 ├── tests/
 │   ├── make_images.py, make_qcow2.py, make_qcow2_variants.py, make_android.py
-│   └── test_all.py
+│   ├── test_all.py      # end-to-end Python tests (with optional e2fsck/fsck.fat/ntfs-3g/pycdlib cross-checks)
+│   └── test_external.py # qemu-img, fsck.erofs and xorriso cross-checks (required in CI)
+├── .github/             # issue forms, PR template, Dependabot
+├── CONTRIBUTING.md, SECURITY.md
 ├── examples/            # demo.py, qfs_http.py (read-only HTTP file browser)
 └── docs/qemu-mapping.md
 ```
@@ -359,9 +362,10 @@ Every layer is a `BlockDevice`, so they stack arbitrarily: `qcow2 → partition 
 python3 tests/make_images.py     # ext4 via mkfs.ext4 + debugfs; NTFS needs mkntfs/ntfscp; exFAT needs mkfs.exfat (EXFAT_TOOLS); SquashFS xattr needs mksquashfs (SQUASHFS_TOOLS); LVM fixtures are pure Python (APFS images are generated on the fly by tests/make_apfs.py)
 python3 tests/make_android.py    # pure Python: Android sparse/super fixtures
 python3 tests/test_all.py        # 1603 passed, 0 failed in the 1.11.1 verification environment (5 SKIPs: ntfs 64k without mkntfs and 4 ntfs-3g tool checks; fsck.fat, mkfs.exfat and mksquashfs checks are optional when present; the optional pycdlib cross-check runs when installed)
+python3 tests/test_external.py --require-tools   # qemu-img check/info on qcow2+ext4, fsck.erofs on EROFS, xorriso on ISO 9660
 ```
 
-Coverage includes all image formats and filesystems, partition tables, write round-trips, journal replay, Android sparse/super, LVM2, both CLIs, Python exception/import-tree regressions, fuzzing and cross-checks with `e2fsck`/`fsck.fat`/ntfs-3g. See [CHANGELOG.md](CHANGELOG.md) and [tests/test_all.py](tests/test_all.py) for the complete per-version list.
+Coverage includes all image formats and filesystems, partition tables, write round-trips, journal replay, Android sparse/super, LVM2, both CLIs, Python exception/import-tree regressions, fuzzing and cross-checks with `e2fsck`/`fsck.fat`/ntfs-3g/`pycdlib`, plus `qemu-img`/`fsck.erofs`/`xorriso` in `test_external.py`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the local setup, [CHANGELOG.md](CHANGELOG.md) and [tests/test_all.py](tests/test_all.py) for the complete per-version list.
 
 Robustness: the repo ships three layers of fuzzing, all demanding that "a malformed image may only raise — never panic, read out of bounds, or allocate huge memory".
 

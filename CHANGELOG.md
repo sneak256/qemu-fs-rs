@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **External-tool cross-checks**: new `tests/test_external.py` verifies a freshly created qcow2 after formatting and writing ext4 with `qemu-img check`/`qemu-img info`, an ERoFS image created and modified by qemu-fs with `fsck.erofs`, and an ISO 9660 image created and modified by qemu-fs with `xorriso`. Passing `--require-tools` makes missing tools fail instead of skipping.
+- **Project templates and docs**: added `CONTRIBUTING.md`, `SECURITY.md`, issue forms, PR template, Dependabot config, and updated test/architecture documentation.
+
 ## 1.11.1
 
 Patch release fixing all issues confirmed by an independent review of 1.11.0 (no P0 issues were found; one P1, four P2 and ten P3 items). The `v1.11.0` tag and release are unchanged.

@@ -346,7 +346,10 @@ qemu-fs-rs/
 ├── cli/                 # 独立分发包 qemu-fs-cli：pyproject.toml、qemu_fs_cli/cli.py
 ├── tests/
 │   ├── make_images.py、make_qcow2.py、make_qcow2_variants.py、make_android.py
-│   └── test_all.py
+│   ├── test_all.py      # Python 端到端测试（可选 e2fsck/fsck.fat/ntfs-3g/pycdlib 交叉校验）
+│   └── test_external.py # qemu-img、fsck.erofs、xorriso 交叉校验（CI 中强制要求）
+├── .github/             # issue 表单、PR 模板、Dependabot
+├── CONTRIBUTING.md、SECURITY.md
 ├── examples/            # demo.py、qfs_http.py（只读 HTTP 文件浏览）
 └── docs/qemu-mapping.md
 ```
@@ -359,9 +362,10 @@ qemu-fs-rs/
 python3 tests/make_images.py     # ext4 用 mkfs.ext4 + debugfs；NTFS 需 mkntfs/ntfscp；exFAT 需 mkfs.exfat（EXFAT_TOOLS）；SquashFS xattr 需 mksquashfs（SQUASHFS_TOOLS）；LVM 夹具为纯 Python 生成
 python3 tests/make_android.py    # 纯 Python 生成 Android sparse/super 夹具
 python3 tests/test_all.py        # 1.11.1 验证环境 1603 passed, 0 failed（5 项 SKIP：缺少 mkntfs 的 ntfs 64k 与 4 项 ntfs-3g 工具检查；fsck.fat/mkfs.exfat/mksquashfs 与可选的 pycdlib 交叉校验在工具可用时自动追加）
+python3 tests/test_external.py --require-tools   # 用 qemu-img check/info 检查 qcow2+ext4、fsck.erofs 检查 EROFS、xorriso 检查 ISO 9660
 ```
 
-测试覆盖所有镜像格式与文件系统、分区表、写入往返、日志回放、Android sparse/super、LVM2、两套 CLI、Python 异常与 import-tree 回归、模糊测试，以及 `e2fsck`/`fsck.fat`/ntfs-3g 交叉校验；完整逐版本清单见 [CHANGELOG.md](CHANGELOG.md) 与 [tests/test_all.py](tests/test_all.py)。
+测试覆盖所有镜像格式与文件系统、分区表、写入往返、日志回放、Android sparse/super、LVM2、两套 CLI、Python 异常与 import-tree 回归、模糊测试，以及 `e2fsck`/`fsck.fat`/ntfs-3g/`pycdlib` 交叉校验；`test_external.py` 另用 `qemu-img`/`fsck.erofs`/`xorriso` 做真实工具交叉验证。本地开发环境见 [CONTRIBUTING.md](CONTRIBUTING.md)，完整逐版本清单见 [CHANGELOG.md](CHANGELOG.md) 与 [tests/test_all.py](tests/test_all.py)。
 
 健壮性：仓库自带三层模糊测试，全部要求“损坏镜像只能报错，不能 panic/越界/超大分配”。
 
